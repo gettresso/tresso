@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onMounted, ref, toRef, watch, type FunctionalComponent } from 'vue'
+import { computed, nextTick, onMounted, ref, toRef, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import type { ImportGroup } from '@tresso/core'
 import ProviderMark from '@/components/ProviderMark.vue'
@@ -31,6 +31,7 @@ import {
   ROW_STATES,
   runLine,
   sentenceText,
+  SentenceText,
   soFar,
   stillAddLine,
   stoppedReason,
@@ -70,13 +71,6 @@ onMounted(async () => {
     // Without it "None" is not offered as connection security, which only local test servers need.
   }
 })
-
-/**
- * A sentence of importTexts on the page: each free text in it (an app's name, an address, a domain, a host name, a
- * link) in a <bdi>, so a right-to-left one keeps its own direction and the words, brackets and full stops around it
- * stay in their places; the words as they are.
- */
-const SentenceText: FunctionalComponent<{ parts: Sentence }> = (props) => props.parts.map((part) => (part.free ? h('bdi', part.text) : part.text))
 
 const percent = computed(() => (page.total.value === 0 ? 0 : Math.round((page.connectedCount.value / page.total.value) * 100)))
 const currentRow = computed(() => page.rows.value.find((row) => row.id === page.current.value) ?? null)

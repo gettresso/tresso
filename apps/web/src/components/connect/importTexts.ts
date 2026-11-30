@@ -1,9 +1,11 @@
+import { h, type FunctionalComponent } from 'vue'
 import { connectErrorMessage, type ImportFailure, type ImportGroup, type LeftOutAddress, type OAuthProviderId, type PastedAddresses, type PastedIssue } from '@tresso/core'
 
 /**
  * The words of the "Add several accounts" pages, as the boards AddAccountsPaste, AddAccountsList and AddAccountsStates
  * have them. States without a board (a provider failure other than a refusal or an organization's approval) say what
- * the single connect flow says ({@link connectErrorMessage}).
+ * the single connect flow says ({@link connectErrorMessage}). A sentence with free text in it comes as its parts, and
+ * {@link SentenceText} shows it.
  */
 
 export const LIMIT = 50
@@ -78,10 +80,16 @@ export function words(text: string): Sentence {
   return text === '' ? [] : [{ text, free: false }]
 }
 
-/** The sentence as one text, for a screen reader's live region or a test. */
+/** The sentence as one text, for an attribute, a screen reader's live region or a test. */
 export function sentenceText(parts: Sentence): string {
   return parts.map((part) => part.text).join('')
 }
+
+/**
+ * A sentence on the page: each free text in it in a <bdi>, so a right-to-left one keeps its own direction and the words,
+ * brackets and full stops around it stay in their places; the words as they are.
+ */
+export const SentenceText: FunctionalComponent<{ parts: Sentence }> = (props) => props.parts.map((part) => (part.free ? h('bdi', part.text) : part.text))
 
 // ---- Step 1, paste ----------------------------------------------------------------------------------------------------
 
@@ -246,12 +254,12 @@ export function groupCount(done: number, total: number): string {
 }
 
 /** Under servers typed by hand: where the password goes, named before it is typed. */
-export function passwordGoesTo(imap: string, smtp: string): string {
-  return imap === smtp ? `Tresso uses this password only to sign in at ${imap}.` : `Tresso uses this password only to sign in at ${imap} and ${smtp}.`
+export function passwordGoesTo(imap: string, smtp: string): Sentence {
+  return imap === smtp ? sentence`Tresso uses this password only to sign in at ${free(imap)}.` : sentence`Tresso uses this password only to sign in at ${free(imap)} and ${free(smtp)}.`
 }
 
-export function passwordLabel(address: string): string {
-  return `Password for ${address}`
+export function passwordLabel(address: string): Sentence {
+  return sentence`Password for ${free(address)}`
 }
 
 // ---- Row states --------------------------------------------------------------------------------------------------------

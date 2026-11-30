@@ -214,6 +214,32 @@ describe('ImportPasswordForm', () => {
     expect(wrapper.get('input[type="password"]').attributes()).toMatchObject({ name: 'password', autocomplete: 'current-password', maxlength: '1024' })
   })
 
+  it('sets the address and the server names apart in its sentences, each in its own direction, with the words as they were', async () => {
+    const wrapper = mountForm({ row: row({ address: 'طلبات@studio.example', username: 'طلبات@studio.example' }) })
+    /** An element's own children as name and text, empty text left out: what a <bdi> holds and what stays around it. */
+    const parts = (element: Element) => [...element.childNodes].filter((node) => node.textContent !== '').map((node) => [node.nodeName, node.textContent])
+
+    const label = wrapper.get(`label[for="${wrapper.get('input[type="password"]').attributes('id')}"]`)
+    expect(parts(label.element)).toEqual([
+      ['#text', 'Password for '],
+      ['BDI', 'طلبات@studio.example'],
+    ])
+    // The form's name is an attribute: the same sentence as one text.
+    expect(wrapper.get('form').attributes('aria-label')).toBe('Password for طلبات@studio.example')
+    expect(wrapper.get('.found-text').text()).toBe('Server settings found: imap.studio.example, port 993, and smtp.studio.example, port 465.')
+    expect(wrapper.findAll('.found-text bdi').map((name) => name.text())).toEqual(['imap.studio.example', 'smtp.studio.example'])
+
+    await wrapper.get('.change').trigger('click')
+    await flushPromises()
+    expect(parts(wrapper.get('.goes-to').element)).toEqual([
+      ['#text', 'Tresso uses this password only to sign in at '],
+      ['BDI', 'imap.studio.example'],
+      ['#text', ' and '],
+      ['BDI', 'smtp.studio.example'],
+      ['#text', '.'],
+    ])
+  })
+
   it('keeps the focus on Check and add while the list checks, and a second press starts no second check', async () => {
     const wrapper = mountForm()
     await wrapper.get('input[type="password"]').setValue('secret')

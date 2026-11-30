@@ -200,7 +200,7 @@ describe('SettingsAccountsView', () => {
     })
   })
 
-  describe('unsaved changes in Server settings', () => {
+  describe('unsaved changes in an account', () => {
     type View = Awaited<ReturnType<typeof mountView>>
 
     /** Opens the account's Server settings from its More menu and types a new name there. */
@@ -233,6 +233,35 @@ describe('SettingsAccountsView', () => {
       await settle()
       expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts')
       expect(nameField(wrapper).value).toBe('Kim at work')
+
+      const leaving = wrapper.router.push('/settings/accounts/new')
+      await settle()
+      await wrapper.get(`#account-${KIM.id} [role="alertdialog"]`).findAll('button').find((button) => button.text() === 'Discard changes')!.trigger('click')
+      await leaving
+      expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts/new')
+      wrapper.unmount()
+    })
+
+    it('asks before the page is left with a changed name: Keep editing stays with it, Discard changes leaves', async () => {
+      accounts = [KIM]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+      await wrapper.get(`#account-${KIM.id} button[aria-haspopup="menu"]`).trigger('click')
+      await flushPromises()
+      ;[...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.trim() === 'Rename')!.click()
+      await settle()
+      const name = wrapper.get<HTMLInputElement>(`#account-${KIM.id} input[aria-label="Display name"]`)
+      await name.setValue('Kim at work')
+
+      const staying = wrapper.router.push('/settings/accounts/new')
+      await settle()
+      const question = wrapper.get(`#account-${KIM.id} [role="alertdialog"]`)
+      expect(question.text()).toContain('Discard your changes to kim@company.example?')
+      await question.findAll('button').find((button) => button.text() === 'Keep editing')!.trigger('click')
+      await staying
+      await settle()
+      expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts')
+      expect(name.element.value).toBe('Kim at work')
 
       const leaving = wrapper.router.push('/settings/accounts/new')
       await settle()

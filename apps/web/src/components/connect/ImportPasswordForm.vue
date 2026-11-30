@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { guessedServers, type ServerSettings } from '@tresso/core'
 import { fieldErrors, manualSchema, serverErrors } from '@/forms/accounts'
 import ServerFields from '@/components/ServerFields.vue'
-import { domainOf, LIST, passwordGoesTo, passwordLabel } from './importTexts'
+import { domainOf, LIST, passwordGoesTo, passwordLabel, sentenceText, SentenceText } from './importTexts'
 import type { ImportRow, PasswordValues } from './useAccountImport'
 
 /**
@@ -12,7 +12,8 @@ import type { ImportRow, PasswordValues } from './useAccountImport'
  * "Change settings" (and a row without found settings) shows the servers to change, and then names where the password
  * goes before it is typed. Each new try (`attempt`) starts with an empty password field; a run that opens the row puts
  * the cursor there (`focusPassword`). Each message is tied to its field and is no alert of its own: a check that fails
- * moves the focus to the first field to fix, so it is read there.
+ * moves the focus to the first field to fix, so it is read there. The address and the server names in its sentences
+ * are set apart in a <bdi>, so a right-to-left one keeps its own direction and the words around it stay in place.
  */
 const props = defineProps<{ row: ImportRow; settingsShown: boolean; busy: boolean; allowUnencrypted: boolean; attempt: number; focusPassword: boolean }>()
 const emit = defineEmits<{ submit: [values: PasswordValues]; showSettings: [] }>()
@@ -85,12 +86,12 @@ function submit(): void {
 </script>
 
 <template>
-  <form ref="form" class="form" :aria-label="passwordLabel(row.address)" novalidate @submit.prevent="submit">
+  <form ref="form" class="form" :aria-label="sentenceText(passwordLabel(row.address))" novalidate @submit.prevent="submit">
     <div v-if="!editing && row.servers" class="found">
       <span class="found-text">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7" /></svg>
         <span
-          >Server settings found: <span class="mono">{{ row.servers.imap.host }}</span>, port {{ row.servers.imap.port }}, and <span class="mono">{{ row.servers.smtp.host }}</span>, port
+          >Server settings found: <bdi class="mono">{{ row.servers.imap.host }}</bdi>, port {{ row.servers.imap.port }}, and <bdi class="mono">{{ row.servers.smtp.host }}</bdi>, port
           {{ row.servers.smtp.port }}.</span
         >
       </span>
@@ -99,7 +100,7 @@ function submit(): void {
     <template v-else>
       <ServerFields v-model="imap" protocol="imap" title="Incoming mail" :errors="serverErrors(errors, 'imap')" :allow-unencrypted="allowUnencrypted" />
       <ServerFields v-model="smtp" protocol="smtp" title="Outgoing mail" :errors="serverErrors(errors, 'smtp')" :allow-unencrypted="allowUnencrypted" />
-      <p v-if="imap.host && smtp.host" class="goes-to">{{ passwordGoesTo(imap.host, smtp.host) }}</p>
+      <p v-if="imap.host && smtp.host" class="goes-to"><SentenceText :parts="passwordGoesTo(imap.host, smtp.host)" /></p>
     </template>
     <div class="fields">
       <div class="field-box">
@@ -120,7 +121,7 @@ function submit(): void {
         <small v-if="errors.username" :id="`bulk-user-${row.id}-error`" class="error">{{ errors.username }}</small>
       </div>
       <div class="field-box">
-        <label :for="`bulk-password-${row.id}`" class="field-label">{{ passwordLabel(row.address) }}</label>
+        <label :for="`bulk-password-${row.id}`" class="field-label"><SentenceText :parts="passwordLabel(row.address)" /></label>
         <input
           :id="`bulk-password-${row.id}`"
           ref="passwordField"
