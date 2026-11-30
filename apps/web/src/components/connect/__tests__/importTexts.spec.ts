@@ -12,6 +12,7 @@ import {
   listTime,
   nextLabel,
   passwordGoesTo,
+  passwordLabel,
   refusedHint,
   runLine,
   sentenceText,
@@ -68,8 +69,8 @@ describe('the words of Add several accounts', () => {
   })
 
   it('names where a password goes', () => {
-    expect(passwordGoesTo('imap.a.example', 'smtp.a.example')).toBe('Tresso uses this password only to sign in at imap.a.example and smtp.a.example.')
-    expect(passwordGoesTo('mail.a.example', 'mail.a.example')).toBe('Tresso uses this password only to sign in at mail.a.example.')
+    expect(sentenceText(passwordGoesTo('imap.a.example', 'smtp.a.example'))).toBe('Tresso uses this password only to sign in at imap.a.example and smtp.a.example.')
+    expect(sentenceText(passwordGoesTo('mail.a.example', 'mail.a.example'))).toBe('Tresso uses this password only to sign in at mail.a.example.')
   })
 
   it('says a list was made with an access token, and by an app', () => {
@@ -87,6 +88,12 @@ describe('the words of Add several accounts', () => {
     it('sets apart the address in Next and in Stopped at', () => {
       expect(parts(nextLabel('noor@contoso.example'))).toEqual(['Next: ', '[noor@contoso.example]'])
       expect(parts(stoppedTitle('noor@contoso.example'))).toEqual(['Stopped at ', '[noor@contoso.example]'])
+    })
+
+    it('sets apart the address a password is for, and each server it goes to', () => {
+      expect(parts(passwordLabel('طلبات@studio.example'))).toEqual(['Password for ', '[طلبات@studio.example]'])
+      expect(parts(passwordGoesTo('imap.a.example', 'smtp.a.example'))).toEqual(['Tresso uses this password only to sign in at ', '[imap.a.example]', ' and ', '[smtp.a.example]', '.'])
+      expect(parts(passwordGoesTo('mail.a.example', 'mail.a.example'))).toEqual(['Tresso uses this password only to sign in at ', '[mail.a.example]', '.'])
     })
 
     it('sets apart each address in the run line, in all three of its shapes', () => {

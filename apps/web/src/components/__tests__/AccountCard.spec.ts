@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { computed } from 'vue'
 import { createMemoryHistory, createRouter, matchedRouteKey } from 'vue-router'
 import { NO_UNSUBSCRIBE_ON_IMAP, type MailAccount } from '@tresso/core'
+import { hasUnsavedChanges } from '@/components/useDiscardGuard'
 import AccountCard from '../AccountCard.vue'
 
 /**
@@ -106,6 +107,12 @@ describe('AccountCard', () => {
     const item = (await openMenu(w)).find((button) => button.textContent?.trim() === label)
     expect(item, `menu item ${label}`).toBeDefined()
     item!.click()
+    await flushPromises()
+  }
+
+  /** Answers the row's question about unsaved changes. */
+  async function answer(w: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
+    await w.get('[role="alertdialog"]').findAll('button').find((b) => b.text() === label)!.trigger('click')
     await flushPromises()
   }
 
@@ -438,11 +445,6 @@ describe('AccountCard', () => {
       return w.get('.server-head').findAll('button').find((b) => b.text() === 'Close')!
     }
 
-    async function answer(w: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
-      await w.get('[role="alertdialog"]').findAll('button').find((b) => b.text() === label)!.trigger('click')
-      await flushPromises()
-    }
-
     it('asks before Close throws them away: Keep editing keeps them, Discard changes closes', async () => {
       const w = await editing()
       ;(closeButton(w).element as HTMLButtonElement).focus()
@@ -530,6 +532,90 @@ describe('AccountCard', () => {
       expect(w.find('[role="alertdialog"]').exists()).toBe(false)
       expect(w.find('.server').exists()).toBe(false)
       expect(document.activeElement).toBe(moreButton(w).element)
+    })
+  })
+
+  describe('a changed name', () => {
+    /** The row with Rename open and another name typed in its field. */
+    async function changedName(value: MailAccount): Promise<{ w: VueWrapper; field: ReturnType<VueWrapper['get']> }> {
+      const w = row(value)
+      await choose(w, 'Rename')
+      const field = w.get('input[aria-label="Display name"]')
+      await field.setValue('Kim at work')
+      return { w, field }
+    }
+
+    it('asks before the attention line opens the server settings over it: Keep editing keeps it, Discard changes opens them', async () => {
+      const { w, field } = await changedName(account('imap', { status: 'auth_failed', statusDetail: 'Login refused' }))
+
+      await w.get('.attention button').trigger('click')
+      await flushPromises()
+
+      const question = w.get('[role="alertdialog"]')
+      expect(question.text()).toContain('Discard your changes to kim@company.example?')
+      expect(question.text()).toContain('They were not saved.')
+      expect(document.activeElement?.textContent?.trim()).toBe('Keep editing')
+      expect(w.find('.server').exists()).toBe(false)
+
+      await answer(w, 'Keep editing')
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect((field.element as HTMLInputElement).value).toBe('Kim at work')
+
+      await w.get('.attention button').trigger('click')
+      await flushPromises()
+      await answer(w, 'Discard changes')
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      expect(w.get('.title').text()).toBe('Kim Visser')
+      expect(document.activeElement?.closest('.server')).not.toBeNull()
+      expect(requests).toEqual([])
+    })
+
+    it('asks before the attention line leaves for the provider over it, and signs in only once it may go', async () => {
+      const { w } = await changedName(account('gmail', { status: 'auth_failed' }))
+
+      await w.get('.attention button').trigger('click')
+      await flushPromises()
+      expect(w.get('[role="alertdialog"]').text()).toContain('Discard your changes to kim@company.example?')
+      expect(requests).toEqual([])
+
+      await answer(w, 'Discard changes')
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      expect(requests).toEqual([{ method: 'POST', path: '/api/v1/provider-authorizations', body: { provider: 'google', features: ['mail'], mailAccountId: 'work' } }])
+    })
+
+    it('lets the attention line go ahead at once when the name typed is the same', async () => {
+      const w = row(account('imap', { status: 'auth_failed', statusDetail: 'Login refused' }))
+      await choose(w, 'Rename')
+      await w.get('input[aria-label="Display name"]').setValue('  Kim Visser ')
+
+      await w.get('.attention button').trigger('click')
+      await flushPromises()
+
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.find('.server').exists()).toBe(true)
+    })
+
+    it('counts as unsaved, and goes without a question only on Cancel and Escape, which the user pressed', async () => {
+      const { w, field } = await changedName(account('microsoft'))
+      expect(hasUnsavedChanges()).toBe(true)
+      // No other way out while it is typed: the More menu makes room for Save and Cancel.
+      expect(w.find('button[aria-haspopup="menu"]').exists()).toBe(false)
+
+      await field.trigger('keydown', { key: 'Escape' })
+      await flushPromises()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      expect(hasUnsavedChanges()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
+
+      await choose(w, 'Rename')
+      await w.get('input[aria-label="Display name"]').setValue('Kim at work')
+      await w.findAll('button').find((b) => b.text() === 'Cancel')!.trigger('click')
+      await flushPromises()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.get('.title').text()).toBe('Kim Visser')
+      expect(hasUnsavedChanges()).toBe(false)
+      expect(requests).toEqual([])
     })
   })
 

@@ -1,23 +1,27 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { accountAttention, accountSyncMeta, NO_UNSUBSCRIBE_ON_IMAP, oneClickUnsubscribeAvailable, providerName, readerTimeZone, signInProvider, type MailAccount, type ProviderFeature } from '@tresso/core'
 import { ApiError, errorMessage } from '@/api/errors'
 import { displayNameSchema } from '@/forms/accounts'
 import { useAccountsStore } from '@/stores/accounts'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import MenuButton, { type MenuItem } from '@/components/MenuButton.vue'
 import ProviderAccountForm from '@/components/ProviderAccountForm.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
 import { markForAccount } from '@/components/providerMarks'
 import ServerAccountForm from '@/components/ServerAccountForm.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 /**
  * One mail account in Settings, Accounts, as one calm row (the SettingsAccounts board): its mark, name and address,
  * when it last synced (or a Paused pill), and a More menu with the rare actions. Under it at most one attention line,
  * only when the user has to act (see accountAttention). Rename edits the name in place; Server settings opens the
  * server form of a mail-server account under the row; Remove account asks first. Close, Rename and Remove account ask
- * before they close Server settings that hold unsaved changes (the form's discard question).
+ * before they close Server settings that hold unsaved changes (the form's discard question). A changed name asks the
+ * same before the attention line's button takes the row away from it, and before the page is left; Cancel and Escape
+ * are the user's own way to let it go.
  */
 const props = withDefaults(
   defineProps<{
@@ -92,20 +96,25 @@ function serverSettingsUsed(): void {
   emit('serverSettings', true)
 }
 
-/** Counts the actions that waited on the Server settings' question: only the one asked for last goes ahead. */
+/** Counts the actions that waited on a question about unsaved changes: only the one asked for last goes ahead. */
 let lastAsked = 0
 
 /**
- * Runs an action that closes the Server settings once what was typed there may go: at once when nothing was, else on
- * "Discard changes" in the form's question (or once a save on its way has saved it). On "Keep editing" it does not
+ * Runs an action that takes the row away from unsaved changes once `mayGo` lets them go: at once when there are none,
+ * else on "Discard changes" in their question (or once a save on its way has saved them). On "Keep editing" it does not
  * run, and `kept` does. An action asked for while another waits takes its place.
  */
-async function whenChangesMayGo(go: () => void, kept?: () => void): Promise<void> {
+async function whenChangesMayGo(mayGo: () => Promise<boolean>, go: () => void, kept?: () => void): Promise<void> {
   const asked = ++lastAsked
-  const mayGo = (await serverForm.value?.confirmLeave()) ?? true
+  const answer = await mayGo()
   if (asked !== lastAsked) return
-  if (mayGo) go()
+  if (answer) go()
   else kept?.()
+}
+
+/** The open Server settings may close: at once when nothing is typed there, or none are open; else their form asks. */
+function serverSettingsMayClose(): Promise<boolean> {
+  return serverForm.value?.confirmLeave() ?? Promise.resolve(true)
 }
 
 const renaming = ref(false)
@@ -113,6 +122,30 @@ const draft = ref('')
 const nameError = ref<string | null>(null)
 /** Save shows once the name, without the spaces around it, is another one; Cancel shows all along. */
 const nameChanged = computed(() => draft.value.trim() !== props.account.displayName)
+
+/**
+ * The question about a changed name. It is there only while a name is typed, so only then does leaving the page ask (as
+ * on the other settings pages, through useDiscardGuard), and it shows "Discard your changes to <address>?" in the row
+ * when it asks. The row asks it with `confirmLeave` before its attention line takes the row away from the field.
+ */
+const NameQuestion = defineComponent({
+  props: {
+    changed: { type: Boolean, required: true },
+    saving: { type: Boolean, required: true },
+    address: { type: String, required: true },
+  },
+  setup(field, { expose }) {
+    const guard = useDiscardGuard({ dirty: () => field.changed, saving: () => field.saving, name: () => field.address })
+    expose({ confirmLeave: guard.confirmLeave })
+    return () => (guard.asking.value ? h(DiscardQuestion, { ...guard.question.value, onDiscard: guard.discard, onKeep: guard.keep }) : null)
+  },
+})
+const nameQuestion = ref<{ confirmLeave: () => Promise<boolean> } | null>(null)
+
+/** The name being typed may go: at once when it is no other name, or no name is typed; else its question asks. */
+function nameMayGo(): Promise<boolean> {
+  return nameQuestion.value?.confirmLeave() ?? Promise.resolve(true)
+}
 
 const moreLabel = computed(() => `More for ${props.account.emailAddress}`)
 const menuItems = computed<MenuItem[]>(() => {
@@ -173,7 +206,7 @@ function choose(item: string): void {
     // Rename and Remove account close the Server settings: they ask first when something typed there would go. On
     // "Keep editing" the focus goes back to the More button the choice came from.
     case 'rename':
-      void whenChangesMayGo(() => void startRename(), () => void focusMore())
+      void whenChangesMayGo(serverSettingsMayClose, () => void startRename(), () => void focusMore())
       break
     case 'sign-in':
       void signInAgain()
@@ -186,16 +219,26 @@ function choose(item: string): void {
       void togglePause().then(focusMore)
       break
     case 'remove':
-      void whenChangesMayGo(() => void askRemoval(), () => void focusMore())
+      void whenChangesMayGo(serverSettingsMayClose, () => void askRemoval(), () => void focusMore())
       break
   }
 }
 
+/**
+ * The attention line's button. While a changed name is typed it would take the row away from it (to the server
+ * settings, or to the provider's page), so it asks first; on "Keep editing" the name stays as it is.
+ */
 function act(): void {
   const action = attention.value?.action
   if (action === undefined) return
-  if (action.kind === 'server-settings') void openServerSettings()
-  else void signInAgain(action.kind === 'allow-calendar' ? ['calendar'] : undefined)
+  void whenChangesMayGo(nameMayGo, () => {
+    if (action.kind === 'server-settings') {
+      void openServerSettings()
+    } else {
+      renaming.value = false
+      void signInAgain(action.kind === 'allow-calendar' ? ['calendar'] : undefined)
+    }
+  })
 }
 
 function signInAgain(features?: ProviderFeature[]): Promise<void> {
@@ -256,7 +299,7 @@ async function openServerSettings(): Promise<void> {
 
 /** Close asks first when something typed in the settings would go; on "Keep editing" the focus is back on Close. */
 function closeServerSettings(): void {
-  void whenChangesMayGo(() => {
+  void whenChangesMayGo(serverSettingsMayClose, () => {
     serverSettingsOpen.value = false
     void focusMore()
   })
@@ -344,6 +387,8 @@ function remove(): Promise<void> {
         <button type="button" class="button button-quiet row-button" :disabled="saving" @click="cancelRename">Cancel</button>
       </span>
     </template>
+
+    <NameQuestion v-if="renaming" ref="nameQuestion" :changed="nameChanged" :saving="saving" :address="account.emailAddress" />
 
     <template v-if="attention">
       <AttentionRow :tone="attention.tone" :text="attention.text" :action="attentionAction" :action-label="attentionAction ? attentionActionLabel : undefined" @act="act" />
