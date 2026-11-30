@@ -1040,7 +1040,7 @@ describe('SettingsSmartInboxEditView', () => {
   })
 
   describe('when a navigation cannot load its page', () => {
-    /** The router's navigation errors, which the page prints as the router would. */
+    /** What reaches the console; the page itself prints nothing, so the tests read quietly. */
     let printed: ReturnType<typeof vi.spyOn>
 
     beforeEach(() => {
@@ -1074,13 +1074,14 @@ describe('SettingsSmartInboxEditView', () => {
       return names
     }
 
-    it('prints the error as the router would, while the page listens for it', async () => {
+    it('prints nothing itself: the router module prints every failed navigation once (router/__tests__)', async () => {
       await mountFor('invoices')
 
       await router.push({ name: 'settings-broken' }).catch(() => undefined)
       await settle()
 
-      expect(printed).toHaveBeenCalledWith(expect.objectContaining({ message: 'Failed to fetch dynamically imported module' }))
+      // This test router has no handler of the app's router module, and the page's own listener keeps vue-router quiet.
+      expect(printed).not.toHaveBeenCalled()
     })
 
     it('returns to the list once after a save, when the leave it let go is cancelled by one that cannot load', async () => {

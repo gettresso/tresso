@@ -152,16 +152,10 @@ function leaveEnded(to: RouteLocationNormalized): void {
     heldLeave = null
   }
 }
-// A navigation ends in afterEach, or in onError when it threw (vue-router skips afterEach then). The router prints a
-// navigation error itself only while nobody listens for one, and no other part of the app does: so this handler prints
-// it as the router would, and the error stays visible while this page is open.
+// A navigation ends in afterEach, or in onError when it threw (vue-router skips afterEach then). Printing the error is
+// the router module's own handler's job.
 onScopeDispose(router.afterEach((to) => leaveEnded(to)))
-onScopeDispose(
-  router.onError((error: unknown, to) => {
-    leaveEnded(to)
-    console.error(error)
-  }),
-)
+onScopeDispose(router.onError((_error, to) => leaveEnded(to)))
 
 /**
  * Once the user's navigation that a save or a delete let go has ended: when it did not take the page away from where
