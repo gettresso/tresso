@@ -8,15 +8,17 @@ import { briefSettingsSchema, type BriefSettingsValues } from '@/forms/brief'
 import { useBriefStore } from '@/stores/brief'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 const store = useBriefStore()
 const loading = ref(true)
 /** The settings could not be read: the rows stay away, so nothing can overwrite what is stored with defaults. */
 const loadFailed = ref(false)
-/** Try again is reading the settings; a press meanwhile does nothing. */
+/** Try again is reading the settings; AttentionRow ignores a press meanwhile. */
 const retrying = ref(false)
 /** Try again failed as well: the row says so in other words, so the outcome is announced. */
 const retryFailed = ref(false)
@@ -76,6 +78,8 @@ function channelDescribedBy(channel: NotificationChannel): string | undefined {
 
 /** Save is on once something differs from what is stored, and off while a save is on its way. */
 const canSave = computed(() => !loading.value && !loadFailed.value && !saving.value && meta.value.dirty)
+/** Leaving asks while the form differs from what is stored, also while a save is on its way. */
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty })
 
 /** Channels in the order of the page, so the same choice never reads as a change. */
 function ordered(list: readonly NotificationChannel[]): NotificationChannel[] {
@@ -116,11 +120,10 @@ async function load(): Promise<boolean> {
 onMounted(load)
 
 /**
- * Reads the settings again; a press while it reads does nothing. Once they are there, focus goes to the first switch,
+ * Reads the settings again; the row is busy meanwhile. Once they are there, focus goes to the first switch,
  * as Try again is gone; when it fails again, the row says so in other words, which is announced.
  */
 async function retry(): Promise<void> {
-  if (retrying.value) return
   retrying.value = true
   try {
     if (await load()) {
@@ -214,15 +217,17 @@ function save(): void {
       <button type="submit" class="button button-primary save" :aria-disabled="canSave ? undefined : 'true'" :aria-busy="saving ? 'true' : undefined">Save</button>
     </header>
 
+    <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
+
     <!-- Busy while Try again reads; a second failure changes the words, so it is announced again. -->
-    <div v-if="loadFailed" :aria-busy="retrying ? 'true' : undefined">
-      <AttentionRow
-        tone="danger"
-        :text="retryFailed ? 'Your daily brief settings still could not be loaded.' : 'Your daily brief settings could not be loaded.'"
-        action="Try again"
-        @act="retry"
-      />
-    </div>
+    <AttentionRow
+      v-if="loadFailed"
+      tone="danger"
+      :text="retryFailed ? 'Your daily brief settings still could not be loaded.' : 'Your daily brief settings could not be loaded.'"
+      action="Try again"
+      :busy="retrying"
+      @act="retry"
+    />
     <p v-else-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
 
     <template v-else>

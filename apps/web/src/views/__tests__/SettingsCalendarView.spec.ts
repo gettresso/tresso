@@ -2,12 +2,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { MeetingPreferences, SchedulingPreferences } from '@tresso/core'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import ListRow from '@/components/ListRow.vue'
 import SettingsCalendarView from '../SettingsCalendarView.vue'
 
-function router() {
-  return createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/settings/meeting-apps', name: 'settings-meeting-apps', component: { template: '<div />' } }] })
+/** The page at its own address, so leaving it goes through the router. */
+function createAppRouter(): Router {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/settings/calendar', component: SettingsCalendarView },
+      { path: '/settings/meeting-apps', name: 'settings-meeting-apps', component: { template: '<div />' } },
+      { path: '/elsewhere', component: { render: () => h('p', 'Elsewhere') } },
+    ],
+  })
 }
 
 /** Form validation runs asynchronously; let it and the requests it starts finish. */
@@ -30,6 +39,7 @@ describe('SettingsCalendarView', () => {
   let holdGet: ((response: Response) => void) | null
   let holdPatch: ((response: Response) => void) | null
   let wrapper: VueWrapper | null = null
+  let router: Router
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
@@ -86,9 +96,24 @@ describe('SettingsCalendarView', () => {
   })
 
   async function mountView() {
-    wrapper = mount(SettingsCalendarView, { global: { plugins: [router()] }, attachTo: document.body })
+    router = createAppRouter()
+    await router.push('/settings/calendar')
+    wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
     await settle()
     return wrapper
+  }
+
+  type View = Awaited<ReturnType<typeof mountView>>
+
+  function button(view: View, text: string) {
+    return view.findAll('button').find((candidate) => candidate.text() === text)!
+  }
+
+  /** Starts leaving the page and lets it ask; `done` is the navigation, which waits for the answer. */
+  async function leave(): Promise<{ done: Promise<unknown> }> {
+    const done = router.push('/elsewhere')
+    await settle()
+    return { done }
   }
 
   const patches = () => requests.filter((request) => request.method === 'PATCH')
@@ -226,16 +251,19 @@ describe('SettingsCalendarView', () => {
 
     // Busy while it reads; a second press meanwhile does not read again, and a second failure is said in other words.
     holdGet = () => undefined
+    view.get<HTMLButtonElement>('.attention button').element.focus()
     await view.get('.attention button').trigger('click')
     await settle()
-    expect(view.get('[aria-busy="true"]').find('.attention').exists()).toBe(true)
+    expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
+    expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
     await view.get('.attention button').trigger('click')
     await settle()
     expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
     holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
     await settle()
     expect(view.get('.attention').text()).toContain('Your calendar settings still could not be loaded.')
-    expect(view.find('[aria-busy="true"]').exists()).toBe(false)
+    expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
+    expect(document.activeElement).toBe(view.get('.attention button').element)
 
     failGet = false
     holdGet = null
@@ -260,5 +288,71 @@ describe('SettingsCalendarView', () => {
     meeting = { ...meeting, apps: ['meet', 'teams', 'own', 'zoom'] }
     const withZoom = await mountView()
     expect(withZoom.findAll('[role="listitem"]')[1]!.text()).toContain('Google Meet, Microsoft Teams, Zoom and your own link.')
+  })
+  describe('leaving the page', () => {
+    it('asks while the switch is changed, and Keep editing stays with the change', async () => {
+      const view = await mountView()
+      await view.get('#calendar-plan-todos').trigger('click')
+
+      const leaving = (await leave()).done
+
+      const asked = view.get('[role="alertdialog"]')
+      expect(asked.text()).toContain('Discard your changes?')
+      expect(asked.text()).toContain('They were not saved.')
+      expect(document.activeElement).toBe(button(view, 'Keep editing').element)
+
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/settings/calendar')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(view.get('#calendar-plan-todos').attributes('aria-checked')).toBe('true')
+      expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBeUndefined()
+    })
+
+    it('leaves on Discard changes', async () => {
+      const view = await mountView()
+      await view.get('#calendar-plan-todos').trigger('click')
+
+      const leaving = (await leave()).done
+      await button(view, 'Discard changes').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.text()).toContain('Elsewhere')
+      expect(patches()).toEqual([])
+    })
+
+    it('leaves without asking when nothing changed', async () => {
+      const view = await mountView()
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+    })
+
+    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+      const view = await mountView()
+      await view.get('#calendar-plan-todos').trigger('click')
+      holdPatch = () => undefined
+      await view.get('form').trigger('submit')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+
+      holdPatch(new Response(JSON.stringify({ ...stored, planTodos: true })))
+      await settle()
+      expect(view.get('.result').text()).toBe('Saved. Your open todos are being planned.')
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
   })
 })

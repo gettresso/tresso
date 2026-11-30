@@ -9,9 +9,11 @@ import { useBatchesStore } from '@/stores/batches'
 import { useMailStore } from '@/stores/mail'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 const batches = useBatchesStore()
 const mail = useMailStore()
@@ -22,6 +24,10 @@ const saving = ref(false)
 const saveFailed = ref(false)
 /** The next batch after a save, to confirm it; gone once the form changes again. */
 const savedNext = ref<string | null>(null)
+/** Try again is reading the times; AttentionRow ignores a press meanwhile. */
+const retrying = ref(false)
+/** Try again failed as well: the row says so in other words, so the outcome is announced. */
+const retryFailed = ref(false)
 
 const { defineField, handleSubmit, errors, values, meta, resetForm, setErrors, validate } = useForm<BatchScheduleValues>({
   validationSchema: toTypedSchema(batchScheduleSchema),
@@ -37,6 +43,11 @@ const listError = computed(() => fieldErrors.value.times)
 const suggestingZone = computed(() => batches.schedule !== null && !batches.schedule.configured)
 /** Save is on once something changed, and on the first visit, where saving makes the proposed zone the user's. */
 const canSave = computed(() => !saving.value && (meta.value.dirty || suggestingZone.value))
+/**
+ * Leaving asks while the form differs from what is saved, also while a save is on its way. The device's zone on a first
+ * visit is a proposal, not a change of the user's: it alone does not ask.
+ */
+const { asking, question, discard, keep: keepEditing } = useDiscardGuard({ dirty: () => meta.value.dirty })
 /** The next batch as saved; hidden while the form holds changes that would move it. */
 const nextLabel = computed(() => (savedNext.value === null && !saving.value && !meta.value.dirty && !suggestingZone.value ? batches.nextBatchLabel : null))
 const full = computed(() => times.value.length >= MAX_BATCH_TIMES)
@@ -171,12 +182,22 @@ function save(): void {
   }
 }
 
-/** Loads the times again; once they are there, focus goes to the first one (or Add), as the button is gone. */
+/**
+ * Loads the times again; the row is busy meanwhile. Once they are there, focus goes to the first one (or Add), as the
+ * button is gone; when it fails again, the row says so in other words, which is announced.
+ */
 async function retry(): Promise<void> {
-  await batches.reload()
+  retrying.value = true
+  try {
+    await batches.reload()
+  } finally {
+    retrying.value = false
+  }
   if (batches.schedule === null) {
+    retryFailed.value = true
     return
   }
+  retryFailed.value = false
   await nextTick()
   const first = times.value[0]
   ;(first !== undefined ? timeInputs.get(first.key as number) : addButton.value)?.focus()
@@ -200,7 +221,16 @@ async function retry(): Promise<void> {
       </button>
     </header>
 
-    <AttentionRow v-if="batches.schedule === null && batches.error" tone="danger" text="Your batch times could not be loaded." action="Try again" @act="retry" />
+    <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keepEditing" />
+
+    <AttentionRow
+      v-if="batches.schedule === null && batches.error"
+      tone="danger"
+      :text="retryFailed ? 'Your batch times still could not be loaded.' : 'Your batch times could not be loaded.'"
+      action="Try again"
+      :busy="retrying"
+      @act="retry"
+    />
     <p v-else-if="batches.schedule === null" class="state" role="status"><LogoLoader /> Loading…</p>
 
     <template v-else>
