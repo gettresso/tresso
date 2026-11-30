@@ -113,6 +113,59 @@ describe('ListRow', () => {
     expect(rule('.meta')).toMatch(/white-space:\s*nowrap/)
   })
 
+  it('cuts by default: without `wrap` the row carries no wrap class', () => {
+    const view = mount(ListRow, { slots: { title: 'Kim Visser', line: 'kim@company.example', meta: 'Synced 13:01' } })
+
+    expect(view.get('.main').classes()).not.toContain('wrap')
+    expect(view.get('.main').classes()).not.toContain('open')
+  })
+
+  it('with `wrap` wraps a title and line that explain something, uncut, with the end parts and the mark at its top', () => {
+    const view = mount(ListRow, {
+      props: { wrap: true },
+      slots: {
+        mark: '<i class="logo" />',
+        title: 'Batched delivery',
+        line: 'Mail from newsletters@very-long-sender-address.example arrives in two batches a day instead of right away.',
+        meta: 'On',
+        action: '<button type="button">More</button>',
+      },
+    })
+
+    const main = view.get('.main')
+    expect(main.classes()).toContain('wrap')
+    // Title and line stay in their own places; only how they break changes.
+    expect([...main.element.children].map((child) => child.className)).toEqual(['mark', 'text', 'meta', 'action'])
+    expect(main.get('.text .title').text()).toBe('Batched delivery')
+    expect(main.get('.text .line').text()).toContain('instead of right away.')
+    for (const part of ['.main.wrap .title', '.main.wrap .line']) {
+      const body = rule(part)
+      expect(body).toMatch(/white-space:\s*normal/)
+      expect(body).toMatch(/overflow-wrap:\s*anywhere/)
+      // No ellipsis, and nothing clipped: descenders of the last line stay visible.
+      expect(body).toMatch(/text-overflow:\s*clip/)
+      expect(body).toMatch(/overflow:\s*visible/)
+    }
+    expect(rule('.main.wrap .meta')).toMatch(/align-self:\s*flex-start/)
+    expect(rule('.main.wrap .action')).toMatch(/align-self:\s*flex-start/)
+    expect(rule('.mark')).toMatch(/align-self:\s*flex-start/)
+    // The text column still gives way, so a wrapped row never widens its card.
+    expect(rule('.text')).toMatch(/min-width:\s*0/)
+  })
+
+  it('keeps the `text` slot as it was when `wrap` is set too', () => {
+    const view = mount(ListRow, {
+      props: { wrap: true },
+      slots: { text: '<input aria-label="Display name" />', action: '<button type="button">Save</button>' },
+    })
+
+    const main = view.get('.main')
+    expect(main.classes()).toEqual(expect.arrayContaining(['open', 'wrap']))
+    expect(main.get('.text').find('input[aria-label="Display name"]').exists()).toBe(true)
+    expect(main.find('.title').exists()).toBe(false)
+    expect(main.find('.line').exists()).toBe(false)
+  })
+
   it('has the sizes of the board: 14 by 16 padding, 12 between parts, 36 high, a hairline between rows', () => {
     expect(rule('.list-row')).toMatch(/padding:\s*14px 16px/)
     expect(rule('.list-row')).toMatch(/gap:\s*12px/)
