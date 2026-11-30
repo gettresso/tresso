@@ -478,6 +478,46 @@ export function expandOccurrences(events: Iterable<SyncedCalendarEvent>, from: n
 }
 
 /**
+ * The occurrence a link to an event names, as a calendar notification leads to one (calendarNotificationTarget): of
+ * the occurrences with recurrence id `recurrenceId` (null for an event that does not repeat), the one that takes its
+ * fields from the row `eventId` (its override, a row changing this and later occurrences, or the series or event
+ * itself), else the one of the series `eventId` (it got a row of its own after the link was made).
+ */
+export function namedOccurrence(occurrences: Iterable<Occurrence>, eventId: string, recurrenceId: string | null): Occurrence | null {
+  let ofSeries: Occurrence | null = null
+  for (const occurrence of occurrences) {
+    if (occurrence.recurrenceId !== recurrenceId) {
+      continue
+    }
+    if (occurrence.event.id === eventId) {
+      return occurrence
+    }
+    if (ofSeries === null && occurrence.seriesId === eventId) {
+      ofSeries = occurrence
+    }
+  }
+  return ofSeries
+}
+
+/**
+ * About when the occurrence a link names starts (see {@link namedOccurrence}), from the row the link names: within a
+ * day, to read the rows around it. The row's own start for an event that does not repeat and for the override of this
+ * occurrence; otherwise the occurrence's original start, moved as far as a row changing this and later occurrences
+ * moved its own. Null when the recurrence id is not one.
+ */
+export function namedOccurrenceNear(row: SyncedCalendarEvent, recurrenceId: string | null, readerZone: string): number | null {
+  if (recurrenceId === null || row.recurrenceId === recurrenceId) {
+    return instantOf(row.start, readerZone)
+  }
+  const original = parseRecurrenceKey(recurrenceId)
+  if (original === null) {
+    return null
+  }
+  const rangeStart = row.thisAndFuture && row.recurrenceId !== null ? parseRecurrenceKey(row.recurrenceId) : null
+  return rangeStart === null ? original : original + (instantOf(row.start, readerZone) - rangeStart)
+}
+
+/**
  * The instants a stored row can touch, for finding the rows a range needs: from its first start to the end of its
  * last occurrence, null when the series has no end (or one only expanding it can tell, a COUNT).
  */
