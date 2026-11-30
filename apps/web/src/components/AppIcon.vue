@@ -52,6 +52,11 @@ const paths = {
   error: ['M12 3a9 9 0 100 18 9 9 0 000-18z', 'M12 7v6', 'M12 16.5v.01'],
   link: ['M10 14a4.5 4.5 0 006.4 0l3.2-3.2a4.5 4.5 0 00-6.4-6.4L12 5.6', 'M14 10a4.5 4.5 0 00-6.4 0l-3.2 3.2a4.5 4.5 0 006.4 6.4l1.2-1.2'],
   settings: ['M4 6h9', 'M17 6h3', 'M13 4v4', 'M4 12h3', 'M11 12h9', 'M7 10v4', 'M4 18h11', 'M19 18h1', 'M15 16v4'],
+  // Delivery channels (the SettingsNotifications and SettingsBrief boards): the phone app, and desktop and browsers.
+  phone: ['M8 3h8a1 1 0 011 1v16a1 1 0 01-1 1H8a1 1 0 01-1-1V4a1 1 0 011-1z', 'M11 18h2'],
+  monitor: ['M4 5h16v11H4z', 'M8 20h8', 'M12 16v4'],
+  // A link that opens outside Tresso, in the browser (the ConnectFlow board).
+  external: ['M14 4h6v6', 'M20 4l-9 9', 'M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5'],
 } as const
 
 defineProps<{ name: keyof typeof paths; size?: number; label?: string }>()
