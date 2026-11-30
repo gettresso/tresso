@@ -139,7 +139,7 @@ describe('connecting a mail account', () => {
     globalThis.localStorage?.clear()
   })
 
-  async function mountView(path = '/settings/accounts/new') {
+  async function mountView(path = '/settings/accounts/new', options: { attach?: boolean } = {}) {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -152,7 +152,7 @@ describe('connecting a mail account', () => {
     await router.push(path)
     await router.isReady()
 
-    const wrapper = mount(AddAccountView, { global: { plugins: [router] } })
+    const wrapper = mount(AddAccountView, { global: { plugins: [router] }, attachTo: options.attach ? document.body : undefined })
     await settle()
     return Object.assign(wrapper, { router })
   }
@@ -188,7 +188,7 @@ describe('connecting a mail account', () => {
 
     expect(dialog(wrapper).text()).toContain('Step 1 of 3')
     expect(dialog(wrapper).get('h1').text()).toBe('Connect a mail account')
-    expect(dialog(wrapper).text()).toContain('Your mail stays with your provider. Passwords and sign-in tokens are encrypted, and you can disconnect at any time.')
+    expect(dialog(wrapper).text()).toContain('Your mail stays with your provider, and sign-ins are stored encrypted.')
     expect(dialog(wrapper).findAll('input').map((input) => input.attributes('type'))).toEqual(['email'])
     expect(dialog(wrapper).find('[aria-label="Back"]').exists()).toBe(false)
     expect(dialog(wrapper).findAll('button').map((candidate) => candidate.text().trim())).toEqual(['', 'Choose my provider myself', 'Continue'])
@@ -238,9 +238,9 @@ describe('connecting a mail account', () => {
       await enterAddress(wrapper, 'kim@company.example')
 
       expect(dialog(wrapper).text()).toContain('Step 2 of 3')
-      expect(dialog(wrapper).get('h1').text()).toBe('Open your browser to link your Microsoft 365 account')
-      expect(dialog(wrapper).text()).toContain("You sign in on Microsoft's own page and allow Tresso to read and send your mail. Tresso never sees your password.")
-      expect(dialog(wrapper).text()).toContain('kim@company.example uses Microsoft 365')
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Microsoft 365')
+      expect(dialog(wrapper).get('.cf-lead').text()).toBe('kim@company.example')
+      expect(dialog(wrapper).text()).toContain("You sign in on Microsoft's own page in your browser. Tresso never sees your password.")
       expect(dialog(wrapper).get('[role="switch"]').attributes('aria-checked')).toBe('true')
       expect(dialog(wrapper).find('input[type="password"]').exists()).toBe(false)
     })
@@ -249,14 +249,14 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView()
       await enterAddress(wrapper, 'kim@company.example')
 
-      await button(wrapper, 'Proceed in browser').trigger('click')
+      await button(wrapper, 'Continue in browser').trigger('click')
       await settle()
 
       const started = requests.filter((r) => r.path === '/api/v1/provider-authorizations')
       expect(started[started.length - 1]?.body).toEqual({ provider: 'microsoft', features: ['mail', 'calendar'], emailAddress: 'kim@company.example' })
       expect(opened).toHaveBeenCalledWith(expect.stringContaining('https://accounts.google.example/'), '_blank', 'noopener')
       expect(dialog(wrapper).get('h1').text()).toBe('Finish in your browser')
-      expect(dialog(wrapper).text()).toContain('Waiting for Microsoft...')
+      expect(dialog(wrapper).text()).toContain('Waiting for Microsoft…')
 
       await button(wrapper, 'Open the page again').trigger('click')
       await settle()
@@ -265,7 +265,7 @@ describe('connecting a mail account', () => {
 
       await button(wrapper, 'Cancel').trigger('click')
       await settle()
-      expect(dialog(wrapper).get('h1').text()).toBe('Open your browser to link your Microsoft 365 account')
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Microsoft 365')
     })
 
     it('asks for mail alone when calendars are switched off', async () => {
@@ -274,7 +274,7 @@ describe('connecting a mail account', () => {
 
       await dialog(wrapper).get('[role="switch"]').trigger('click')
       await settle()
-      await button(wrapper, 'Proceed in browser').trigger('click')
+      await button(wrapper, 'Continue in browser').trigger('click')
       await settle()
 
       expect(lastStart()?.body).toEqual({ provider: 'google', features: ['mail'], emailAddress: 'kim@gmail.com' })
@@ -355,7 +355,7 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView('/settings/accounts/new?provider=microsoft&state=state-1&error=access_denied')
 
       expect(dialog(wrapper).get('h1').text()).toBe('Sign-in was cancelled')
-      expect(dialog(wrapper).text()).toContain('You closed the Microsoft page or chose not to give access. Nothing was connected.')
+      expect(dialog(wrapper).text()).toContain('Nothing was connected, and you can try again whenever you like.')
       await button(wrapper, 'Connect mail only').trigger('click')
       await settle()
 
@@ -397,7 +397,7 @@ describe('connecting a mail account', () => {
       await settle()
       await vi.advanceTimersByTimeAsync(400)
       await settle()
-      expect(dialog(wrapper).get('h1').text()).toBe('Open your browser to link your Google account')
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Google')
     })
 
     it('says an approval came back without claiming it', async () => {
@@ -410,7 +410,7 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView('/settings/accounts/new?provider=google&connectError=expired')
 
       expect(dialog(wrapper).get('[role="alert"]').text()).toBe('That sign-in took too long or was already used. Try again.')
-      expect(dialog(wrapper).get('h1').text()).toBe('Open your browser to link your Google account')
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Google')
       expect(requests.some((r) => r.path === '/api/v1/provider-connections')).toBe(false)
     })
   })
@@ -478,7 +478,7 @@ describe('connecting a mail account', () => {
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
       await button(wrapper, 'OOutlookOutlook.com, Hotmail and Live').trigger('click')
-      expect(dialog(wrapper).get('h1').text()).toBe('Open your browser to link your Outlook account')
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Outlook')
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
       await button(wrapper, "EExchangeYour company's own mail server").trigger('click')
@@ -575,7 +575,7 @@ describe('connecting a mail account', () => {
       await settle()
 
       expect(dialog(wrapper).get('h1').text()).toBe('Connecting kim@fastmail.com')
-      expect(dialog(wrapper).text()).toContain('We are checking that Tresso can sign in, read your mail and send mail for you.')
+      expect(dialog(wrapper).text()).toContain('Checking that Tresso can sign in, read your mail and send it.')
       expect(dialog(wrapper).findAll('li').map((item) => item.find('.label').text())).toEqual(['Signing in to imap.fastmail.com', 'Checking that Tresso can send mail', 'Finding your folders'])
 
       await button(wrapper, 'Cancel').trigger('click')
@@ -654,6 +654,77 @@ describe('connecting a mail account', () => {
       await button(wrapper, 'Add another account').trigger('click')
       expect(dialog(wrapper).get('h1').text()).toBe('Connect a mail account')
       expect((dialog(wrapper).get('input[type="email"]').element as HTMLInputElement).value).toBe('')
+    })
+  })
+
+  describe('the frame of every step', () => {
+    beforeEach(() => {
+      suggestions['kim@company.example'] = suggestion('kim@company.example', { provider: 'm365' })
+    })
+
+    it('keeps one width, and puts focus on the heading of each new step', async () => {
+      const wrapper = await mountView('/settings/accounts/new', { attach: true })
+      // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+      dialog(wrapper).element.setAttribute('open', '')
+      expect(dialog(wrapper).attributes('style')).toBeUndefined()
+
+      await enterAddress(wrapper, 'kim@company.example')
+      const heading = dialog(wrapper).get('h1')
+      expect(heading.text()).toBe('Connect Microsoft 365')
+      expect(heading.attributes('tabindex')).toBe('-1')
+      expect(document.activeElement).toBe(heading.element)
+      expect(dialog(wrapper).attributes('style')).toBeUndefined()
+      wrapper.unmount()
+    })
+
+    it('has no Back in the footer: the arrow in the head goes where it went', async () => {
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@company.example')
+
+      expect(dialog(wrapper).findAll('.cf-footer button').map((candidate) => candidate.text().trim())).toEqual(['Choose another provider', 'Continue in browser'])
+      await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
+      await settle()
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect a mail account')
+    })
+
+    it('says the calendars switch by its row, and asks for mail alone when it is off', async () => {
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@company.example')
+
+      const toggle = dialog(wrapper).get('[role="switch"]')
+      expect(dialog(wrapper).get(`#${toggle.attributes('aria-labelledby')}`).text()).toBe('Also sync my calendars')
+      expect(dialog(wrapper).get(`#${toggle.attributes('aria-describedby')}`).text()).toBe('Microsoft asks for calendar access on the same page.')
+    })
+
+    it('announces a busy step once, politely', async () => {
+      const wrapper = await mountView()
+      await dialog(wrapper).get('input[type="email"]').setValue('kim@company.example')
+      await dialog(wrapper).get('form').trigger('submit')
+      await flushPromises()
+
+      expect(dialog(wrapper).get('h1').text()).toBe('Finding your provider')
+      expect(dialog(wrapper).findAll('[role="status"]').map((region) => region.text())).toEqual(['Finding your provider.'])
+    })
+
+    it('shows a failed sign-in as a title and one sentence, announced once, politely', async () => {
+      connected = connection({ provider: 'microsoft', connected: null, connectError: 'denied' })
+      const wrapper = await mountView('/settings/accounts/new?provider=microsoft&state=state-1&error=access_denied')
+
+      expect(dialog(wrapper).get('h1').text()).toBe('Sign-in was cancelled')
+      expect(dialog(wrapper).get('.cf-intro .cf-lead').text()).toBe('Nothing was connected, and you can try again whenever you like.')
+      expect(dialog(wrapper).find('[role="alert"]').exists()).toBe(false)
+      expect(dialog(wrapper).get('[role="status"]').text()).toBe('Sign-in was cancelled. Nothing was connected, and you can try again whenever you like.')
+      expect(dialog(wrapper).findAll('.button-primary').map((candidate) => candidate.text())).toEqual(['Try again'])
+      expect(button(wrapper, 'Choose another provider').exists()).toBe(true)
+    })
+
+    it('asks for the approval without a link when the provider sent none', async () => {
+      connected = connection({ provider: 'microsoft', connected: null, connectError: 'admin_approval_required', approvalUrl: null })
+      const wrapper = await mountView('/settings/accounts/new?provider=microsoft&state=state-1&error=access_denied')
+
+      expect(dialog(wrapper).get('h1').text()).toBe('Your organization has to approve Tresso first')
+      expect(dialog(wrapper).get('.cf-intro .cf-lead').text()).toBe('This is a work account, so ask your IT team to approve Tresso and try again once they do.')
+      expect(dialog(wrapper).find('.approval-link').exists()).toBe(false)
     })
   })
 

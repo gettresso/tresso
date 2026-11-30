@@ -4,7 +4,8 @@ import { onBeforeUnmount, ref } from 'vue'
 /**
  * The link where an organization's administrator approves Tresso, with a button that copies it: the user cannot
  * approve it themselves and passes it on. Shown by the connect dialog and by the accounts page, wherever a provider
- * sign-in comes back asking for that approval.
+ * sign-in comes back asking for that approval. One row: the link, and its one outlined button (the offer row of the
+ * ConnectFlow board; the connect dialog gives it the dialog's sizes).
  */
 const props = defineProps<{ url: string }>()
 
@@ -38,6 +39,7 @@ onBeforeUnmount(() => {
   <div class="approval-link">
     <span class="url">{{ url }}</span>
     <button type="button" class="button copy" @click="copy">{{ copied ? 'Copied' : 'Copy link' }}</button>
+    <span class="visually-hidden" role="status">{{ copied ? 'Link copied.' : '' }}</span>
   </div>
   <p v-if="failed" class="copy-failed" role="alert">The link could not be copied. Select it and copy it by hand.</p>
 </template>
@@ -46,25 +48,28 @@ onBeforeUnmount(() => {
 .approval-link {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 18px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
+  gap: 12px;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 6px 6px 6px 12px;
+  border-radius: var(--radius-card);
+  background: var(--ground);
 }
 .url {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   color: var(--ink);
-  font: 400 13px var(--font-mono);
+  font: 400 13px/19px var(--font-mono);
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: all;
 }
-.button.copy {
+/* The outlined row button of the building blocks: 32 high. */
+.copy {
   flex-shrink: 0;
-  height: 34px;
-  padding: 0 14px;
+  height: 32px;
+  padding: 0 12px;
   border: 1px solid var(--line-strong);
   background: var(--paper);
   color: var(--ink);
@@ -74,5 +79,7 @@ onBeforeUnmount(() => {
   margin: 0;
   color: var(--danger);
   font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
 }
 </style>
