@@ -4,7 +4,7 @@ import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-rout
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import { VERDICTS, verdictLabel, type SmartInboxUpdate, type SyncedSmartInbox, type Verdict } from '@tresso/core'
-import { ApiError, errorMessage } from '@/api/errors'
+import { ApiError, serverSaid } from '@/api/errors'
 import FieldLabel from '@/forms/FieldLabel.vue'
 import { provideRequiredFields } from '@/forms/required'
 import { SMART_INBOX_INSTRUCTIONS_MAX, SMART_INBOX_NAME_MAX, smartInboxSchema, type SmartInboxValues } from '@/forms/smartInboxes'
@@ -13,11 +13,13 @@ import { useBatchesStore } from '@/stores/batches'
 import { useSmartInboxesStore } from '@/stores/smartInboxes'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 import MenuButton, { type MenuItem } from '@/components/MenuButton.vue'
 import SenderListField from '@/components/SenderListField.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 provideRequiredFields(smartInboxSchema)
 
@@ -81,6 +83,24 @@ watch(verdict, (next) => {
 // validation ran, and a quick Enter would otherwise find Save still off.
 const canSave = computed(() => !saving.value && !loading.value && (isNew.value ? smartInboxSchema.safeParse(values).success : meta.value.dirty))
 
+/**
+ * Changes are never thrown away silently: leaving the page (Cancel, Back, the settings menu, any in-app navigation)
+ * asks first while the form differs from what is saved, or a new smart inbox has something typed.
+ */
+const discardGuard = useDiscardGuard({
+  dirty: () => !loading.value && meta.value.dirty,
+  name: () => existing.value?.name,
+  title: () => (isNew.value ? 'Discard this new smart inbox?' : null),
+})
+const { asking, question } = discardGuard
+
+// One question at a time: asking about the changes closes the delete question.
+watch(asking, (open) => {
+  if (open) {
+    confirmingRemoval.value = false
+  }
+})
+
 const nameInput = ref<HTMLInputElement | null>(null)
 const instructionsInput = ref<HTMLTextAreaElement | null>(null)
 const more = ref<InstanceType<typeof MenuButton> | null>(null)
@@ -120,7 +140,9 @@ watch(
   () => [id.value, existing.value, mail.ready] as const,
   ([, smartInbox, ready], previous) => {
     if (!isNew.value && ready && smartInbox === null) {
-      void router.replace(LIST)
+      // Nothing is left to save the changes to: an open question closes, and leaving does not ask.
+      discardGuard.keep()
+      void discardGuard.withoutAsking(() => router.replace(LIST))
       return
     }
     const switched = previous === undefined || previous[0] !== id.value || previous[1] === null
@@ -177,12 +199,12 @@ async function focusFirstInvalid(): Promise<boolean> {
 }
 
 /**
- * The sentence of the red row for a failure no field shows. The server's own words when it refused the request (a
- * 4xx), else the connection: the request never arrived or the server could not answer.
+ * The sentence of the red row for a failure no field shows: the server's own words when it gave some, else the plain
+ * connection sentence (the request never arrived, or the answer gave no reason).
  */
 function failureText(start: string, retry: string, e: unknown): string {
-  if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
-    const said = errorMessage(e).trim()
+  const said = serverSaid(e)?.trim()
+  if (said) {
     return `${start} ${/[.!?]$/.test(said) ? said : `${said}.`}`
   }
 
@@ -196,7 +218,8 @@ function failureText(start: string, retry: string, e: unknown): string {
 async function leave(focusOn: string | null): Promise<void> {
   const target = focusOn === null ? null : router.resolve({ name: 'settings-smart-inbox', params: { smartInboxId: focusOn } }).href
   const list = router.resolve(LIST).href
-  const failed = await router.push(LIST)
+  // Only called once the changes are saved, deleted or discarded: the guard does not ask again.
+  const failed = await discardGuard.withoutAsking(() => router.push(LIST))
   if (failed) {
     return
   }
@@ -209,13 +232,18 @@ async function leave(focusOn: string | null): Promise<void> {
   link?.focus()
 }
 
-/** Back and Cancel: a plain click leaves through `leave`; a click that opens a new tab or window is the browser's. */
-function follow(event: MouseEvent): void {
+/**
+ * Back and Cancel: a plain click asks first when there are changes, then leaves through `leave`; "Keep editing" stays
+ * (the question gives focus back to the link). A click that opens a new tab or window is the browser's.
+ */
+async function follow(event: MouseEvent): Promise<void> {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
     return
   }
   event.preventDefault()
-  void leave(id.value)
+  if (await discardGuard.confirmLeave()) {
+    await leave(id.value)
+  }
 }
 
 const submit = handleSubmit(
@@ -258,13 +286,17 @@ function save(): void {
 
 async function askRemoval(): Promise<void> {
   failure.value = null
+  // One question at a time: a navigation still waiting on "Discard your changes?" stays here.
+  if (asking.value) {
+    discardGuard.keep()
+  }
   confirmingRemoval.value = true
   await nextTick()
   keepButton.value?.focus()
 }
 
 /** Closes the question; focus goes back to the More button that asked it. */
-async function keep(): Promise<void> {
+async function keepSmartInbox(): Promise<void> {
   confirmingRemoval.value = false
   await nextTick()
   more.value?.$el.querySelector('button')?.focus()
@@ -334,7 +366,9 @@ function saveShortcut(event: KeyboardEvent): void {
     <template v-else>
       <AttentionRow v-if="failure" tone="danger" :text="failure" />
 
-      <div v-if="confirmingRemoval" class="ask" role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" @keydown.esc.stop.prevent="keep">
+      <DiscardQuestion v-if="asking" v-bind="question" @discard="discardGuard.discard()" @keep="discardGuard.keep()" />
+
+      <div v-if="confirmingRemoval" class="ask" role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" @keydown.esc.stop.prevent="keepSmartInbox">
         <span class="ask-text">
           <span id="delete-title" class="row-title">Delete <span dir="auto">{{ existing?.name }}</span>?</span>
           <span id="delete-text" class="line">Its mail is sorted again into the other smart inboxes, on every device.</span>
@@ -342,7 +376,7 @@ function saveShortcut(event: KeyboardEvent): void {
         <button type="button" class="button outlined danger" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined" @click="remove">
           Delete smart inbox
         </button>
-        <button ref="keepButton" type="button" class="button button-quiet small" @click="keep">Keep it</button>
+        <button ref="keepButton" type="button" class="button button-quiet small" @click="keepSmartInbox">Keep it</button>
       </div>
 
       <div class="card padded">
