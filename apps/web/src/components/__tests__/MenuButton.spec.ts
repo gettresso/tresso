@@ -206,7 +206,71 @@ function rule(selector: string): string {
   return bodies.join('\n')
 }
 
+describe('MenuButton locked', () => {
+  function mountLocked(props: { locked: boolean; describedby?: string; variant?: 'more' }) {
+    return mount(MenuButton, {
+      props: { label: 'More for Support', menuLabel: 'More for Support', items: ITEMS, ...props },
+      attachTo: document.body,
+      global: { stubs: { teleport: false } },
+    })
+  }
+
+  it('stays focusable and readable but does not open, through aria-disabled, and says why', async () => {
+    for (const variant of [undefined, 'more'] as const) {
+      const view = mountLocked({ locked: true, describedby: 'page-saving', variant })
+      const trigger = view.get('button[aria-haspopup="menu"]')
+      expect(trigger.attributes('aria-disabled')).toBe('true')
+      expect(trigger.attributes('disabled')).toBeUndefined()
+      expect(trigger.attributes('aria-describedby')).toBe('page-saving')
+      ;(trigger.element as HTMLButtonElement).focus()
+      expect(document.activeElement).toBe(trigger.element)
+
+      await trigger.trigger('click')
+      await nextTick()
+      expect(menu()).toBeNull()
+      expect(trigger.attributes('aria-expanded')).toBe('false')
+
+      await view.setProps({ locked: false })
+      expect(trigger.attributes('aria-disabled')).toBeUndefined()
+      await trigger.trigger('click')
+      await nextTick()
+      expect(menu()).not.toBeNull()
+      view.unmount()
+    }
+  })
+
+  it('closes an open menu when it locks, with the focus back on the trigger', async () => {
+    const view = mountLocked({ locked: false })
+    const trigger = view.get('button[aria-haspopup="menu"]')
+    await trigger.trigger('click')
+    await nextTick()
+    expect(document.activeElement?.getAttribute('role')).toBe('menuitem')
+
+    await view.setProps({ locked: true })
+    await nextTick()
+    expect(menu()).toBeNull()
+    expect(document.activeElement).toBe(trigger.element)
+    view.unmount()
+  })
+
+  it('leaves the plain and the disabled trigger as they were', () => {
+    const plain = mountLocked({ locked: false })
+    expect(plain.get('button').attributes('aria-disabled')).toBeUndefined()
+    expect(plain.get('button').attributes('aria-describedby')).toBeUndefined()
+    plain.unmount()
+    const disabled = mount(MenuButton, { props: { label: 'Move', menuLabel: 'Move to', items: ITEMS, disabled: true } })
+    expect(disabled.get('button').attributes('disabled')).toBeDefined()
+    expect(disabled.get('button').attributes('aria-disabled')).toBeUndefined()
+    disabled.unmount()
+  })
+})
+
 describe('MenuButton styles from the Actions board', () => {
+  it('dims a disabled and a locked trigger alike, as every unavailable control', () => {
+    expect(rule('.tool:disabled')).toMatch(/opacity:\s*0\.4;/)
+    expect(rule(".tool[aria-disabled='true']")).toMatch(/opacity:\s*0\.4;/)
+  })
+
   it('highlights an item on hover and keyboard focus in the ground tint', () => {
     expect(rule('.item:hover')).toMatch(/background:\s*var\(--ground\)/)
     expect(rule('.item:focus')).toMatch(/background:\s*var\(--ground\)/)

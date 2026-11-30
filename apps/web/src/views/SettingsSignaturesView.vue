@@ -115,9 +115,14 @@ const size = computed(() => {
 
 const defaultForError = computed(() => Object.entries(errors.value).find(([path]) => path.startsWith('defaultFor'))?.[1] ?? null)
 
-function reset(): void {
+/** Fills the form with the saved signature, without touching an open question. */
+function refill(): void {
   const current = saved()
   resetForm({ values: { ...current, defaultFor: [...current.defaultFor] } })
+}
+
+function reset(): void {
+  refill()
   confirmingRemoval.value = false
 }
 
@@ -200,14 +205,20 @@ watch(
       }
       return
     }
+    // A delete on its way decides which signature opens next once it is done (the next one, or one picked meanwhile).
+    if (deleting.value) {
+      return
+    }
     if (selectedId.value !== NEW && selected.value === null) {
       // Deleted on another device: an open question about its changes closes, and nothing goes ahead on it.
       keepEditing()
       select(store.signatures[0]?.id ?? null)
       return
     }
-    if (selectedId.value !== NEW && !busy.value && !dirty.value) {
-      reset()
+    // A newer copy of the open signature (a sync): the form follows it while it holds no changes of its own, without
+    // closing an open question.
+    if (selectedId.value !== NEW && !saving.value && !dirty.value) {
+      refill()
     }
   },
   { immediate: true },
@@ -330,14 +341,6 @@ function submit(): void {
       saveButton.value?.focus()
     }
   })
-}
-
-/** More is unavailable while a save or a delete runs: a press does not open its menu. */
-function refuseWhileBusy(event: MouseEvent): void {
-  if (busy.value) {
-    event.preventDefault()
-    event.stopPropagation()
-  }
 }
 
 // One question at a time, the other way round too: asking about changes closes an open Delete question.
@@ -490,11 +493,11 @@ function saveShortcut(event: KeyboardEvent): void {
             ref="moreMenu"
             variant="more"
             class="more"
-            :class="{ unavailable: busy }"
             :label="moreLabel"
             :menu-label="moreLabel"
             :items="MORE_ITEMS"
-            @click.capture="refuseWhileBusy"
+            :locked="busy"
+            :describedby="saving ? SAVING_ID : undefined"
             @choose="chooseMore"
           />
         </div>
@@ -624,9 +627,8 @@ h2 {
   opacity: 0.4;
   cursor: default;
 }
-/* Discard changes, New signature and More while a save or a delete runs: dimmed alike, and a press does nothing. */
-.header .button[aria-disabled='true'],
-.more.unavailable {
+/* Discard changes and New signature while a save or a delete runs: dimmed as More and Save, and a press does nothing. */
+.header .button[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
 }
