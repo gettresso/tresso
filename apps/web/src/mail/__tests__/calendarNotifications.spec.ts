@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SyncedNotification } from '@tresso/core'
-import { CALENDAR_EXPIRES_MS, calendarForTheDesktop, calendarNotificationKey, calendarNotifications } from '../calendarNotifications'
+import { CALENDAR_EXPIRES_MS, calendarForTheDesktop, calendarNotificationKey, calendarNotifications, LATE_AFTER_START_MS } from '../calendarNotifications'
 import { FRESHNESS_MS } from '../mailNotifications'
 
 function notice(id: string, extra: Partial<SyncedNotification> = {}): SyncedNotification {
@@ -82,11 +82,29 @@ describe('calendarForTheDesktop', () => {
     const old = notice('old', { deliveredAt: new Date(since - FRESHNESS_MS - 1000).toISOString() })
     expect(calendarForTheDesktop([fresh, old], since, now, new Set())).toEqual([fresh])
 
-    // A computer that slept: what the server delivered meanwhile is shown, but not once the pushes would have expired.
+    // A computer that slept: what the server delivered meanwhile is shown, but not once the pushes would have expired
+    // (follow-ups here, which the start of their meeting does not make late).
     const later = since + 3 * 60 * 60_000
-    const recent = notice('recent', { deliveredAt: new Date(later - CALENDAR_EXPIRES_MS + 1000).toISOString() })
-    const expired = notice('expired', { deliveredAt: new Date(later - CALENDAR_EXPIRES_MS).toISOString() })
+    const recent = notice('recent', { kind: 'follow_up', deliveredAt: new Date(later - CALENDAR_EXPIRES_MS + 1000).toISOString() })
+    const expired = notice('expired', { kind: 'follow_up', deliveredAt: new Date(later - CALENDAR_EXPIRES_MS).toISOString() })
     expect(calendarForTheDesktop([recent, expired], since, later, new Set())).toEqual([recent])
+  })
+
+  it('leaves out what is late for its meeting, as the server would, counting from a delivery after the start', () => {
+    const at = (minutes: number) => new Date(since + minutes * 60_000).toISOString()
+    const ten = since + 60 * 60_000
+    // 10:00: the meeting started at 09:30, so a reminder delivered for it at 09:20 is late from 09:45 on.
+    const reminder = notice('reminder', { occurrenceStartsAt: at(30), deliveredAt: at(20) })
+    const leave = notice('leave', { kind: 'leave_now', occurrenceStartsAt: at(40), deliveredAt: at(25) })
+    // An alarm relative to the end, or a snooze, delivered after the start: late only 15 minutes after its delivery.
+    const snoozed = notice('snoozed', { occurrenceStartsAt: at(30), deliveredAt: at(50), round: 1 })
+    const brief = notice('brief', { kind: 'brief', occurrenceStartsAt: at(65), deliveredAt: at(50) })
+    const followUp = notice('follow', { kind: 'follow_up', occurrenceStartsAt: at(0), deliveredAt: at(35) })
+
+    expect(calendarForTheDesktop([reminder, leave, snoozed, brief, followUp], since, ten, new Set())).toEqual([snoozed, brief, followUp])
+    // Up to the moment the server would still deliver it, it is shown.
+    expect(calendarForTheDesktop([reminder], since, since + 30 * 60_000 + LATE_AFTER_START_MS, new Set())).toEqual([reminder])
+    expect(calendarForTheDesktop([snoozed], since, since + 50 * 60_000 + LATE_AFTER_START_MS + 1, new Set())).toEqual([])
   })
 
   it('never takes a round shown before, and takes the next round', () => {
