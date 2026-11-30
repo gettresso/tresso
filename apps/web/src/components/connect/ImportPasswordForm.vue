@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { guessedServers, type ServerSettings } from '@tresso/core'
 import { fieldErrors, manualSchema, serverErrors } from '@/forms/accounts'
 import ServerFields from '@/components/ServerFields.vue'
@@ -11,7 +11,8 @@ import type { ImportRow, PasswordValues } from './useAccountImport'
  * username and a password field marked up as a sign-in form, so a password manager offers the entry of this address.
  * "Change settings" (and a row without found settings) shows the servers to change, and then names where the password
  * goes before it is typed. Each new try (`attempt`) starts with an empty password field; a run that opens the row puts
- * the cursor there (`focusPassword`).
+ * the cursor there (`focusPassword`). Each message is tied to its field and is no alert of its own: a check that fails
+ * moves the focus to the first field to fix, so it is read there.
  */
 const props = defineProps<{ row: ImportRow; settingsShown: boolean; busy: boolean; allowUnencrypted: boolean; attempt: number; focusPassword: boolean }>()
 const emit = defineEmits<{ submit: [values: PasswordValues]; showSettings: [] }>()
@@ -22,6 +23,7 @@ const smtp = ref<ServerSettings>({ ...start.smtp })
 const username = ref(props.row.username)
 const password = ref('')
 const errors = ref<Record<string, string>>({})
+const form = ref<HTMLFormElement | null>(null)
 const passwordField = ref<HTMLInputElement | null>(null)
 
 watch(
@@ -37,19 +39,53 @@ onMounted(() => {
 /** The servers are shown to change when asked for, or when none were found. */
 const editing = computed(() => props.settingsShown || props.row.servers === null)
 
+/** Once the messages are drawn, the first field to fix takes the focus, so a screen reader reads it with its message. */
+async function focusFirstWrong(): Promise<void> {
+  await nextTick()
+  form.value?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
+}
+
+/** The form's own check of what is filled in, by the rules for a new account of this address's domain. */
+function check() {
+  return manualSchema(domainOf(props.row.address)).safeParse({ imap: imap.value, smtp: smtp.value, username: username.value, password: password.value })
+}
+
+/** Whether the last "Check and add" found something to fix. */
+const checkFailed = ref(false)
+
+// After a check that found something to fix, each message follows its field: it goes as soon as the field is fixed (and
+// comes back if it is broken again), as in an account's server settings. Before that, nothing is said while typing.
+watch([imap, smtp, username, password], () => {
+  if (!checkFailed.value) return
+  const parsed = check()
+  errors.value = parsed.success ? {} : fieldErrors(parsed.error)
+})
+
+/**
+ * "Check and add" is never `disabled`, so the focus stays on it while the list checks, until the list moves it on. While
+ * a check runs it is aria-disabled, and a press (a click, Enter or Space on it, Enter in a field) does nothing and
+ * announces nothing.
+ */
 function submit(): void {
-  const parsed = manualSchema(domainOf(props.row.address)).safeParse({ imap: imap.value, smtp: smtp.value, username: username.value, password: password.value })
+  if (props.busy) return
+  const parsed = check()
   if (!parsed.success) {
+    checkFailed.value = true
     errors.value = fieldErrors(parsed.error)
+    // While the found settings are folded away only the password can be changed: anything else to fix shows them, so
+    // the field is there to take the focus.
+    if (!editing.value && Object.keys(errors.value).some((path) => path !== 'password')) emit('showSettings')
+    void focusFirstWrong()
     return
   }
+  checkFailed.value = false
   errors.value = {}
   emit('submit', parsed.data)
 }
 </script>
 
 <template>
-  <form class="form" :aria-label="passwordLabel(row.address)" novalidate @submit.prevent="submit">
+  <form ref="form" class="form" :aria-label="passwordLabel(row.address)" novalidate @submit.prevent="submit">
     <div v-if="!editing && row.servers" class="found">
       <span class="found-text">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7" /></svg>
@@ -79,15 +115,27 @@ function submit(): void {
           class="input"
           :class="{ readonly: !editing }"
           :aria-invalid="errors.username ? 'true' : undefined"
+          :aria-describedby="errors.username ? `bulk-user-${row.id}-error` : undefined"
         />
-        <small v-if="errors.username" class="error" role="alert">{{ errors.username }}</small>
+        <small v-if="errors.username" :id="`bulk-user-${row.id}-error`" class="error">{{ errors.username }}</small>
       </div>
       <div class="field-box">
         <label :for="`bulk-password-${row.id}`" class="field-label">{{ passwordLabel(row.address) }}</label>
-        <input :id="`bulk-password-${row.id}`" ref="passwordField" v-model="password" type="password" name="password" autocomplete="current-password" maxlength="1024" class="input password" :aria-invalid="errors.password ? 'true' : undefined" />
-        <small v-if="errors.password" class="error" role="alert">{{ errors.password }}</small>
+        <input
+          :id="`bulk-password-${row.id}`"
+          ref="passwordField"
+          v-model="password"
+          type="password"
+          name="password"
+          autocomplete="current-password"
+          maxlength="1024"
+          class="input password"
+          :aria-invalid="errors.password ? 'true' : undefined"
+          :aria-describedby="errors.password ? `bulk-password-${row.id}-error` : undefined"
+        />
+        <small v-if="errors.password" :id="`bulk-password-${row.id}-error`" class="error">{{ errors.password }}</small>
       </div>
-      <button type="submit" class="add" :disabled="busy">{{ LIST.checkAndAdd }}</button>
+      <button type="submit" class="add" :aria-disabled="busy ? 'true' : undefined" :aria-busy="busy ? 'true' : undefined">{{ LIST.checkAndAdd }}</button>
     </div>
     <span class="note">{{ LIST.passwordNote }}</span>
   </form>
@@ -183,8 +231,12 @@ function submit(): void {
   white-space: nowrap;
   cursor: pointer;
 }
-.add:disabled {
-  opacity: 0.55;
+/*
+ * Check and add while a check runs: aria-disabled (never disabled, so it keeps the focus), dimmed, and a press does
+ * nothing. It has no hover or press effect of its own, so only the cursor changes besides the dim.
+ */
+.add[aria-disabled='true'] {
+  opacity: 0.4;
   cursor: default;
 }
 .goes-to {
@@ -198,8 +250,12 @@ function submit(): void {
   line-height: 17px;
   color: var(--ink-2);
 }
+/* The username and password messages read as the server fields' messages next to them: 13/19, 500, danger. */
 .error {
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
   color: var(--danger);
-  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 </style>

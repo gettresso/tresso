@@ -80,7 +80,9 @@ describe('ServerFields', () => {
           expect(describedBy).toBeTruthy()
           const message = wrapper.get(`[id="${describedBy}"]`)
           expect(message.text()).toBe(errors[name as keyof typeof errors])
-          expect(message.attributes('role')).toBe('alert')
+          // A description, read with the field that takes focus; never an alert of its own.
+          expect(message.attributes('role')).toBeUndefined()
+          expect(message.attributes('aria-live')).toBeUndefined()
         }
         // Every id is its own.
         const ids = Object.values(fields).map((field) => field.attributes('aria-describedby'))
@@ -166,6 +168,31 @@ describe('ServerFields', () => {
     }
   })
 
+  it('announces none of its messages, in either layout, however many fields are wrong', () => {
+    const errors = { host: 'Enter the server name.', port: 'Use a number from 1 to 65535.', security: 'Choose how to connect.' }
+    for (const compact of [false, true]) {
+      const empty: ServerSettings = { host: '', port: 0, security: 'tls' }
+      const form = mount(
+        defineComponent({
+          setup: () => () =>
+            h('form', [
+              h(ServerFields, { protocol: 'imap', title: 'Incoming mail', modelValue: empty, errors, compact }),
+              h(ServerFields, { protocol: 'smtp', title: 'Outgoing mail', modelValue: empty, errors, compact }),
+            ]),
+        }),
+        { attachTo: document.body },
+      )
+
+      // Six messages, six described fields, and not one alert or live region: the form's own banner is the one alert.
+      expect(form.findAll('.error')).toHaveLength(6)
+      expect(form.findAll('[aria-describedby]')).toHaveLength(6)
+      expect(form.find('[role="alert"]').exists()).toBe(false)
+      expect(form.find('[role="status"]').exists()).toBe(false)
+      expect(form.find('[aria-live]').exists()).toBe(false)
+      form.unmount()
+    }
+  })
+
   it('puts the messages under the whole compact row, in the order of the fields', () => {
     const wrapper = mount(ServerFields, {
       props: {
@@ -196,6 +223,14 @@ describe('ServerFields', () => {
 
     expect(wrapper.get('legend .status').text()).toBe('No answer')
     expect(wrapper.findAll('input').map((input) => input.attributes('aria-invalid'))).toEqual(['true', 'true'])
+  })
+
+  it('draws every message as content text, 13/19, under its field as under the compact row', () => {
+    const css = source.slice(source.indexOf('<style'))
+
+    // One rule for both layouts: under its field a message is a <small>, which would otherwise shrink below 13px.
+    expect(css).toMatch(/\n\.error \{\s*font-size: 13px;\s*line-height: 19px;\s*font-weight: 500;\s*color: var\(--danger\);/)
+    expect(css).not.toMatch(/\.messages \.error/)
   })
 
   it('lays the compact row out on a grid of its own, measured against its container, never with display: contents', () => {
