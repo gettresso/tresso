@@ -214,11 +214,18 @@ function pick(next: 'local' | 'all'): void {
   void ask(next === 'all' ? 'copy' : 'remove')
 }
 
-/** Switches the place, shown as picked while it saves, and the saved place again after a failure. */
+/**
+ * Switches the place, shown as picked while it saves, and the saved place again after a failure. The question (or the
+ * number question) goes with the press, so the place being saved takes the focus at once: locked while its switch runs
+ * (aria-disabled, a press does nothing), it keeps the focus until the switch is done.
+ */
 async function savePlace(to: 'local' | 'all', consent: RelayConsent): Promise<void> {
   savingPlace.value = to
   try {
-    if (await wa.switchMode(to, consent)) {
+    const switching = wa.switchMode(to, consent)
+    await nextTick()
+    placeButtons.value[to === 'all' ? 1 : 0]?.focus()
+    if (await switching) {
       place.value = to
     }
   } finally {
@@ -359,7 +366,8 @@ onUnmounted(() => {
           class="place"
           :class="{ on: shownPlace === option.id }"
           :aria-checked="shownPlace === option.id"
-          :disabled="!wa.connected || wa.busy !== null"
+          :aria-disabled="savingPlace !== null ? 'true' : undefined"
+          :disabled="!wa.connected || (wa.busy !== null && savingPlace === null)"
           @click="pick(option.id)"
         >
           <span class="ring"><span class="dot" /></span>
@@ -597,7 +605,8 @@ h1 {
   background: var(--selected);
   box-shadow: inset 0 0 0 1px var(--focus);
 }
-.place:disabled {
+.place:disabled,
+.place[aria-disabled='true'] {
   cursor: default;
 }
 .ring {
@@ -624,10 +633,12 @@ h1 {
   background: var(--focus);
 }
 /*
- * While a place cannot be picked (not connected yet, or something runs) only its control dims, to the one dim value of
- * an unavailable control: the ring. The title and the note say what the place means, so they stay at full strength.
+ * While a place cannot be picked (not connected yet, something runs, or locked while its own switch runs) only its
+ * control dims, to the one dim value of an unavailable control: the ring. The title and the note say what the place
+ * means, so they stay at full strength.
  */
-.place:disabled .ring {
+.place:disabled .ring,
+.place[aria-disabled='true'] .ring {
   opacity: 0.4;
 }
 .place-text {

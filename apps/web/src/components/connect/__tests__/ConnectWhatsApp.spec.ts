@@ -251,6 +251,49 @@ describe('ConnectWhatsApp', () => {
     expect(checked()).toEqual(['true', 'false'])
   })
 
+  it('gives the focus to the place being saved the moment the question goes, locked until its switch is done', async () => {
+    starts()
+    connects()
+    let finish!: (switched: boolean) => void
+    const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(() => {
+      wa.busy = 'mode'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const places = () => wrapper.findAll('[role="radio"]')
+    ;(places()[1]!.element as HTMLButtonElement).focus()
+    await places()[1]!.trigger('click')
+    await flushPromises()
+    const copy = wrapper.get('[role="alertdialog"]').findAll('button')[0]!
+    ;(copy.element as HTMLButtonElement).focus()
+    await copy.trigger('click')
+    await flushPromises()
+    expect(switchMode).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+    // The question went with Copy: the place being saved has the focus, picked and locked (not off).
+    expect(document.activeElement).toBe(places()[1]!.element)
+    expect(places()[1]!.attributes('aria-checked')).toBe('true')
+    expect(places().map((place) => [place.attributes('aria-disabled'), place.attributes('disabled')])).toEqual([
+      ['true', undefined],
+      ['true', undefined],
+    ])
+    // A press meanwhile does nothing: no second question, no second switch.
+    await places()[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(switchMode).toHaveBeenCalledTimes(1)
+
+    wa.busy = null
+    finish(true)
+    await flushPromises()
+    expect(document.activeElement).toBe(places()[1]!.element)
+    expect(places()[1]!.attributes('aria-checked')).toBe('true')
+    expect(places()[1]!.attributes('aria-disabled')).toBeUndefined()
+  })
+
   it('keeps the words of a place outside its ring, the one part that dims while it cannot be picked', async () => {
     starts()
     connects()
