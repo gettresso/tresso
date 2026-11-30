@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { createMemoryHistory, createRouter, type Router } from 'vue-router'
+import { defineComponent } from 'vue'
+import { createMemoryHistory, createRouter, RouterLink, RouterView, type Router } from 'vue-router'
 import type { SmartInbox, SyncedSmartInbox } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
 import SettingsSmartInboxEditView from '../SettingsSmartInboxEditView.vue'
@@ -18,20 +19,43 @@ async function settle(): Promise<void> {
   }
 }
 
+/** The list page as far as these tests need it: a link per smart inbox and one for a new one. */
+const ListStub = defineComponent({
+  components: { RouterLink },
+  template: `<div>
+    <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: 'invoices' } }">Edit Invoices</RouterLink>
+    <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: 'saved' } }">Edit Saved</RouterLink>
+    <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: 'new' } }">New smart inbox</RouterLink>
+  </div>`,
+})
+
+/** The settings shell: its menu entry for smart inboxes stays on screen while the page under it changes. */
+const Shell = defineComponent({
+  components: { RouterLink, RouterView },
+  template: `<div><nav><RouterLink :to="{ name: 'settings-smart-inboxes' }">Smart inboxes</RouterLink></nav><RouterView /></div>`,
+})
+
 describe('SettingsSmartInboxEditView', () => {
   const requests: { method: string; path: string; body: unknown }[] = []
+  /** How the next write answers: as the server would, not at all (no connection), refused, or held until released. */
+  let answer: 'normal' | 'offline' | 'refused' | 'held' = 'normal'
+  let release: (() => void) | null = null
   let router: Router
+  let wrapper: VueWrapper | null = null
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     requests.length = 0
+    answer = 'normal'
+    release = null
     const mail = useMailStore()
     mail.ready = true
     mail.smartInboxes = [
       smartInbox('todo', 'todo', { name: 'To do', verdict: 'do' }),
       smartInbox('invoices', null, { name: 'Invoices', verdict: 'do', includeSenders: ['@supplier.example'], instructions: 'Bills' }),
       smartInbox('newsletters', null, { name: 'Newsletters', verdict: 'know', batchDelivery: true }),
+      smartInbox('arabic', null, { name: 'فواتير', verdict: 'know' }),
     ]
     vi.spyOn(mail, 'syncNow').mockResolvedValue()
     vi.stubGlobal(
@@ -44,6 +68,17 @@ describe('SettingsSmartInboxEditView', () => {
         }
         const body = init?.body ? (JSON.parse(String(init.body)) as Partial<SmartInbox>) : undefined
         requests.push({ method, path: url.pathname, body })
+        if (answer === 'offline') {
+          throw new TypeError('Failed to fetch')
+        }
+        if (answer === 'refused') {
+          return new Response(JSON.stringify({ detail: 'You can have at most 50 smart inboxes' }), { status: 409 })
+        }
+        if (answer === 'held') {
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+        }
         if (method === 'DELETE') {
           return new Response(null, { status: 204 })
         }
@@ -56,7 +91,7 @@ describe('SettingsSmartInboxEditView', () => {
     router = createRouter({
       history: createMemoryHistory(),
       routes: [
-        { path: '/settings/smart-inboxes', name: 'settings-smart-inboxes', component: { template: '<p>list</p>' } },
+        { path: '/settings/smart-inboxes', name: 'settings-smart-inboxes', component: ListStub },
         { path: '/settings/smart-inboxes/:smartInboxId', name: 'settings-smart-inbox', component: SettingsSmartInboxEditView },
         { path: '/settings/batches', name: 'settings-batches', component: { template: '<p>batches</p>' } },
       ],
@@ -64,36 +99,119 @@ describe('SettingsSmartInboxEditView', () => {
   })
 
   afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    document.body.innerHTML = ''
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
     sessionStorage.clear()
   })
 
-  async function mountFor(id: string) {
+  /** The page inside the settings shell, in the document, so focus can be followed across pages. */
+  async function mountFor(id: string): Promise<VueWrapper> {
     await router.push({ name: 'settings-smart-inbox', params: { smartInboxId: id } })
     await router.isReady()
-    const wrapper = mount(SettingsSmartInboxEditView, { global: { plugins: [router] } })
+    wrapper = mount(Shell, { global: { plugins: [router] }, attachTo: document.body })
     await settle()
     return wrapper
   }
 
-  it('marks the required fields from the schema', async () => {
-    const wrapper = await mountFor('new')
+  function save(page: VueWrapper) {
+    return page.get('button[type="submit"]')
+  }
 
-    const required = wrapper.findAll('.field-label').filter((label) => label.find('.required').exists())
+  async function submit(page: VueWrapper): Promise<void> {
+    await page.get('form').trigger('submit')
+    await settle()
+  }
+
+  function active(): Element | null {
+    return document.activeElement
+  }
+
+  async function openDelete(page: VueWrapper): Promise<void> {
+    await page.get('button[aria-label="More for this smart inbox"]').trigger('click')
+    await settle()
+    const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((candidate) => candidate.textContent?.trim() === 'Delete smart inbox')
+    expect(item?.classList.contains('danger')).toBe(true)
+    item!.click()
+    await settle()
+  }
+
+  it('marks the required fields from the schema', async () => {
+    const page = await mountFor('new')
+
+    const required = page.findAll('.field-label').filter((label) => label.find('.required').exists())
     expect(required.map((label) => label.text().replace(/\s*\*\s*\(required\)$/, ''))).toEqual(['Name', 'Verdict for matching mail'])
   })
 
-  it('creates a smart inbox with its lists and verdict', async () => {
-    const wrapper = await mountFor('new')
+  it('heads the page by what it edits', async () => {
+    const own = await mountFor('invoices')
+    expect(own.get('h2').text()).toBe('Edit smart inbox')
+    expect(own.text()).toContain('Your own, all accounts. Changes apply to new mail and the last 30 days.')
+    own.unmount()
 
-    await wrapper.get('input[maxlength="80"]').setValue('Partners')
-    const include = wrapper.get('#include-senders')
+    const builtIn = await mountFor('todo')
+    expect(builtIn.text()).toContain('Built in, all accounts. Changes apply to new mail and the last 30 days.')
+    builtIn.unmount()
+
+    const fresh = await mountFor('new')
+    expect(fresh.get('h2').text()).toBe('New smart inbox')
+    expect(fresh.text()).toContain('Your own, all accounts.')
+    expect(fresh.get('#smart-inbox-instructions-help').text()).toBe('Describe in plain words what belongs here. Tresso sorts mail by it.')
+  })
+
+  it('shows Loading until the synced copy is there, with nothing to save', async () => {
+    useMailStore().ready = false
+    const page = await mountFor('invoices')
+
+    expect(page.get('[role="status"]').text()).toBe('Loading…')
+    expect(page.find('form input').exists()).toBe(false)
+    expect(save(page).attributes('aria-disabled')).toBe('true')
+    expect(save(page).attributes('disabled')).toBeUndefined()
+  })
+
+  it('keeps Save dimmed and doing nothing until something changed', async () => {
+    const page = await mountFor('invoices')
+
+    expect(save(page).attributes('aria-disabled')).toBe('true')
+    expect(save(page).attributes('disabled')).toBeUndefined()
+    ;(save(page).element as HTMLButtonElement).focus()
+    await submit(page)
+    await page.get('form').trigger('keydown', { key: 's', metaKey: true })
+    await settle()
+    expect(requests).toEqual([])
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+    expect(page.find('[role="status"]').exists()).toBe(false)
+    expect(active()).toBe(save(page).element)
+
+    await page.get('#smart-inbox-name').setValue('Bills')
+    await settle()
+    expect(save(page).attributes('aria-disabled')).toBeUndefined()
+
+    await page.get('#smart-inbox-name').setValue('Invoices')
+    await settle()
+    expect(save(page).attributes('aria-disabled')).toBe('true')
+  })
+
+  it('offers Save on a new smart inbox once it could be saved', async () => {
+    const page = await mountFor('new')
+
+    expect(save(page).attributes('aria-disabled')).toBe('true')
+    await page.get('#smart-inbox-name').setValue('Partners')
+    await settle()
+    expect(save(page).attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('creates a smart inbox with its lists and verdict, then focuses its link on the list', async () => {
+    const page = await mountFor('new')
+
+    await page.get('#smart-inbox-name').setValue('Partners')
+    const include = page.get('#include-senders')
     await include.setValue('@Partner.example, anna@else.example')
     await include.trigger('keydown', { key: 'Enter' })
-    await wrapper.get('input[value="delegate"]').setValue(true)
-    await wrapper.get('form').trigger('submit')
-    await settle()
+    await page.get('input[value="delegate"]').setValue(true)
+    await submit(page)
 
     expect(requests).toEqual([
       {
@@ -103,102 +221,278 @@ describe('SettingsSmartInboxEditView', () => {
       },
     ])
     expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Edit Saved')
   })
 
-  it('refuses an entry that is not an address or domain before asking the server', async () => {
-    const wrapper = await mountFor('invoices')
+  it('adds an entry on Enter in a list without sending the form', async () => {
+    const page = await mountFor('invoices')
 
-    const exclude = wrapper.get('#exclude-senders')
-    await exclude.setValue('supplier')
-    await exclude.trigger('keydown', { key: 'Enter' })
-    await wrapper.get('form').trigger('submit')
+    const include = page.get('#include-senders')
+    await include.setValue('anna@else.example')
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    include.element.dispatchEvent(enter)
     await settle()
 
+    expect(enter.defaultPrevented).toBe(true)
+    expect(page.text()).toContain('anna@else.example')
     expect(requests).toEqual([])
-    expect(wrapper.text()).toContain('Use an address (anna@example.com) or a domain (@example.com).')
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+  })
+
+  it('refuses an entry that is not an address or domain before asking the server, next to its list', async () => {
+    const page = await mountFor('invoices')
+
+    const exclude = page.get('#exclude-senders')
+    await exclude.setValue('supplier')
+    await exclude.trigger('keydown', { key: 'Enter' })
+    await submit(page)
+
+    expect(requests).toEqual([])
+    expect(page.get('#exclude-error').text()).toBe('Use an address (anna@example.com) or a domain (@example.com).')
+    expect(exclude.attributes('aria-invalid')).toBe('true')
+    expect(exclude.attributes('aria-describedby')).toBe('exclude-error')
+    expect(page.find('#exclude-help').exists()).toBe(false)
+    expect(active()).toBe(exclude.element)
+  })
+
+  it('asks for a name next to the field and puts the cursor there', async () => {
+    const page = await mountFor('invoices')
+
+    const name = page.get('#smart-inbox-name')
+    await name.setValue('')
+    await submit(page)
+
+    expect(requests).toEqual([])
+    expect(page.get('#smart-inbox-name-error').text()).toBe('Give the smart inbox a name.')
+    expect(name.attributes('aria-invalid')).toBe('true')
+    expect(name.attributes('aria-describedby')).toBe('smart-inbox-name-error')
+    expect(active()).toBe(name.element)
   })
 
   it('sends only what changed', async () => {
-    const wrapper = await mountFor('invoices')
+    const page = await mountFor('invoices')
 
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('Bills')
-    await wrapper.get('input[value="know"]').setValue(true)
-    await wrapper.get('form').trigger('submit')
+    expect((page.get('textarea').element as HTMLTextAreaElement).value).toBe('Bills')
+    await page.get('input[value="know"]').setValue(true)
+    await submit(page)
+
+    expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { verdict: 'know' } }])
+  })
+
+  it('saves with the keyboard shortcut once something changed', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('input[value="know"]').setValue(true)
+    await page.get('form').trigger('keydown', { key: 's', ctrlKey: true })
     await settle()
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { verdict: 'know' } }])
   })
 
-  it('switches automatic todos on for a smart inbox with the Do verdict', async () => {
-    const wrapper = await mountFor('invoices')
+  it('keeps Save dimmed while a save is under way', async () => {
+    answer = 'held'
+    const page = await mountFor('invoices')
 
-    await wrapper.get('#auto-create-todo').setValue(true)
-    await wrapper.get('form').trigger('submit')
+    await page.get('input[value="know"]').setValue(true)
+    await page.get('form').trigger('submit')
     await settle()
+    expect(save(page).attributes('aria-disabled')).toBe('true')
+    expect(save(page).attributes('aria-busy')).toBe('true')
+    await page.get('form').trigger('submit')
+    await settle()
+    expect(requests).toHaveLength(1)
+
+    release!()
+    await settle()
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+  })
+
+  it('switches automatic todos on for a smart inbox with the Do verdict', async () => {
+    const page = await mountFor('invoices')
+
+    const toggle = page.get('#auto-create-todo')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('aria-labelledby')).toBe('auto-create-todo-title')
+    expect(page.get('#auto-create-todo-title').text()).toBe('Auto-create todos')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await submit(page)
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { autoCreateTodo: true } }])
   })
 
-  it('switches automatic todos off with another verdict, and offers them only with Do', async () => {
+  it('switches automatic todos off with another verdict, and locks them with a reason', async () => {
     useMailStore().smartInboxes = [smartInbox('todo', 'todo', { name: 'To do', verdict: 'do', autoCreateTodo: true })]
-    const wrapper = await mountFor('todo')
-    expect((wrapper.get('#auto-create-todo').element as HTMLInputElement).checked).toBe(true)
+    const page = await mountFor('todo')
+    expect(page.get('#auto-create-todo').attributes('aria-checked')).toBe('true')
 
-    await wrapper.get('input[value="know"]').setValue(true)
+    await page.get('input[value="know"]').setValue(true)
     await settle()
-    expect(wrapper.get('#auto-create-todo').attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain('Only available with the Do verdict.')
-    await wrapper.get('form').trigger('submit')
-    await settle()
+    const toggle = page.get('#auto-create-todo')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(toggle.attributes('aria-disabled')).toBe('true')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-describedby')).toBe('auto-create-todo-help')
+    expect(page.get('#auto-create-todo-help').text()).toBe('Only available with the Do verdict.')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await submit(page)
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/todo', body: { verdict: 'know', autoCreateTodo: false } }])
   })
 
   it('turns batch delivery on and off with the rest of the form', async () => {
-    const wrapper = await mountFor('invoices')
+    const page = await mountFor('invoices')
 
-    const checkbox = wrapper.get<HTMLInputElement>('#batch-delivery')
-    expect(checkbox.element.checked).toBe(false)
-    expect(wrapper.get('label[for="batch-delivery"]').text()).toBe('Deliver in batches')
-    expect(wrapper.get('#batch-delivery-help').text()).toContain('Holds matches until 08:00, 12:00 and 17:00.')
-    await checkbox.setValue(true)
-    await wrapper.get('form').trigger('submit')
-    await settle()
+    const toggle = page.get('#batch-delivery')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(page.get('#batch-delivery-title').text()).toBe('Deliver in batches')
+    expect(page.get('#batch-delivery-help').text()).toContain('Holds matches until 08:00, 12:00 and 17:00.')
+    expect(page.get('#batch-delivery-help a').text()).toBe('Change batch times')
+    await toggle.trigger('click')
+    await submit(page)
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { batchDelivery: true } }])
 
-    wrapper.unmount()
+    page.unmount()
     requests.length = 0
     const batched = await mountFor('newsletters')
-    expect(batched.get<HTMLInputElement>('#batch-delivery').element.checked).toBe(true)
-    await batched.get('#batch-delivery').setValue(false)
-    await batched.get('form').trigger('submit')
-    await settle()
+    expect(batched.get('#batch-delivery').attributes('aria-checked')).toBe('true')
+    await batched.get('#batch-delivery').trigger('click')
+    await submit(batched)
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/newsletters', body: { batchDelivery: false } }])
   })
 
-  it('shows what the server refused on the field', async () => {
-    const wrapper = await mountFor('invoices')
+  it('shows what the server refused on the field, without the red row', async () => {
+    const page = await mountFor('invoices')
 
-    await wrapper.get('input[maxlength="80"]').setValue('Taken')
-    await wrapper.get('form').trigger('submit')
-    await settle()
+    await page.get('#smart-inbox-name').setValue('Taken')
+    await submit(page)
 
-    expect(wrapper.get('input[maxlength="80"]').attributes('aria-invalid')).toBe('true')
+    const name = page.get('#smart-inbox-name')
+    expect(name.attributes('aria-invalid')).toBe('true')
+    expect(page.get('#smart-inbox-name-error').text()).toBe('You already have a smart inbox with this name.')
+    expect(active()).toBe(name.element)
+    expect(page.find('.attention').exists()).toBe(false)
     expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
   })
 
-  it('deletes only the user\'s own smart inboxes', async () => {
+  it('says once that the changes were not saved when the connection fails, and keeps them', async () => {
+    answer = 'offline'
+    const page = await mountFor('invoices')
+
+    await page.get('input[value="know"]').setValue(true)
+    ;(save(page).element as HTMLButtonElement).focus()
+    await submit(page)
+
+    const rows = page.findAll('.attention')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.attributes('role')).toBe('status')
+    expect(rows[0]!.classes()).toContain('danger')
+    expect(rows[0]!.text()).toBe('Your changes were not saved. Check your connection and save again.')
+    expect((page.get('input[value="know"]').element as HTMLInputElement).checked).toBe(true)
+    expect(save(page).attributes('aria-disabled')).toBeUndefined()
+    expect(active()).toBe(save(page).element)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+  })
+
+  it('gives the server\'s reason when it refused the save as a whole', async () => {
+    answer = 'refused'
+    const page = await mountFor('new')
+
+    await page.get('#smart-inbox-name').setValue('Partners')
+    await submit(page)
+
+    expect(page.get('.attention').text()).toBe('Your changes were not saved. You can have at most 50 smart inboxes.')
+  })
+
+  it('cancels back to the list with focus on the link that opened the page', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('#smart-inbox-name').setValue('Bills')
+    const cancel = page.findAll('a').find((link) => link.text() === 'Cancel')!
+    expect(cancel.attributes('href')).toBe('/settings/smart-inboxes')
+    await cancel.trigger('click')
+    await settle()
+
+    expect(requests).toEqual([])
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Edit Invoices')
+  })
+
+  it('cancels a new smart inbox with focus on New smart inbox', async () => {
+    const page = await mountFor('new')
+
+    await page.get('a[aria-label="Back to smart inboxes"]').trigger('click')
+    await settle()
+
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('New smart inbox')
+  })
+
+  it('offers no More menu on a built-in or a new smart inbox', async () => {
     const builtIn = await mountFor('todo')
+    expect(builtIn.find('button[aria-label="More for this smart inbox"]').exists()).toBe(false)
     expect(builtIn.text()).not.toContain('Delete smart inbox')
     builtIn.unmount()
 
-    const own = await mountFor('invoices')
-    await own.findAll('button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
-    await own.findAll('button.button-danger').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
+    const fresh = await mountFor('new')
+    expect(fresh.find('button[aria-label="More for this smart inbox"]').exists()).toBe(false)
+  })
+
+  it('asks before deleting, with focus on Keep it, and keeping returns focus to More', async () => {
+    const page = await mountFor('invoices')
+
+    await openDelete(page)
+    const ask = page.get('[role="alertdialog"]')
+    expect(page.get('#delete-title').text()).toBe('Delete Invoices?')
+    expect(page.get('#delete-text').text()).toBe('Its mail is sorted again into the other smart inboxes, on every device.')
+    expect(ask.attributes('aria-labelledby')).toBe('delete-title')
+    expect(active()?.textContent?.trim()).toBe('Keep it')
+
+    await page.findAll('button').find((button) => button.text() === 'Keep it')!.trigger('click')
+    await settle()
+
+    expect(page.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(active()).toBe(page.get('button[aria-label="More for this smart inbox"]').element)
+    expect(requests).toEqual([])
+  })
+
+  it('shows a typed name as text in its own direction', async () => {
+    const page = await mountFor('arabic')
+
+    await openDelete(page)
+    const name = page.get('#delete-title [dir="auto"]')
+    expect(name.text()).toBe('فواتير')
+    expect(page.get('#smart-inbox-name').attributes('dir')).toBe('auto')
+  })
+
+  it('deletes the user\'s own smart inbox and focuses Smart inboxes in the menu', async () => {
+    const page = await mountFor('invoices')
+
+    await openDelete(page)
+    await page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
     await settle()
 
     expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Smart inboxes')
+  })
+
+  it('keeps the question when the delete fails, and says so once', async () => {
+    answer = 'offline'
+    const page = await mountFor('invoices')
+
+    await openDelete(page)
+    const remove = page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!
+    ;(remove.element as HTMLButtonElement).focus()
+    await remove.trigger('click')
+    await settle()
+
+    expect(page.findAll('.attention').map((row) => row.text())).toEqual(['The smart inbox was not deleted. Check your connection and try again.'])
+    expect(page.find('[role="alertdialog"]').exists()).toBe(true)
+    expect(active()).toBe(remove.element)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
   })
 })

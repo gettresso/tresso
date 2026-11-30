@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import { VERDICTS, verdictLabel, type SmartInboxUpdate, type SyncedSmartInbox, type Verdict } from '@tresso/core'
@@ -12,9 +12,12 @@ import { useMailStore } from '@/stores/mail'
 import { useBatchesStore } from '@/stores/batches'
 import { useSmartInboxesStore } from '@/stores/smartInboxes'
 import AppIcon from '@/components/AppIcon.vue'
-import SenderListField from '@/components/SenderListField.vue'
-import KeyShortcut from '@/components/KeyShortcut.vue'
+import AttentionRow from '@/components/AttentionRow.vue'
+import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
+import MenuButton, { type MenuItem } from '@/components/MenuButton.vue'
+import SenderListField from '@/components/SenderListField.vue'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 
 provideRequiredFields(smartInboxSchema)
 
@@ -24,13 +27,24 @@ const store = useSmartInboxesStore()
 const mail = useMailStore()
 const batches = useBatchesStore()
 
+const LIST: RouteLocationRaw = { name: 'settings-smart-inboxes' }
+
 const id = computed(() => (typeof route.params.smartInboxId === 'string' ? route.params.smartInboxId : 'new'))
 const isNew = computed(() => id.value === 'new')
 const existing = computed<SyncedSmartInbox | null>(() => store.smartInboxes.find((s) => s.id === id.value) ?? null)
+/** Only a smart inbox the user made can be deleted; one that came with Tresso has no More menu. */
+const deletable = computed(() => !isNew.value && existing.value !== null && !existing.value.builtin)
+const loading = computed(() => !isNew.value && !mail.ready)
 
 const saving = ref(false)
-const error = ref<string | null>(null)
+/** What the one red row says after a save or a delete failed for a reason no field shows; null when nothing failed. */
+const failure = ref<string | null>(null)
 const confirmingRemoval = ref(false)
+
+const MENU: MenuItem[] = [{ id: 'delete', label: 'Delete smart inbox', danger: true }]
+
+/** Save's keyboard shortcut, shown as the button's tooltip the way the board writes it. */
+const SHORTCUT = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? { shown: 'Cmd S', keys: 'Meta+S' } : { shown: 'Ctrl S', keys: 'Control+S' }
 
 const VERDICT_HELP: Record<Verdict, string> = {
   do: 'Matching mail is something for you to do.',
@@ -49,6 +63,7 @@ const [includeSenders] = defineField('includeSenders')
 const [excludeSenders] = defineField('excludeSenders')
 const [verdict] = defineField('verdict')
 const [autoCreateTodo] = defineField('autoCreateTodo')
+const [batchDelivery] = defineField('batchDelivery')
 
 // Todos come from mail to do: another verdict switches the setting off.
 watch(verdict, (next) => {
@@ -56,7 +71,20 @@ watch(verdict, (next) => {
     autoCreateTodo.value = false
   }
 })
-const [batchDelivery] = defineField('batchDelivery')
+
+/**
+ * Save waits for something to save: a change to a smart inbox, or a new one that could be saved as it stands. It stays
+ * focusable while it waits (aria-disabled), so focus is not lost when a save turns it off, and it is off while a save
+ * or a delete is under way.
+ */
+// A new one is checked against the schema here and now: the form's own validity follows a typed key only after its
+// validation ran, and a quick Enter would otherwise find Save still off.
+const canSave = computed(() => !saving.value && !loading.value && (isNew.value ? smartInboxSchema.safeParse(values).success : meta.value.dirty))
+
+const nameInput = ref<HTMLInputElement | null>(null)
+const instructionsInput = ref<HTMLTextAreaElement | null>(null)
+const more = ref<InstanceType<typeof MenuButton> | null>(null)
+const keepButton = ref<HTMLButtonElement | null>(null)
 
 onMounted(() => void batches.load())
 
@@ -92,7 +120,7 @@ watch(
   () => [id.value, existing.value, mail.ready] as const,
   ([, smartInbox, ready], previous) => {
     if (!isNew.value && ready && smartInbox === null) {
-      void router.replace({ name: 'settings-smart-inboxes' })
+      void router.replace(LIST)
       return
     }
     const switched = previous === undefined || previous[0] !== id.value || previous[1] === null
@@ -121,47 +149,154 @@ function changes(current: SmartInboxValues): SmartInboxUpdate {
   return changed
 }
 
-async function run(action: () => Promise<void>): Promise<void> {
+/** The field each part of the form reports its errors on, in the order the page shows them. */
+const FIELDS = ['name', 'instructions', 'includeSenders', 'excludeSenders', 'autoCreateTodo'] as const
+
+function fieldOf(path: string): (typeof FIELDS)[number] | null {
+  return FIELDS.find((field) => path === field || path.startsWith(`${field}[`) || path.startsWith(`${field}.`)) ?? null
+}
+
+/** Moves focus to the first field that says what is wrong; false when no field does. */
+async function focusFirstInvalid(): Promise<boolean> {
+  await nextTick()
+  const shown = new Set(Object.keys(errors.value).map(fieldOf))
+  const first = FIELDS.find((field) => shown.has(field))
+  const targets: Record<(typeof FIELDS)[number], () => HTMLElement | null> = {
+    name: () => nameInput.value,
+    instructions: () => instructionsInput.value,
+    includeSenders: () => document.getElementById('include-senders'),
+    excludeSenders: () => document.getElementById('exclude-senders'),
+    autoCreateTodo: () => document.getElementById('auto-create-todo'),
+  }
+  if (first === undefined) {
+    return false
+  }
+  targets[first]()?.focus()
+
+  return true
+}
+
+/**
+ * The sentence of the red row for a failure no field shows. The server's own words when it refused the request (a
+ * 4xx), else the connection: the request never arrived or the server could not answer.
+ */
+function failureText(start: string, retry: string, e: unknown): string {
+  if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+    const said = errorMessage(e).trim()
+    return `${start} ${/[.!?]$/.test(said) ? said : `${said}.`}`
+  }
+
+  return `${start} Check your connection and ${retry}.`
+}
+
+/**
+ * Back to the list. Focus goes to the link that opens what the user was on (the smart inbox's own link, or New smart
+ * inbox), and to the Smart inboxes entry of the settings menu when there is none, so it never drops to the page.
+ */
+async function leave(focusOn: string | null): Promise<void> {
+  const target = focusOn === null ? null : router.resolve({ name: 'settings-smart-inbox', params: { smartInboxId: focusOn } }).href
+  const list = router.resolve(LIST).href
+  const failed = await router.push(LIST)
+  if (failed) {
+    return
+  }
+  await nextTick()
+  if (document.activeElement !== null && document.activeElement !== document.body) {
+    return
+  }
+  const links = [...document.querySelectorAll<HTMLAnchorElement>('a[href]')]
+  const link = (target === null ? undefined : links.find((candidate) => candidate.getAttribute('href') === target)) ?? links.find((candidate) => candidate.getAttribute('href') === list)
+  link?.focus()
+}
+
+/** Back and Cancel: a plain click leaves through `leave`; a click that opens a new tab or window is the browser's. */
+function follow(event: MouseEvent): void {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+    return
+  }
+  event.preventDefault()
+  void leave(id.value)
+}
+
+const submit = handleSubmit(
+  async (current) => {
+    saving.value = true
+    failure.value = null
+    try {
+      let target = id.value
+      if (isNew.value) {
+        target = (await store.create(current)).id
+      } else {
+        const changed = changes(current)
+        if (Object.keys(changed).length > 0) {
+          await store.update(id.value, changed)
+        }
+      }
+      // Saved: the form holds what the server has, so another device's change is followed again.
+      resetForm({ values: current })
+      await leave(target)
+    } catch (e) {
+      // What the server refused shows on its field; anything else is the one red row.
+      const violations = e instanceof ApiError ? e.violations : {}
+      setErrors(violations)
+      const onField = Object.keys(violations).some((path) => fieldOf(path) !== null)
+      if (!onField || !(await focusFirstInvalid())) {
+        failure.value = failureText('Your changes were not saved.', 'save again', e)
+      }
+    } finally {
+      saving.value = false
+    }
+  },
+  () => void focusFirstInvalid(),
+)
+
+function save(): void {
+  if (canSave.value) {
+    void submit()
+  }
+}
+
+async function askRemoval(): Promise<void> {
+  failure.value = null
+  confirmingRemoval.value = true
+  await nextTick()
+  keepButton.value?.focus()
+}
+
+/** Closes the question; focus goes back to the More button that asked it. */
+async function keep(): Promise<void> {
+  confirmingRemoval.value = false
+  await nextTick()
+  more.value?.$el.querySelector('button')?.focus()
+}
+
+async function remove(): Promise<void> {
+  if (saving.value) {
+    return
+  }
   saving.value = true
-  error.value = null
+  failure.value = null
   try {
-    await action()
+    await store.remove(id.value)
+    await leave(null)
   } catch (e) {
-    error.value = errorMessage(e)
-    if (e instanceof ApiError) setErrors(e.violations)
+    // The question stays, with focus on its Delete button, so it can be tried again or kept.
+    failure.value = failureText('The smart inbox was not deleted.', 'try again', e)
   } finally {
     saving.value = false
   }
 }
 
-const save = handleSubmit((current) =>
-  run(async () => {
-    if (isNew.value) {
-      await store.create(current)
-    } else {
-      const changed = changes(current)
-      if (Object.keys(changed).length > 0) {
-        await store.update(id.value, changed)
-      }
-    }
-    await router.push({ name: 'settings-smart-inboxes' })
-  }),
-)
-
-function remove(): Promise<void> {
-  return run(async () => {
-    await store.remove(id.value)
-    await router.push({ name: 'settings-smart-inboxes' })
-  })
+function choose(item: string): void {
+  if (item === 'delete') {
+    void askRemoval()
+  }
 }
-
 
 function saveShortcut(event: KeyboardEvent): void {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
-    if (!saving.value) {
-      void save()
-    }
+    save()
   }
 }
 </script>
@@ -169,107 +304,149 @@ function saveShortcut(event: KeyboardEvent): void {
 <template>
   <form class="edit" aria-labelledby="edit-title" novalidate @submit.prevent="save" @keydown="saveShortcut">
     <header class="header">
-      <RouterLink :to="{ name: 'settings-smart-inboxes' }" class="back" aria-label="Back to smart inboxes"><AppIcon name="back" /></RouterLink>
+      <RouterLink v-slot="{ href }" :to="LIST" custom>
+        <a :href="href" class="back" aria-label="Back to smart inboxes" @click="follow"><AppIcon name="back" /></a>
+      </RouterLink>
       <span class="titles">
         <h2 id="edit-title">{{ isNew ? 'New smart inbox' : 'Edit smart inbox' }}</h2>
-        <span class="subtitle">
-          {{ existing?.builtin ? 'Built in' : 'Your own' }}, all accounts. Changes apply to new mail and the last 30 days.
-        </span>
+        <span class="subtitle">{{ existing?.builtin ? 'Built in' : 'Your own' }}, all accounts. Changes apply to new mail and the last 30 days.</span>
+      </span>
+      <span class="actions">
+        <RouterLink v-slot="{ href }" :to="LIST" custom>
+          <a :href="href" class="button button-quiet cancel" @click="follow">Cancel</a>
+        </RouterLink>
+        <button
+          type="submit"
+          class="button button-primary save"
+          :title="SHORTCUT.shown"
+          :aria-disabled="canSave ? undefined : 'true'"
+          :aria-busy="saving ? 'true' : undefined"
+          :aria-keyshortcuts="SHORTCUT.keys"
+        >
+          Save
+        </button>
+        <MenuButton v-if="deletable" ref="more" variant="more" label="More for this smart inbox" menu-label="More for this smart inbox" :items="MENU" @choose="choose" />
       </span>
     </header>
 
-    <p v-if="!isNew && !mail.ready" class="state" role="status"><LogoLoader /> Loading…</p>
+    <p v-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
 
     <template v-else>
-      <label class="field">
-        <FieldLabel name="name">Name</FieldLabel>
-        <input v-model="name" :maxlength="SMART_INBOX_NAME_MAX" autocomplete="off" :aria-invalid="errors.name ? 'true' : undefined" />
-        <small v-if="errors.name" class="error">{{ errors.name }}</small>
-      </label>
+      <AttentionRow v-if="failure" tone="danger" :text="failure" />
 
-      <label class="field">
-        <span class="label-row">
-          <FieldLabel name="instructions">Instructions</FieldLabel>
-          <span class="hint">Describe what belongs here in plain words, for AI classification</span>
+      <div v-if="confirmingRemoval" class="ask" role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" @keydown.esc.stop.prevent="keep">
+        <span class="ask-text">
+          <span id="delete-title" class="row-title">Delete <span dir="auto">{{ existing?.name }}</span>?</span>
+          <span id="delete-text" class="line">Its mail is sorted again into the other smart inboxes, on every device.</span>
         </span>
-        <textarea v-model="instructions" rows="3" :maxlength="SMART_INBOX_INSTRUCTIONS_MAX" :aria-invalid="errors.instructions ? 'true' : undefined" />
-        <small v-if="errors.instructions" class="error">{{ errors.instructions }}</small>
-      </label>
+        <button type="button" class="button outlined danger" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined" @click="remove">
+          Delete smart inbox
+        </button>
+        <button ref="keepButton" type="button" class="button button-quiet small" @click="keep">Keep it</button>
+      </div>
 
-      <div class="lists">
+      <div class="card padded">
+        <div class="field">
+          <FieldLabel name="name" tag="label" for="smart-inbox-name">Name</FieldLabel>
+          <input
+            id="smart-inbox-name"
+            ref="nameInput"
+            v-model="name"
+            dir="auto"
+            :maxlength="SMART_INBOX_NAME_MAX"
+            autocomplete="off"
+            :aria-invalid="errors.name ? 'true' : undefined"
+            :aria-describedby="errors.name ? 'smart-inbox-name-error' : undefined"
+          />
+          <span v-if="errors.name" id="smart-inbox-name-error" class="error">{{ errors.name }}</span>
+        </div>
+
+        <div class="field">
+          <FieldLabel name="instructions" tag="label" for="smart-inbox-instructions">Instructions</FieldLabel>
+          <textarea
+            id="smart-inbox-instructions"
+            ref="instructionsInput"
+            v-model="instructions"
+            dir="auto"
+            rows="3"
+            :maxlength="SMART_INBOX_INSTRUCTIONS_MAX"
+            :aria-invalid="errors.instructions ? 'true' : undefined"
+            :aria-describedby="errors.instructions ? 'smart-inbox-instructions-error' : 'smart-inbox-instructions-help'"
+          />
+          <span v-if="errors.instructions" id="smart-inbox-instructions-error" class="error">{{ errors.instructions }}</span>
+          <span v-else id="smart-inbox-instructions-help" class="line">Describe in plain words what belongs here. Tresso sorts mail by it.</span>
+        </div>
+      </div>
+
+      <div class="card padded lists">
         <div class="field">
           <FieldLabel name="includeSenders" tag="label" for="include-senders">Always include</FieldLabel>
-          <SenderListField id="include-senders" v-model="includeSenders" described-by="include-help" :invalid="listError('includeSenders') !== null" />
-          <small id="include-help" class="hint">Mail from these always lands here.</small>
-          <small v-if="listError('includeSenders')" class="error">{{ listError('includeSenders') }}</small>
+          <SenderListField
+            id="include-senders"
+            v-model="includeSenders"
+            :described-by="listError('includeSenders') ? 'include-error' : 'include-help'"
+            :invalid="listError('includeSenders') !== null"
+          />
+          <span v-if="listError('includeSenders')" id="include-error" class="error">{{ listError('includeSenders') }}</span>
+          <span v-else id="include-help" class="line">Mail from these always lands here.</span>
         </div>
         <div class="field">
           <FieldLabel name="excludeSenders" tag="label" for="exclude-senders">Never include</FieldLabel>
-          <SenderListField id="exclude-senders" v-model="excludeSenders" described-by="exclude-help" :invalid="listError('excludeSenders') !== null" />
-          <small id="exclude-help" class="hint">Wins over everything else, the include list too.</small>
-          <small v-if="listError('excludeSenders')" class="error">{{ listError('excludeSenders') }}</small>
+          <SenderListField
+            id="exclude-senders"
+            v-model="excludeSenders"
+            :described-by="listError('excludeSenders') ? 'exclude-error' : 'exclude-help'"
+            :invalid="listError('excludeSenders') !== null"
+          />
+          <span v-if="listError('excludeSenders')" id="exclude-error" class="error">{{ listError('excludeSenders') }}</span>
+          <span v-else id="exclude-help" class="line">Wins over everything else, the include list too.</span>
         </div>
       </div>
 
-      <fieldset class="verdict">
-        <FieldLabel name="verdict" tag="legend">Verdict for matching mail</FieldLabel>
-        <div class="segments">
-          <label v-for="option in VERDICTS" :key="option" class="segment" :class="[option, { on: verdict === option }]">
-            <input v-model="verdict" type="radio" name="verdict" :value="option" class="visually-hidden" />
-            <AppIcon :name="option" :size="15" /> {{ verdictLabel(option) }}
-          </label>
-        </div>
-        <small class="hint">{{ VERDICT_HELP[values.verdict ?? 'do'] }}</small>
-      </fieldset>
+      <div class="card">
+        <fieldset class="verdict" aria-describedby="verdict-help">
+          <FieldLabel name="verdict" tag="legend">Verdict for matching mail</FieldLabel>
+          <div class="segments">
+            <label v-for="option in VERDICTS" :key="option" class="segment" :class="{ on: verdict === option }">
+              <input v-model="verdict" type="radio" name="verdict" :value="option" class="visually-hidden" />
+              <AppIcon :name="option" :size="15" /> {{ verdictLabel(option) }}
+            </label>
+          </div>
+          <span id="verdict-help" class="line">{{ VERDICT_HELP[values.verdict ?? 'do'] }}</span>
+        </fieldset>
 
-      <div class="switch-row">
-        <span class="switch-text">
-          <FieldLabel name="autoCreateTodo" tag="label" for="auto-create-todo">Auto-create todos</FieldLabel>
-          <small id="auto-create-todo-help" class="hint">
-            {{ verdict === 'do' ? 'New unread mail that lands here becomes a todo, linked to the email.' : 'Only available with the Do verdict.' }}
-          </small>
-          <small v-if="errors.autoCreateTodo" class="error">{{ errors.autoCreateTodo }}</small>
-        </span>
-        <input
-          id="auto-create-todo"
-          v-model="autoCreateTodo"
-          type="checkbox"
-          role="switch"
-          class="switch"
-          :disabled="verdict !== 'do'"
-          aria-describedby="auto-create-todo-help"
-        />
-      </div>
-      <div class="switch-row">
-        <span class="switch-text">
-          <FieldLabel name="batchDelivery" tag="label" for="batch-delivery">Deliver in batches</FieldLabel>
-          <small id="batch-delivery-help" class="hint">
-            Holds matches until {{ batches.timesLabel ?? 'your next batch time' }}.
-            <RouterLink :to="{ name: 'settings-batches' }">Change batch times</RouterLink>
-          </small>
-        </span>
-        <input id="batch-delivery" v-model="batchDelivery" type="checkbox" role="switch" class="switch" aria-describedby="batch-delivery-help" />
-      </div>
-
-      <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-
-      <div class="actions">
-        <button type="submit" class="button button-primary" :disabled="saving">
-          Save <KeyShortcut keys="Mod+S" />
-        </button>
-        <RouterLink :to="{ name: 'settings-smart-inboxes' }" class="button button-quiet">Cancel</RouterLink>
-        <span class="spacer" />
-        <button v-if="!isNew && existing && !existing.builtin" type="button" class="button button-quiet" :disabled="saving" @click="confirmingRemoval = true">
-          Delete smart inbox
-        </button>
-      </div>
-
-      <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="delete-title">
-        <p id="delete-title"><strong>Delete {{ existing?.name }}?</strong></p>
-        <p>Its mail is sorted again into the other smart inboxes, on every device.</p>
-        <div class="actions">
-          <button type="button" class="button button-danger" :disabled="saving" @click="remove">Delete smart inbox</button>
-          <button type="button" class="button button-quiet" @click="confirmingRemoval = false">Keep it</button>
+        <div role="list" aria-label="For matching mail" class="options">
+          <ListRow>
+            <template #text>
+              <span id="auto-create-todo-title" class="row-title">Auto-create todos</span>
+              <span id="auto-create-todo-help" class="line">
+                {{ verdict === 'do' ? 'New unread mail that lands here becomes a todo, linked to the email.' : 'Only available with the Do verdict.' }}
+              </span>
+              <span v-if="errors.autoCreateTodo" id="auto-create-todo-error" class="error">{{ errors.autoCreateTodo }}</span>
+            </template>
+            <template #action>
+              <ToggleSwitch
+                id="auto-create-todo"
+                v-model="autoCreateTodo"
+                labelledby="auto-create-todo-title"
+                :describedby="errors.autoCreateTodo ? 'auto-create-todo-help auto-create-todo-error' : 'auto-create-todo-help'"
+                :locked="verdict !== 'do'"
+                :class="{ dimmed: verdict !== 'do' }"
+              />
+            </template>
+          </ListRow>
+          <ListRow>
+            <template #text>
+              <span id="batch-delivery-title" class="row-title">Deliver in batches</span>
+              <span id="batch-delivery-help" class="line">
+                Holds matches until {{ batches.timesLabel ?? 'your next batch time' }}.
+                <RouterLink :to="{ name: 'settings-batches' }" class="link">Change batch times</RouterLink>
+              </span>
+            </template>
+            <template #action>
+              <ToggleSwitch id="batch-delivery" v-model="batchDelivery" labelledby="batch-delivery-title" describedby="batch-delivery-help" />
+            </template>
+          </ListRow>
         </div>
       </div>
     </template>
@@ -281,15 +458,16 @@ function saveShortcut(event: KeyboardEvent): void {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 760px;
 }
 .header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 .back {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 36px;
@@ -297,188 +475,211 @@ function saveShortcut(event: KeyboardEvent): void {
   border-radius: var(--radius-control);
   color: var(--ink-2);
 }
+.back:hover {
+  background: var(--ground);
+}
 .titles {
   display: flex;
+  flex: 1 1 220px;
   flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 h2 {
   margin: 0;
-  font: 700 26px/32px var(--font-display);
+  font: 700 24px/30px var(--font-display);
 }
 .subtitle,
-.state {
-  margin: 0;
+.line {
   font-size: 13px;
+  line-height: 19px;
+  font-weight: 400;
   color: var(--ink-2);
 }
-.label-row {
+.state {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 24px 4px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-2);
+}
+.actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
   gap: 8px;
 }
-.hint {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-2);
+.cancel {
+  padding: 0 12px;
+  color: var(--ink);
+}
+/* Dimmed while there is nothing to save; it stays focusable, so focus is not lost when a save turns it off. */
+.save[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.save[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.save[aria-disabled='true']:active {
+  transform: none;
+}
+.card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.card.padded {
+  gap: 16px;
+  padding: 16px;
+}
+.card.lists {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+.field .line {
+  font-weight: 400;
 }
 .error {
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+  color: var(--danger);
+}
+.field input {
+  height: 36px;
+  padding: 0 10px;
+  border-color: var(--line-strong);
+  background: var(--paper);
 }
 textarea {
-  resize: vertical;
-  padding: 10px 12px;
+  display: block;
+  margin: 0;
+  padding: 8px 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--paper);
   color: var(--ink);
-  font: 400 14px/21px var(--font-ui);
+  font: 400 14px/20px var(--font-ui);
+  resize: vertical;
 }
 textarea[aria-invalid='true'] {
   border-color: var(--danger);
 }
-.lists {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 14px;
-}
+/* A fieldset lays its legend out of the flow of a flex box, so this one stacks as blocks with margins. */
 .verdict {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  min-width: 0;
   margin: 0;
-  padding: 0;
+  padding: 14px 16px;
   border: 0;
 }
 .verdict legend {
-  margin-bottom: 6px;
+  float: left;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 0;
   font-size: 13px;
+  line-height: 19px;
   font-weight: 600;
 }
+.verdict .line {
+  display: block;
+  margin-top: 8px;
+}
 .segments {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
-  max-width: 560px;
-  padding: 4px;
-  border-radius: var(--radius-card);
-  background: var(--ground);
+  clear: left;
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--tile);
 }
 .segment {
   display: flex;
   align-items: center;
-  justify-content: center;
   gap: 6px;
-  height: 36px;
-  border: 1.5px solid transparent;
+  height: 30px;
+  padding: 0 12px;
   border-radius: var(--radius-control);
   color: var(--ink-2);
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+}
+.segment.on {
+  background: var(--paper);
+  box-shadow: 0 1px 2px rgb(22 24 29 / 12%);
+  color: var(--ink);
 }
 .segment:focus-within {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
-.segment.on.do {
-  border-color: var(--do);
-  background: var(--do-soft);
-  color: var(--do);
+.options {
+  border-top: 1px solid var(--line);
 }
-.segment.on.delegate {
-  border-color: var(--delegate);
-  background: var(--delegate-soft);
-  color: var(--delegate);
-}
-.segment.on.know {
-  border-color: var(--know);
-  background: var(--know-soft);
-  color: var(--know);
-}
-.segment.on.none {
-  border-color: var(--ink);
-  background: var(--surface);
+.row-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
   color: var(--ink);
 }
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  max-width: 560px;
+.link {
+  color: var(--focus);
+  font-weight: 600;
+  text-decoration: none;
 }
-.switch-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.link:hover {
+  text-decoration: underline;
 }
-.switch {
-  appearance: none;
-  position: relative;
-  flex: none;
-  width: 40px;
-  height: 24px;
-  margin: 0;
-  border-radius: 12px;
-  background: var(--line-strong);
-  cursor: pointer;
-  transition: background-color 150ms ease;
-}
-.switch::after {
-  content: '';
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--paper);
-  transition: transform 150ms ease;
-}
-.switch:checked {
-  background: var(--do);
-}
-.switch:checked::after {
-  transform: translateX(16px);
-}
-.switch:disabled {
+/* The switch of a row that cannot change now reads as off; the row's line says why, in full contrast. */
+.dimmed {
   opacity: 0.5;
-  cursor: not-allowed;
 }
-.switch:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-@media (prefers-reduced-motion: reduce) {
-  .switch,
-  .switch::after {
-    transition: none;
-  }
-}
-.actions {
+.ask {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
 }
-.spacer {
-  flex: 1;
-}
-.confirm {
+.ask-text {
   display: flex;
+  flex: 1 1 260px;
   flex-direction: column;
-  gap: 8px;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  min-width: 0;
 }
-.confirm p {
-  margin: 0;
+.ask-text .row-title {
+  overflow-wrap: anywhere;
 }
-@media (max-width: 560px) {
-  .segments {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.outlined {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+}
+.outlined.danger {
+  color: var(--danger);
+}
+.outlined:hover {
+  background: color-mix(in srgb, var(--ink) 4.5%, var(--paper));
+}
+.outlined[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+.small {
+  height: 32px;
+  padding: 0 10px;
 }
 </style>
