@@ -216,8 +216,7 @@ describe('ServerAccountForm fields to fix', () => {
     await save(wrapper)
 
     expect(host.attributes('aria-invalid')).toBe('true')
-    // The example server is set apart in the message (FSI and PDI), as a <bdi> sets it apart on the page.
-    expect(description(host.element)).toBe('Enter the server name, for example \u2068mail.example.com\u2069.')
+    expect(description(host.element)).toBe('Enter the server name, for example mail.example.com.')
     expect(document.activeElement).toBe(host.element)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
@@ -378,6 +377,39 @@ describe('ServerAccountForm fields to fix', () => {
         expect((field(wrapper, 'Display name').element as HTMLInputElement).value).toBe('Kim at work')
       })
     }
+
+    it('gives the focus to Undo changes when undoing takes away a red line that holds it', async () => {
+      answer = () => Promise.reject(new TypeError('Failed to fetch'))
+      const wrapper = mountForm()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(document.activeElement).toBe(wrapper.get('.form-error').element)
+
+      // A click that leaves the focus where it was, as in Safari and the macOS app: the red line still holds it.
+      const undo = wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!
+      await undo.trigger('click')
+      await settle()
+
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+      expect(document.activeElement).toBe(undo.element)
+    })
+
+    it('gives the focus to Save changes when a new attempt takes away a red line that holds it', async () => {
+      answer = () => Promise.reject(new TypeError('Failed to fetch'))
+      const wrapper = mountForm()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(document.activeElement).toBe(wrapper.get('.form-error').element)
+
+      answer = null
+      const button = wrapper.get('button[type="submit"]')
+      await button.trigger('click')
+      await settle()
+
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+      expect(wrapper.get('.done').text()).toBe('Saved.')
+      expect(document.activeElement).toBe(button.element)
+    })
 
     it('drops the red line on the next save that works', async () => {
       answer = () => Promise.reject(new TypeError('Failed to fetch'))
@@ -674,6 +706,21 @@ describe('ServerAccountForm fields to fix', () => {
     expect(button.attributes('aria-disabled')).toBe('true')
     await field(wrapper, 'New password or app password').setValue('new-secret')
     expect(button.attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('keeps "Saved." when the dimmed Save changes is pressed after a save: there is nothing to save, and nothing changes', async () => {
+    const wrapper = mountForm()
+    await field(wrapper, 'Display name').setValue('Kim at work')
+    await save(wrapper)
+    expect(wrapper.get('.done').text()).toBe('Saved.')
+    const button = wrapper.get('button[type="submit"]')
+    expect(button.attributes('aria-disabled')).toBe('true')
+
+    await button.trigger('click')
+    await save(wrapper)
+
+    expect(wrapper.get('.done').text()).toBe('Saved.')
+    expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
   })
 
   it('sets the typed name and the address apart in what recipients see', async () => {

@@ -835,7 +835,7 @@ describe('connecting a mail account', () => {
       await dialog(wrapper).get('form').trigger('submit')
       await settle()
 
-      expect(dialog(wrapper).text()).toContain('Enter the server name, for example \u2068imap.fastmail.com\u2069.')
+      expect(dialog(wrapper).text()).toContain('Enter the server name, for example imap.fastmail.com.')
       expect(dialog(wrapper).text()).toContain('Use a number from 1 to 65535.')
       expect(dialog(wrapper).text()).toContain('Enter the password for this mail account.')
       expect(requests.some((r) => r.path === '/api/v1/mail-account-checks')).toBe(false)

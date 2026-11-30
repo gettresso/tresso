@@ -181,12 +181,25 @@ watch(
   },
 )
 
+const saveButton = ref<HTMLButtonElement | null>(null)
+const undoButton = ref<HTMLButtonElement | null>(null)
+
+/**
+ * Takes the red line away. After a failure no field could show, it holds the focus, and a click does not move the focus
+ * in Safari and the macOS app: while it still holds it, the focus goes to `next` first, so it never drops to the page.
+ */
+function dropRedLine(next: HTMLElement | null): void {
+  if (redLine.value !== null && document.activeElement === redLine.value) next?.focus()
+  error.value = null
+}
+
 // Nothing left to save (the user typed it back, undid it or saved it): the note about other changes has done its work,
-// and a red line about changes that were not saved no longer has changes to be about.
+// and a red line about changes that were not saved no longer has changes to be about. This is mostly Undo changes,
+// which takes the focus when the red line held it.
 watch(dirty, (now) => {
   if (now) return
   changedElsewhere.value = false
-  error.value = null
+  dropRedLine(undoButton.value)
 })
 
 /** Puts every field back to what is saved now, without any message under it. */
@@ -297,7 +310,8 @@ const check = handleSubmit(send, () => void focusFirstInvalid())
 function submit(): void {
   if (saving.value || !dirty.value) return
   message.value = null
-  error.value = null
+  // The press was on Save changes, which takes the focus when the red line held it.
+  dropRedLine(saveButton.value)
   void check()
 }
 </script>
@@ -379,6 +393,7 @@ function submit(): void {
 
     <div class="actions">
       <button
+        ref="saveButton"
         type="submit"
         class="button save"
         :class="primary ? 'button-primary' : 'button-quiet'"
@@ -388,7 +403,7 @@ function submit(): void {
       >
         Save changes
       </button>
-      <button type="button" class="button button-quiet undo" :aria-disabled="saving ? 'true' : undefined" :aria-describedby="describedby" @click="undo">Undo changes</button>
+      <button ref="undoButton" type="button" class="button button-quiet undo" :aria-disabled="saving ? 'true' : undefined" :aria-describedby="describedby" @click="undo">Undo changes</button>
     </div>
   </form>
 </template>
