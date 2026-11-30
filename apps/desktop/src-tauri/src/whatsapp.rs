@@ -20,6 +20,9 @@
 //! - How a run ended (and whether it starts again) is decided only once every line the bridge wrote before it exited
 //!   was read: its last event (a fatal code, a log out, a code nobody scanned) wins over the plain exit, however slow
 //!   the reader is. A process the bridge started that keeps the pipe open is not waited for.
+//! - Each state goes to the web view (`EVENT`) before anything else can read or change it: in the order the changes
+//!   happened, and before the call that made a change, or waited for one (a stop), returns. The web client takes each
+//!   one as the whole state.
 //! - The token is 32 random bytes from the OS, new for every process, and goes only into that process's environment
 //!   and the requests to it: never to the web view, a file, an event or the log. The port is one the OS hands out for
 //!   each start, and it is used only after it answered as this bridge (refused without the token, taken with it).
@@ -388,6 +391,10 @@ impl Default for Settings {
   }
 }
 
+/// Hands a state to the web view: Tauri's emit, which queues the event for the window and does not wait for it (with
+/// Tauri's `tracing` feature, which this app leaves off, it would wait for the main thread). It is called with the state
+/// lock held (`Shared::publish`), so it must never wait for another thread, since the main thread may be waiting for
+/// that lock (`whatsapp_state`, the stop at quit), and never call back into the bridge.
 type Emit = Arc<dyn Fn(&Snapshot) + Send + Sync>;
 
 /// The bridge Tresso started, managed as Tauri state.
@@ -546,7 +553,10 @@ impl Bridge {
     self.0.publish(inner)
   }
 
-  /// Stops the bridge Tresso started: its stdin closes, then SIGTERM, then SIGKILL, each after the grace time.
+  /// Stops the bridge Tresso started: its stdin closes, then SIGTERM, then SIGKILL, each after the grace time. Returns
+  /// once the stopped state was sent (`Shared::publish`): the web client makes its next call on the state a stop returns
+  /// (Cancel in the connect dialog stops, then starts again), and a stopped state sent after that call's own would undo
+  /// it.
   fn stop(&self) -> Snapshot {
     let _control = lock(&self.0.control);
     self.stop_now()
@@ -724,13 +734,17 @@ fn terminate(child: &Mutex<Child>) {
 }
 
 impl Shared {
+  /// Sends the state before the state lock is let go. The web client takes every state it gets as the whole state, so
+  /// they must reach it in the order they happened: a change another thread makes once it holds the lock goes out after
+  /// this one. And whoever takes the lock next finds this state sent: a stop waiting for the end of a run (`stop_now`)
+  /// returns only once the stopped state went out.
   fn publish(&self, inner: MutexGuard<'_, Inner>) -> Snapshot {
     let snapshot = inner.snapshot.clone();
-    drop(inner);
     let emit = lock(&self.emit).clone();
     if let Some(emit) = emit {
       emit(&snapshot);
     }
+    drop(inner);
     snapshot
   }
 
@@ -3052,6 +3066,51 @@ mod tests {
     assert_eq!(lock(&seen).last(), Some(&Snapshot::stopped(None)));
   }
 
+  /// The web client takes every state it gets as the whole state, so the states go out in the order they happened, also
+  /// when one is slow to send: a change made by a thread that saw the state before it (the port check, once the reader
+  /// took `linked`) is sent after it, and the last state sent is the one the bridge is in.
+  #[test]
+  fn sends_the_states_in_the_order_they_happened() {
+    let data = temp();
+    let (bridge, seen) = watched(quick(), &data);
+    bridge.connect(data.to_path_buf(), None, slow_recorder(&seen, |snapshot| snapshot.port.is_none()));
+    let linked = Snapshot { process: Process::Owned, link: Link::Linked, ..Snapshot::stopped(None) };
+    let reader = {
+      let shared = Arc::clone(&bridge.0);
+      let linked = linked.clone();
+      thread::spawn(move || {
+        let mut inner = lock(&shared.inner);
+        inner.snapshot = linked;
+        shared.publish(inner);
+      })
+    };
+    bridge.wait_until(|snapshot| snapshot.link == Link::Linked);
+    let listening = Snapshot { port: Some(4242), loopback_only: Some(true), ..linked.clone() };
+    {
+      let mut inner = lock(&bridge.0.inner);
+      inner.snapshot = listening.clone();
+      bridge.0.publish(inner);
+    }
+    reader.join().unwrap();
+    assert_eq!(*lock(&seen), [linked, listening]);
+  }
+
+  /// A stop returns only once the stopped state was sent, also when it is slow to send: the web client takes the state a
+  /// stop returns and makes its next call (Cancel in the connect dialog stops and starts again), whose state a stopped
+  /// state sent after it would undo.
+  #[cfg(unix)]
+  #[test]
+  fn a_stop_returns_only_once_the_stopped_state_was_sent() {
+    let data = temp();
+    let (bridge, seen) = watched(quick(), &data);
+    let fake = fake_bridge(&data, &format!("{STARTED}\n{UNTIL_STDIN_ENDS}"));
+    bridge.connect(data.to_path_buf(), Some(fake), slow_recorder(&seen, |snapshot| snapshot.process == Process::Stopped));
+    let started = bridge.start("u1");
+    assert_eq!(started.process, Process::Owned);
+    assert_eq!(bridge.stop(), Snapshot::stopped(None));
+    assert_eq!(*lock(&seen), [started, Snapshot::stopped(None)]);
+  }
+
   /// A fatal code that starting again cannot help ends the run with its failure and no restart; a passing one restarts
   /// until the crash window says stop, and then names the last one.
   #[cfg(unix)]
@@ -3225,6 +3284,29 @@ mod tests {
   fn recorder(seen: &Arc<Mutex<Vec<Snapshot>>>) -> Emit {
     let record = Arc::clone(seen);
     Arc::new(move |snapshot: &Snapshot| lock(&record).push(snapshot.clone()))
+  }
+
+  /// How long a slow send takes: far longer than a call needs to return once it may.
+  const SLOW_SEND: Duration = Duration::from_millis(300);
+
+  /// A recorder that is slow to send the states `slow` picks, as any send can be on a busy machine.
+  fn slow_recorder(seen: &Arc<Mutex<Vec<Snapshot>>>, slow: fn(&Snapshot) -> bool) -> Emit {
+    let record = Arc::clone(seen);
+    Arc::new(move |snapshot: &Snapshot| {
+      if slow(snapshot) {
+        thread::sleep(SLOW_SEND);
+      }
+      lock(&record).push(snapshot.clone());
+    })
+  }
+
+  /// Waits until `done`, at most 10 seconds, as `Bridge::wait_until` does for the state.
+  fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+      assert!(Instant::now() < deadline, "{what} never happened");
+      thread::sleep(Duration::from_millis(10));
+    }
   }
 
   /// A bridge state on `data`, recording every state it publishes; the binary comes with `fake_bridge`.
@@ -3806,7 +3888,8 @@ mod tests {
       let shared = Arc::clone(&bridge.0);
       thread::spawn(move || Bridge(shared).signed_out())
     };
-    thread::sleep(Duration::from_millis(50));
+    // The sign-out forgets the user once it holds the control lock, which the start then waits for.
+    wait_for("the sign-out", || bridge.user().is_none());
     bridge.start("u2");
     signing_out.join().unwrap();
     assert_eq!(bridge.user().as_deref(), Some("u2"));
@@ -3820,14 +3903,15 @@ mod tests {
     assert_eq!(bridge.store(), Err("no_store".to_string()));
   }
 
-  /// A stop that hangs (the bridge ignores its stdin and SIGTERM for a while) has forgotten the user's store already:
-  /// no read answers from it meanwhile.
+  /// A stop that hangs (the bridge ignores its stdin, here until the test lets it go) has forgotten the user's store
+  /// already: no read answers from it meanwhile.
   #[cfg(unix)]
   #[test]
   fn a_hanging_stop_reads_nothing_from_the_leaving_users_store() {
     let data = temp();
-    let (bridge, _) = watched(quick(), &data);
-    let fake = fake_bridge(&data, &format!("{STARTED}\nexec < /dev/null\ntrap 'sleep 0.3; exit 0' TERM\nidle"));
+    // A grace far longer than the test looks: the stop waits for the bridge until the test lets it go.
+    let (bridge, _) = watched(Settings { grace: Duration::from_secs(10), ..quick() }, &data);
+    let fake = fake_bridge(&data, &format!("{STARTED}\nexec < /dev/null\nwait_for let-go\nrm -f let-go\nexit 0"));
     bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
     for stop in [true, false] {
       bridge.start("u1");
@@ -3846,9 +3930,10 @@ mod tests {
           }
         })
       };
-      thread::sleep(Duration::from_millis(100));
-      assert_eq!(bridge.snapshot().process, Process::Owned, "still stopping");
+      wait_for("the stop", || bridge.store().is_err());
       assert_eq!(bridge.store(), Err("no_store".to_string()));
+      assert_eq!(bridge.snapshot().process, Process::Owned, "still stopping");
+      touch(&data, "u1", "let-go");
       stopping.join().unwrap();
     }
   }
