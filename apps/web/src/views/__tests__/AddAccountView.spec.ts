@@ -491,13 +491,13 @@ describe('connecting a mail account', () => {
       await button(wrapper, 'Choose my provider myself').trigger('click')
 
       expect(dialog(wrapper).findAll('.choice').filter((row) => row.attributes('aria-disabled') === 'true').map((row) => row.get('.choice-name').text())).toEqual(['Google', 'Outlook', 'Microsoft 365'])
-      expect(dialog(wrapper).text()).toContain('Signing in with Google or Microsoft is not available right now. You can still connect with a password.')
+      expect(dialog(wrapper).text()).toContain('Sign-in with Google or Microsoft is not available right now. You can still connect with a password.')
     })
 
     it('asks for the address on the next step when it was skipped', async () => {
       const wrapper = await mountView()
       await button(wrapper, 'Choose my provider myself').trigger('click')
-      await button(wrapper, 'Set up manuallyAny provider with IMAP and SMTP').trigger('click')
+      await button(wrapper, 'Set up manuallyAny other mail server').trigger('click')
 
       expect(dialog(wrapper).find('input[type="email"]').exists()).toBe(true)
       await dialog(wrapper).get('input[type="email"]').setValue('kim@studio-noord.example')
@@ -527,7 +527,7 @@ describe('connecting a mail account', () => {
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
       await enterAddress(wrapper, 'kim@studio-noord.example')
-      await button(wrapper, 'Set up manuallyAny provider with IMAP and SMTP').trigger('click')
+      await button(wrapper, 'Set up manuallyAny other mail server').trigger('click')
 
       expect(dialog(wrapper).findAll('input.mono').map((input) => (input.element as HTMLInputElement).value)).toEqual(['imap.studio-noord.example', '993', 'smtp.studio-noord.example', '465'])
       expect((dialog(wrapper).find('input[type="password"]').element as HTMLInputElement).value).toBe('')

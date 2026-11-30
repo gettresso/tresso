@@ -28,7 +28,7 @@ describe('ConnectPicker', () => {
       ['iCloud', 'iCloud, me.com and mac.com'],
       ['Yahoo', 'Yahoo Mail'],
       ['Exchange', "Your company's own mail server"],
-      ['Set up manually', 'Any provider with IMAP and SMTP'],
+      ['Set up manually', 'Any other mail server'],
     ])
     // The real marks, chosen from the provider: Google's, Microsoft's for both Microsoft rows, the mail icon otherwise.
     expect(rows(wrapper).map((candidate) => candidate.get('.provider-mark').classes().find((name) => ['google', 'microsoft', 'mail'].includes(name)))).toEqual([
@@ -78,7 +78,7 @@ describe('ConnectPicker', () => {
     const off = rows(wrapper).filter((candidate) => candidate.attributes('aria-disabled') === 'true')
     expect(off.map((candidate) => candidate.get('.choice-name').text())).toEqual(['Google', 'Outlook', 'Microsoft 365'])
     const reason = wrapper.get('p.cf-info')
-    expect(reason.text()).toBe('Signing in with Google or Microsoft is not available right now. You can still connect with a password.')
+    expect(reason.text()).toBe('Sign-in with Google or Microsoft is not available right now. You can still connect with a password.')
     for (const candidate of off) {
       // Still focusable, so the reason can be read with it.
       expect(candidate.attributes('disabled')).toBeUndefined()
@@ -91,10 +91,16 @@ describe('ConnectPicker', () => {
     expect(wrapper.emitted('pick')).toEqual([['icloud']])
   })
 
-  it('offers only the providers that are missing as unavailable', () => {
+  it('names only Google when only signing in with Google is missing', () => {
     const wrapper = mount(ConnectPicker, { props: { address: null, signInProviders: ['microsoft'] } })
     expect(rows(wrapper).filter((candidate) => candidate.attributes('aria-disabled') === 'true').map((candidate) => candidate.get('.choice-name').text())).toEqual(['Google'])
-    expect(wrapper.find('p.cf-info').exists()).toBe(true)
+    expect(wrapper.get('p.cf-info').text()).toBe('Sign-in with Google is not available right now. You can still connect with a password.')
+  })
+
+  it('names only Microsoft when only signing in with Microsoft is missing', () => {
+    const wrapper = mount(ConnectPicker, { props: { address: null, signInProviders: ['google'] } })
+    expect(rows(wrapper).filter((candidate) => candidate.attributes('aria-disabled') === 'true').map((candidate) => candidate.get('.choice-name').text())).toEqual(['Outlook', 'Microsoft 365'])
+    expect(wrapper.get('p.cf-info').text()).toBe('Sign-in with Microsoft is not available right now. You can still connect with a password.')
   })
 
   it('adds the WhatsApp row last only when asked to', async () => {
