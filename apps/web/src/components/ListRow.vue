@@ -6,7 +6,14 @@
  * the meta and the action then line up with its top. What belongs under the row (an attention row) goes in the default
  * slot. Rows of one kind sit next to each other in one card, inside a container with role="list", with a hairline
  * between them. Layout only: the row handles no clicks; `dir="auto"` on names and addresses is the caller's.
+ *
+ * `wrap`: for a row whose line explains something (a sentence the user must read in full). Title and line then wrap
+ * instead of being cut, a long word or address inside them breaks rather than widening the row, and the meta and the
+ * action line up with the top of the text, as they do for the `text` slot. Leave it off for names and addresses, which
+ * read best cut to one line.
  */
+withDefaults(defineProps<{ wrap?: boolean }>(), { wrap: false })
+
 defineSlots<{
   mark?: () => unknown
   text?: () => unknown
@@ -20,7 +27,7 @@ defineSlots<{
 
 <template>
   <div role="listitem" class="list-row">
-    <div class="main" :class="{ open: $slots.text }">
+    <div class="main" :class="{ open: $slots.text, wrap }">
       <span v-if="$slots.mark" class="mark"><slot name="mark" /></span>
       <span class="text">
         <slot name="text">
@@ -99,9 +106,20 @@ defineSlots<{
   display: flex;
   align-items: center;
 }
-/* A column given through `text` (an inline edit form) may grow: the parts at the end stay at its top. */
+/* A row that wraps its title and line: whole sentences, broken anywhere rather than widening the row, never clipped. */
+.main.wrap .title,
+.main.wrap .line {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+/* A column given through `text` (an inline edit form) or a wrapped title and line may grow: the parts at the end stay
+   at its top. */
 .main.open .meta,
-.main.open .action {
+.main.open .action,
+.main.wrap .meta,
+.main.wrap .action {
   align-self: flex-start;
 }
 </style>
