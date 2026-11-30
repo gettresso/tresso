@@ -64,6 +64,12 @@ describe('SettingsSignaturesView', () => {
         if (offline) {
           throw new TypeError('Failed to fetch')
         }
+        if (method === 'DELETE' && url.pathname.endsWith('/sig-broken')) {
+          return new Response('{}', { status: 500 })
+        }
+        if (method === 'DELETE' && url.pathname.endsWith('/sig-refused')) {
+          return new Response(JSON.stringify({ detail: 'This signature is in use by an automation.' }), { status: 409 })
+        }
         if (method === 'DELETE') {
           return new Response(null, { status: 204 })
         }
@@ -114,8 +120,8 @@ describe('SettingsSignaturesView', () => {
 
   function button(w: VueWrapper, label: string) {
     const found = w.findAll('button').find((b) => b.text() === label)
-    expect(found, `button ${label}`).toBeDefined()
-    return found!
+    if (found === undefined) throw new Error(`No button ${label}`)
+    return found
   }
 
   function status(w: VueWrapper): string {
@@ -375,6 +381,23 @@ describe('SettingsSignaturesView', () => {
     expect(w.get('.attention').text()).toBe('The signature was not saved. Check your connection and save again.')
   })
 
+  it('shows only the lead sentence when a delete fails without a reason, and the server words when it gave one', async () => {
+    mail.signatures = [signature('sig-broken', 'Broken', '<p>B</p>'), signature('sig-refused', 'Refused', '<p>R</p>')]
+    const w = await mountView()
+
+    await chooseDelete(w)
+    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await settle()
+    expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
+
+    await w.findAll('[role="option"]')[1]!.trigger('click')
+    await settle()
+    await chooseDelete(w)
+    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await settle()
+    expect(w.get('.attention').text()).toBe('The signature was not deleted. This signature is in use by an automation.')
+  })
+
   it('asks to check the connection when a save gets no answer, and keeps the changes', async () => {
     const w = await mountView()
     await w.get('textarea').setValue('<p>Support desk</p>')
@@ -491,13 +514,19 @@ describe('SettingsSignaturesView', () => {
     expect(w.get('.state').attributes('role')).toBe('status')
     expect(w.find('form').exists()).toBe(false)
   })
-  describe('unsaved changes', () => {
+  describe('unsaved changes (the shared DiscardQuestion)', () => {
     function question(w: VueWrapper) {
       return w.find('[role="alertdialog"]')
     }
 
+    function title(w: VueWrapper): string {
+      return question(w).get('strong').text()
+    }
+
     async function answer(w: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
-      await question(w).get(label === 'Discard changes' ? 'button.discard' : 'button.keep').trigger('click')
+      const found = question(w).findAll('button').find((b) => b.text() === label)
+      if (found === undefined) throw new Error(`No button ${label}`)
+      await found.trigger('click')
       await settle()
     }
 
@@ -509,11 +538,12 @@ describe('SettingsSignaturesView', () => {
       const w = await mountView()
 
       await option(w, 1).trigger('click')
+      await settle()
       expect(question(w).exists()).toBe(false)
       expect(nameInput(w).value).toBe('Work')
 
       await w.get('button.new').trigger('click')
-      await flushPromises()
+      await settle()
       expect(question(w).exists()).toBe(false)
       expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('New signatureNot saved yet')
 
@@ -528,10 +558,10 @@ describe('SettingsSignaturesView', () => {
 
       ;(option(w, 1).element as HTMLElement).focus()
       await option(w, 1).trigger('click')
-      await flushPromises()
+      await settle()
 
-      expect(question(w).get('#signature-discard-title').text()).toBe('Discard your changes to Support?')
-      expect(question(w).get('#signature-discard-text').text()).toBe('They were not saved.')
+      expect(title(w)).toBe('Discard your changes to Support?')
+      expect(question(w).text()).toContain('They were not saved.')
       expect(question(w).findAll('button').map((b) => b.text())).toEqual(['Discard changes', 'Keep editing'])
       expect(document.activeElement?.textContent?.trim()).toBe('Keep editing')
 
@@ -548,7 +578,7 @@ describe('SettingsSignaturesView', () => {
       await w.get('textarea').setValue('<p>Draft</p>')
 
       await option(w, 1).trigger('click')
-      await flushPromises()
+      await settle()
       await answer(w, 'Discard changes')
 
       expect(question(w).exists()).toBe(false)
@@ -564,9 +594,9 @@ describe('SettingsSignaturesView', () => {
 
       ;(w.get('button.new').element as HTMLElement).focus()
       await w.get('button.new').trigger('click')
-      await flushPromises()
+      await settle()
 
-      expect(question(w).get('#signature-discard-title').text()).toBe('Discard your changes to Support?')
+      expect(title(w)).toBe('Discard your changes to Support?')
       await answer(w, 'Keep editing')
 
       expect(nameInput(w).value).toBe('Help desk')
@@ -578,7 +608,7 @@ describe('SettingsSignaturesView', () => {
       await w.get('.field input').setValue('Help desk')
 
       await w.get('button.new').trigger('click')
-      await flushPromises()
+      await settle()
       await answer(w, 'Discard changes')
 
       expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('New signatureNot saved yet')
@@ -589,12 +619,13 @@ describe('SettingsSignaturesView', () => {
     it('names an unsaved new signature in the question', async () => {
       const w = await mountView()
       await w.get('button.new').trigger('click')
+      await settle()
       await w.get('.field input').setValue('Short reply')
 
       await option(w, 0).trigger('click')
-      await flushPromises()
+      await settle()
 
-      expect(question(w).get('#signature-discard-title').text()).toBe('Discard this new signature?')
+      expect(title(w)).toBe('Discard this new signature?')
       await answer(w, 'Discard changes')
       expect(nameInput(w).value).toBe('Support')
       expect(w.findAll('[role="option"]')).toHaveLength(2)
@@ -605,33 +636,50 @@ describe('SettingsSignaturesView', () => {
       await w.get('textarea').setValue('<p>Draft</p>')
       ;(w.get('textarea').element as HTMLElement).focus()
 
-      await router.push('/inbox')
+      const stayed = router.push('/inbox')
       await settle()
 
-      expect(router.currentRoute.value.path).toBe('/settings/signatures')
-      expect(question(w).get('#signature-discard-title').text()).toBe('Discard your changes to Support?')
+      expect(title(w)).toBe('Discard your changes to Support?')
       await answer(w, 'Keep editing')
+      await stayed
       expect(router.currentRoute.value.path).toBe('/settings/signatures')
       expect(textarea(w).value).toBe('<p>Draft</p>')
       expect(document.activeElement).toBe(w.get('textarea').element)
 
-      await router.push('/inbox')
+      const left = router.push('/inbox')
       await settle()
       await answer(w, 'Discard changes')
+      await left
+      await settle()
 
       expect(router.currentRoute.value.path).toBe('/inbox')
       expect(w.text()).toBe('Inbox')
       expect(requests).toEqual([])
     })
 
+    it('does not ask after a successful save', async () => {
+      const w = await mountView()
+      await w.get('textarea').setValue('<p>Saved</p>')
+      afterSync = () => {
+        mail.signatures = [signature('sig-support', 'Support', '<p>Saved</p>'), mail.signatures[1]!]
+      }
+      await w.get('form').trigger('submit')
+      await settle()
+
+      await option(w, 1).trigger('click')
+      await settle()
+      expect(question(w).exists()).toBe(false)
+      expect(nameInput(w).value).toBe('Work')
+    })
+
     it('keeps the question and the draft when another device changes the signature meanwhile', async () => {
       const w = await mountView()
       await w.get('textarea').setValue('<p>Draft</p>')
       await option(w, 1).trigger('click')
-      await flushPromises()
+      await settle()
 
       mail.signatures = [signature('sig-support', 'Support', '<p>From the phone</p>'), mail.signatures[1]!]
-      await flushPromises()
+      await settle()
 
       expect(question(w).exists()).toBe(true)
       expect(textarea(w).value).toBe('<p>Draft</p>')
