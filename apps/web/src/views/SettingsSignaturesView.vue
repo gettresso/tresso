@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { SignatureUpdate, SyncedSignature } from '@tresso/core'
@@ -11,6 +10,8 @@ import { signatureSchema, type SignatureValues } from '@/forms/signatures'
 import { useMailStore } from '@/stores/mail'
 import { useSignaturesStore } from '@/stores/signatures'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 import MenuButton, { type MenuItem } from '@/components/MenuButton.vue'
 import SignaturePreview from '@/components/SignaturePreview.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
@@ -31,20 +32,10 @@ const message = ref<string | null>(null)
 const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
 
-/** Where the user wanted to go while the draft had changes: the question "Discard your changes?" is open for it. */
-type Leave = { kind: 'select'; id: string } | { kind: 'new' } | { kind: 'route'; to: RouteLocationNormalized }
-const pendingLeave = ref<Leave | null>(null)
-/** What had the focus when the question opened, for Keep editing. */
-let focusBeforeQuestion: HTMLElement | null = null
-/** Set once the user chose to discard, so the navigation they asked for passes the guard. */
-let leaving = false
-const router = useRouter()
-
 const newButton = ref<HTMLButtonElement | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
 const moreMenu = ref<InstanceType<typeof MenuButton> | null>(null)
 const keepButton = ref<HTMLButtonElement | null>(null)
-const keepEditingButton = ref<HTMLButtonElement | null>(null)
 const listbox = ref<HTMLElement | null>(null)
 
 const { defineField, handleSubmit, errors, values, meta: formMeta, resetForm, setErrors, setFieldValue } = useForm<SignatureValues>({
@@ -78,9 +69,19 @@ const newIsPrimary = computed(() => store.signatures.length === 0 && selectedId.
  * while a save is in flight. A new signature's Save stays pressable, so an empty one says what it still needs.
  */
 const saveUnavailable = computed(() => saving.value || (selectedId.value !== NEW && !dirty.value))
-const discardTitle = computed(() =>
-  selectedId.value === NEW ? 'Discard this new signature?' : `Discard your changes to ${selected.value?.name ?? 'this signature'}?`,
-)
+
+// Picking another signature, New signature and leaving the page inside the app ask first while the draft has changes.
+const {
+  asking,
+  question,
+  confirmLeave,
+  discard: discardAndGo,
+  keep: keepEditing,
+} = useDiscardGuard({
+  dirty,
+  name: () => selected.value?.name,
+  title: () => (selectedId.value === NEW ? 'Discard this new signature?' : null),
+})
 const moreLabel = computed(() => `More for ${selected.value?.name ?? 'this signature'}`)
 
 const size = computed(() => {
@@ -95,7 +96,6 @@ function reset(): void {
   const current = saved()
   resetForm({ values: { ...current, defaultFor: [...current.defaultFor] } })
   confirmingRemoval.value = false
-  pendingLeave.value = null
 }
 
 function select(id: string | null): void {
@@ -117,75 +117,23 @@ async function focusMore(): Promise<void> {
   ;(more ?? newButton.value)?.focus()
 }
 
-/** Opens the question before changes are thrown away, with the focus on Keep editing. */
-async function askDiscard(leave: Leave): Promise<void> {
-  if (pendingLeave.value === null) {
-    focusBeforeQuestion = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  }
-  confirmingRemoval.value = false
-  pendingLeave.value = leave
-  await nextTick()
-  keepEditingButton.value?.focus()
-}
-
-async function open(leave: Leave): Promise<void> {
-  if (leave.kind === 'route') {
-    leaving = true
-    try {
-      await router.push(leave.to.fullPath)
-    } finally {
-      leaving = false
-    }
+/** Opens another signature, once changes to this one are discarded or there are none. */
+async function pick(id: string): Promise<void> {
+  if (id === selectedId.value || !(await confirmLeave())) {
     return
   }
-  if (leave.kind === 'new') {
-    select(NEW)
-    await focusName()
-    return
-  }
-  select(leave.id)
+  select(id)
   await nextTick()
   listbox.value?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')?.focus()
 }
 
-/** Picking another signature, New signature or leaving the page asks first while the draft has changes. */
-function go(leave: Leave): void {
-  if (leave.kind === 'select' && leave.id === selectedId.value) {
+async function startNew(): Promise<void> {
+  if (!(await confirmLeave())) {
     return
   }
-  if (dirty.value) {
-    void askDiscard(leave)
-    return
-  }
-  void open(leave)
+  select(NEW)
+  await focusName()
 }
-
-function discardAndGo(): void {
-  const leave = pendingLeave.value
-  if (leave !== null) {
-    void open(leave)
-  }
-}
-
-function keepEditing(): void {
-  pendingLeave.value = null
-  const back = focusBeforeQuestion
-  focusBeforeQuestion = null
-  void nextTick(() => (back?.isConnected ? back : nameInput.value)?.focus())
-}
-
-function startNew(): void {
-  go({ kind: 'new' })
-}
-
-// Leaving the page inside the app asks the same question in the page; the navigation waits for its answer.
-onBeforeRouteLeave((to) => {
-  if (leaving || !dirty.value) {
-    return true
-  }
-  void askDiscard({ kind: 'route', to })
-  return false
-})
 
 /** Discard changes goes away with the changes: the focus moves to the name, the first field of the editor. */
 function discard(): void {
@@ -205,6 +153,8 @@ watch(
       return
     }
     if (selectedId.value !== NEW && selected.value === null) {
+      // Deleted on another device: an open question about its changes closes, and nothing goes ahead on it.
+      keepEditing()
       select(store.signatures[0]?.id ?? null)
       return
     }
@@ -316,6 +266,8 @@ function submit(): void {
 }
 
 async function askRemoval(): Promise<void> {
+  // One question at a time: an open "Discard your changes?" closes, and what waited on it does not happen.
+  keepEditing()
   confirmingRemoval.value = true
   await nextTick()
   keepButton.value?.focus()
@@ -409,7 +361,7 @@ function saveShortcut(event: KeyboardEvent): void {
           role="option"
           class="option"
           :aria-selected="signature.id === selectedId"
-          @click="go({ kind: 'select', id: signature.id })"
+          @click="pick(signature.id)"
         >
           <span class="option-name" dir="auto">{{ signature.name }}</span>
           <span class="option-meta">{{ meta(signature) }}</span>
@@ -456,14 +408,7 @@ function saveShortcut(event: KeyboardEvent): void {
           <button ref="keepButton" type="button" class="button button-quiet keep" @click="keep">Keep it</button>
         </div>
 
-        <div v-if="pendingLeave" class="confirm" role="alertdialog" aria-labelledby="signature-discard-title" aria-describedby="signature-discard-text">
-          <span class="confirm-text">
-            <span id="signature-discard-title" class="confirm-title" dir="auto">{{ discardTitle }}</span>
-            <span id="signature-discard-text" class="confirm-line">They were not saved.</span>
-          </span>
-          <button type="button" class="button delete discard" @click="discardAndGo">Discard changes</button>
-          <button ref="keepEditingButton" type="button" class="button button-quiet keep" @click="keepEditing">Keep editing</button>
-        </div>
+        <DiscardQuestion v-if="asking" v-bind="question" @discard="discardAndGo" @keep="keepEditing" />
 
         <div class="code">
           <div class="code-bar">
