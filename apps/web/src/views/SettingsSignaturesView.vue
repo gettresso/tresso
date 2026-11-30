@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { SignatureUpdate, SyncedSignature } from '@tresso/core'
@@ -9,11 +9,14 @@ import { provideRequiredFields } from '@/forms/required'
 import { signatureSchema, type SignatureValues } from '@/forms/signatures'
 import { useMailStore } from '@/stores/mail'
 import { useSignaturesStore } from '@/stores/signatures'
+import AttentionRow from '@/components/AttentionRow.vue'
+import MenuButton, { type MenuItem } from '@/components/MenuButton.vue'
 import SignaturePreview from '@/components/SignaturePreview.vue'
-import KeyShortcut from '@/components/KeyShortcut.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 
 const NEW = 'new'
+const SAVED = 'Saved. Scripts and external styles were removed.'
+const MORE_ITEMS: MenuItem[] = [{ id: 'delete', label: 'Delete signature', danger: true }]
 
 provideRequiredFields(signatureSchema)
 
@@ -26,6 +29,11 @@ const saving = ref(false)
 const message = ref<string | null>(null)
 const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
+
+const newButton = ref<HTMLButtonElement | null>(null)
+const nameInput = ref<HTMLInputElement | null>(null)
+const moreMenu = ref<InstanceType<typeof MenuButton> | null>(null)
+const keepButton = ref<HTMLButtonElement | null>(null)
 
 const { defineField, handleSubmit, errors, values, meta: formMeta, resetForm, setErrors, setFieldValue } = useForm<SignatureValues>({
   validationSchema: toTypedSchema(signatureSchema),
@@ -51,12 +59,15 @@ function sameAccounts(a: string[], b: string[]): boolean {
 
 const dirty = computed(() => formMeta.value.dirty)
 
+/** With no signature at all there is nothing to save, so New signature is the page's one ink button. */
+const newIsPrimary = computed(() => store.signatures.length === 0 && selectedId.value === null)
+const moreLabel = computed(() => `More for ${selected.value?.name ?? 'this signature'}`)
+
 const size = computed(() => {
   const bytes = new TextEncoder().encode(values.html ?? '').length
 
   return bytes === 1 ? '1 byte' : `${bytes} bytes`
 })
-
 
 const defaultForError = computed(() => Object.entries(errors.value).find(([path]) => path.startsWith('defaultFor'))?.[1] ?? null)
 
@@ -73,8 +84,27 @@ function select(id: string | null): void {
   reset()
 }
 
+async function focusName(): Promise<void> {
+  await nextTick()
+  nameInput.value?.focus()
+}
+
+/** The More button of the open signature, or New signature when no signature is open any more. */
+async function focusMore(): Promise<void> {
+  await nextTick()
+  const more = (moreMenu.value?.$el as HTMLElement | undefined)?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
+  ;(more ?? newButton.value)?.focus()
+}
+
 function startNew(): void {
   select(NEW)
+  void focusName()
+}
+
+/** Discard changes goes away with the changes: the focus moves to the name, the first field of the editor. */
+function discard(): void {
+  reset()
+  void focusName()
 }
 
 // Opens the first signature once the synced copy has them, and follows changes from other devices while the draft
@@ -134,16 +164,31 @@ function changes(current: SignatureValues): SignatureUpdate {
   return changed
 }
 
-async function run(action: () => Promise<void>, done: string): Promise<void> {
+/**
+ * The one red line a failed save or delete leaves: what the server said when it answered, and otherwise (no answer
+ * at all) to check the connection, never "Failed to fetch".
+ */
+function failure(e: unknown, deleting: boolean): string {
+  const lead = deleting ? 'The signature was not deleted.' : 'The signature was not saved.'
+  if (e instanceof TypeError) {
+    return deleting ? `${lead} Check your connection and try again.` : `${lead} Check your connection and save again.`
+  }
+
+  return `${lead} ${errorMessage(e)}`
+}
+
+async function run(action: () => Promise<void>, done: string, deleting = false): Promise<boolean> {
   saving.value = true
   error.value = null
   message.value = null
   try {
     await action()
     message.value = done
+    return true
   } catch (e) {
-    error.value = errorMessage(e)
+    error.value = failure(e, deleting)
     if (e instanceof ApiError) setErrors(e.violations)
+    return false
   } finally {
     saving.value = false
   }
@@ -155,12 +200,13 @@ const save = handleSubmit((current) => {
       const created = await store.create({ name: current.name, html: current.html, defaultFor: current.defaultFor })
       selectedId.value = created.id
       reset()
-    }, 'Saved. Scripts and external styles, if any, were removed.')
+    }, SAVED)
   }
 
   const id = selectedId.value
   const changed = changes(current)
   if (id === null || Object.keys(changed).length === 0) {
+    error.value = null
     message.value = 'Nothing changed.'
     return
   }
@@ -168,27 +214,60 @@ const save = handleSubmit((current) => {
   return run(async () => {
     await store.update(id, changed)
     reset()
-  }, 'Saved. Scripts and external styles, if any, were removed.')
+  }, SAVED)
 })
 
-function remove(): Promise<void> {
+/**
+ * Save signature is never disabled, so the focus stays on it through a save; a second press while one runs waits for
+ * nothing and starts nothing.
+ */
+function submit(): void {
+  if (!saving.value) {
+    void save()
+  }
+}
+
+async function askRemoval(): Promise<void> {
+  confirmingRemoval.value = true
+  await nextTick()
+  keepButton.value?.focus()
+}
+
+function keep(): void {
+  confirmingRemoval.value = false
+  void focusMore()
+}
+
+function chooseMore(item: string): void {
+  if (item === 'delete') {
+    void askRemoval()
+  }
+}
+
+async function remove(): Promise<void> {
   const id = selectedId.value
-  if (id === null || id === NEW) {
-    return Promise.resolve()
+  if (id === null || id === NEW || saving.value) {
+    return
   }
 
-  return run(async () => {
-    await store.remove(id)
-    select(store.signatures.find((s) => s.id !== id)?.id ?? null)
-  }, 'Signature deleted.')
+  const done = await run(
+    async () => {
+      await store.remove(id)
+      select(store.signatures.find((s) => s.id !== id)?.id ?? null)
+    },
+    'Signature deleted.',
+    true,
+  )
+  // The question closed with the signature: the focus goes to the next one's More button, or to New signature.
+  if (done) {
+    await focusMore()
+  }
 }
 
 function saveShortcut(event: KeyboardEvent): void {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault()
-    if (!saving.value) {
-      void save()
-    }
+    submit()
   }
 }
 </script>
@@ -196,17 +275,41 @@ function saveShortcut(event: KeyboardEvent): void {
 <template>
   <section class="signatures">
     <header class="header">
-      <div>
+      <div class="heading">
         <h2>Signatures</h2>
-        <p>HTML signatures, synced to every device and available to the API.</p>
+        <p>Signatures in HTML, the same on every device.</p>
       </div>
-      <button type="button" class="button new" :disabled="saving" @click="startNew">New signature</button>
+      <span class="status" role="status">{{ message }}</span>
+      <button v-if="selectedId !== null && dirty" type="button" class="button button-quiet quiet" :disabled="saving" @click="discard">Discard changes</button>
+      <button
+        ref="newButton"
+        type="button"
+        class="button new"
+        :class="newIsPrimary ? 'button-primary' : 'button-quiet quiet'"
+        :disabled="saving"
+        @click="startNew"
+      >
+        New signature
+      </button>
+      <button
+        v-if="selectedId !== null"
+        type="submit"
+        form="signature-form"
+        class="button button-primary save"
+        :class="{ idle: !dirty }"
+        aria-keyshortcuts="Meta+S Control+S"
+      >
+        Save signature
+      </button>
     </header>
 
     <p v-if="!mail.ready" class="state" role="status"><LogoLoader /> Loading signatures…</p>
-    <p v-else-if="store.signatures.length === 0 && selectedId !== NEW" class="state">
-      No signatures yet. Create one to add it to new messages automatically.
-    </p>
+    <div v-else-if="store.signatures.length === 0 && selectedId !== NEW" class="empty">
+      <span class="empty-title">No signatures yet</span>
+      <span class="empty-line">Create one to add it to new messages automatically.</span>
+    </div>
+
+    <AttentionRow v-if="error" tone="danger" :text="error" />
 
     <div v-if="mail.ready && (store.signatures.length > 0 || selectedId === NEW)" class="layout">
       <div role="listbox" aria-label="Signatures" class="list">
@@ -219,25 +322,54 @@ function saveShortcut(event: KeyboardEvent): void {
           :aria-selected="signature.id === selectedId"
           @click="select(signature.id)"
         >
-          <span class="option-name">{{ signature.name }}</span>
+          <span class="option-name" dir="auto">{{ signature.name }}</span>
           <span class="option-meta">{{ meta(signature) }}</span>
         </button>
         <button v-if="selectedId === NEW" type="button" role="option" class="option" aria-selected="true">
-          <span class="option-name">{{ (name ?? '').trim() || 'New signature' }}</span>
+          <span class="option-name" dir="auto">{{ (name ?? '').trim() || 'New signature' }}</span>
           <span class="option-meta">Not saved yet</span>
         </button>
       </div>
 
-      <form v-if="selectedId !== null" class="editor" aria-label="Signature editor" novalidate @submit.prevent="save" @keydown="saveShortcut">
-        <label class="field">
-          <FieldLabel name="name">Name</FieldLabel>
-          <input v-model="name" maxlength="120" :aria-invalid="errors.name ? 'true' : undefined" />
-          <small v-if="errors.name" class="error">{{ errors.name }}</small>
-        </label>
+      <form v-if="selectedId !== null" id="signature-form" class="editor" aria-label="Signature editor" novalidate @submit.prevent="submit" @keydown="saveShortcut">
+        <div class="name-row">
+          <label class="field">
+            <FieldLabel name="name">Name</FieldLabel>
+            <input
+              ref="nameInput"
+              v-model="name"
+              maxlength="120"
+              dir="auto"
+              :aria-invalid="errors.name ? 'true' : undefined"
+              :aria-describedby="errors.name ? 'signature-name-error' : undefined"
+            />
+          </label>
+          <MenuButton
+            v-if="selectedId !== NEW"
+            ref="moreMenu"
+            variant="more"
+            class="more"
+            :label="moreLabel"
+            :menu-label="moreLabel"
+            :items="MORE_ITEMS"
+            :disabled="saving"
+            @choose="chooseMore"
+          />
+        </div>
+        <small v-if="errors.name" id="signature-name-error" class="error" role="alert">{{ errors.name }}</small>
+
+        <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="signature-delete-title" aria-describedby="signature-delete-text">
+          <span class="confirm-text">
+            <span id="signature-delete-title" class="confirm-title" dir="auto">Delete {{ selected?.name }}?</span>
+            <span id="signature-delete-text" class="confirm-line">It disappears on every device, and accounts that use it get no signature.</span>
+          </span>
+          <button type="button" class="button delete" @click="remove">Delete signature</button>
+          <button ref="keepButton" type="button" class="button button-quiet keep" @click="keep">Keep it</button>
+        </div>
 
         <div class="code">
           <div class="code-bar">
-            <span>Inline styles only. Scripts and external CSS are removed on save.</span>
+            <span class="code-note">Inline styles only. Scripts and external CSS are removed on save.</span>
             <span class="size">{{ size }}</span>
           </div>
           <label for="signature-html" class="visually-hidden">Signature HTML</label>
@@ -247,9 +379,10 @@ function saveShortcut(event: KeyboardEvent): void {
             spellcheck="false"
             rows="8"
             :aria-invalid="errors.html ? 'true' : undefined"
+            :aria-describedby="errors.html ? 'signature-html-error' : undefined"
           />
         </div>
-        <small v-if="errors.html" class="form-error">{{ errors.html }}</small>
+        <small v-if="errors.html" id="signature-html-error" class="error">{{ errors.html }}</small>
 
         <div class="previews">
           <span class="label">Live preview</span>
@@ -268,42 +401,15 @@ function saveShortcut(event: KeyboardEvent): void {
         <fieldset class="defaults">
           <legend>Default for</legend>
           <p v-if="store.accounts.length === 0" class="hint">Add a mail account to use this signature by default.</p>
-          <label v-for="account in store.accounts" :key="account.id" class="check">
-            <input type="checkbox" :checked="draftDefaults.includes(account.id)" @change="toggleDefault(account.id)" />
-            <span>{{ account.displayName }}</span>
-            <span v-if="currentDefault(account.id)" class="now">(now {{ currentDefault(account.id) }})</span>
-          </label>
+          <div v-else class="checks">
+            <label v-for="account in store.accounts" :key="account.id" class="check">
+              <input type="checkbox" :checked="draftDefaults.includes(account.id)" @change="toggleDefault(account.id)" />
+              <span dir="auto">{{ account.displayName }}</span>
+              <span v-if="currentDefault(account.id)" class="now">(now {{ currentDefault(account.id) }})</span>
+            </label>
+          </div>
           <small v-if="defaultForError" class="error">{{ defaultForError }}</small>
         </fieldset>
-
-        <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-        <p v-if="message" class="done" role="status">{{ message }}</p>
-
-        <div class="actions">
-          <button
-            v-if="selectedId !== NEW"
-            type="button"
-            class="button button-danger"
-            :disabled="saving"
-            @click="confirmingRemoval = true"
-          >
-            Delete
-          </button>
-          <span class="spacer" />
-          <button type="button" class="button button-quiet" :disabled="saving || !dirty" @click="reset">Discard changes</button>
-          <button type="submit" class="button button-primary" :disabled="saving">
-            Save signature <KeyShortcut keys="Mod+S" />
-          </button>
-        </div>
-
-        <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="delete-title">
-          <p id="delete-title"><strong>Delete {{ selected?.name }}?</strong></p>
-          <p>It disappears on every device. Accounts that use it by default get no signature.</p>
-          <div class="actions">
-            <button type="button" class="button button-danger" :disabled="saving" @click="remove">Delete signature</button>
-            <button type="button" class="button button-quiet" @click="confirmingRemoval = false">Keep it</button>
-          </div>
-        </div>
       </form>
     </div>
   </section>
@@ -314,29 +420,82 @@ function saveShortcut(event: KeyboardEvent): void {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 980px;
 }
 .header {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.heading {
+  display: flex;
+  flex: 1 1 260px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 h2 {
-  margin: 0 0 4px;
-  font-size: 20px;
-  line-height: 28px;
-}
-.header p,
-.state {
   margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 700;
+}
+.heading p,
+.state,
+.empty-line,
+.hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
   color: var(--ink-2);
 }
-.new {
+/* The result of the last save or delete: quiet meta beside the actions, never a pill. */
+.status {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-2);
+}
+.header .button {
   flex-shrink: 0;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
+}
+/* The quiet actions of the head, in the ink as the board draws them. */
+.quiet {
+  padding: 0 12px;
   color: var(--ink);
+}
+/* Save signature looks enabled only once something changed; it still answers "Nothing changed." when pressed. */
+.save.idle {
+  opacity: 0.55;
+}
+.state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 4px;
+  font-size: 14px;
+  line-height: 20px;
+}
+/* A card: paper, a hairline edge drawn inside, radius 14 (the List row board). */
+.empty,
+.list,
+.editor {
+  border-radius: var(--radius-panel);
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 40px 16px;
+  text-align: center;
+}
+.empty-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
 }
 .layout {
   display: flex;
@@ -346,38 +505,47 @@ h2 {
 }
 .list {
   display: flex;
-  flex: 1 1 200px;
+  flex: 1 1 220px;
   flex-direction: column;
   gap: 2px;
-  max-width: 240px;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-panel);
+  box-sizing: border-box;
+  max-width: 220px;
+  padding: 6px;
 }
 .option {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 10px 12px;
+  min-width: 0;
+  padding: 8px 10px;
   border: 0;
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-row);
   background: transparent;
   color: var(--ink);
   text-align: left;
   font: inherit;
   cursor: pointer;
 }
-.option[aria-selected='true'] {
+.option:hover {
   background: var(--ground);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+/* The selected signature: the quiet pill, a flat tint with no edge (the Selection board). */
+.option[aria-selected='true'] {
+  background: var(--pill-quiet);
+}
+.option:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
 }
 .option-name {
   font-size: 14px;
+  line-height: 20px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
 .option-meta {
   font-size: 12px;
+  line-height: 16px;
   color: var(--ink-2);
 }
 .editor {
@@ -385,31 +553,98 @@ h2 {
   flex: 999 1 420px;
   flex-direction: column;
   gap: 14px;
+  box-sizing: border-box;
   min-width: 0;
-  padding: 18px 20px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-panel);
+  padding: 16px;
+}
+.name-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.name-row .field {
+  flex: 1;
+}
+/* The row's More button stands as high as the name field beside it. */
+.more {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  height: 36px;
+}
+.error {
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+  color: var(--danger);
+}
+.confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.confirm-text {
+  display: flex;
+  flex: 1 1 260px;
+  flex-direction: column;
+  min-width: 0;
+}
+.confirm-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.confirm-line {
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-2);
+}
+/* The outlined red button of the question, 32 high, and the quiet Keep it beside it. */
+.confirm .button {
+  height: 32px;
+}
+.delete {
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--danger);
+}
+.delete:hover {
+  background: color-mix(in srgb, var(--ink) 4.5%, var(--paper));
+}
+.keep {
+  padding: 0 10px;
 }
 .code {
   overflow: hidden;
-  border: 1px solid var(--line-strong);
   border-radius: var(--radius-card);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.code:focus-within {
+  box-shadow: inset 0 0 0 1px var(--focus);
 }
 .code-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
-  background: var(--ground);
+  background: var(--tile);
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 19px;
 }
-.code-bar span:first-child {
+.code-note {
   flex: 1;
+  min-width: 0;
 }
 .size {
-  font: 500 11px var(--font-mono);
+  font: 400 12px/16px var(--font-mono);
 }
 textarea {
   display: block;
@@ -417,73 +652,74 @@ textarea {
   width: 100%;
   min-height: 156px;
   margin: 0;
-  padding: 12px 14px;
+  padding: 10px 12px;
   border: 0;
   outline: 0;
   resize: vertical;
-  background: var(--surface);
+  background: var(--paper);
   color: var(--ink);
-  font: 400 12px/19px var(--font-mono);
+  font: 400 13px/19px var(--font-mono);
   white-space: pre;
-}
-.code:focus-within {
-  border-color: var(--focus);
 }
 .previews {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 .label,
 legend {
   font-size: 13px;
+  line-height: 19px;
   font-weight: 600;
 }
 .preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
+/* The frames stand for a message on white and on a dark mail app, whatever the theme of Tresso itself. */
 .preview {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px 16px;
+  gap: 6px;
+  padding: 12px 14px;
   border-radius: var(--radius-card);
 }
 .preview.light {
-  border: 1px solid #e3e5e9;
   background: #fff;
+  box-shadow: inset 0 0 0 1px #e3e5e9;
 }
 .preview.dark {
-  border: 1px solid #2c3038;
   background: #1b1d22;
+  box-shadow: inset 0 0 0 1px #2a2f38;
 }
 .preview-label {
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 16px;
   font-weight: 600;
 }
 .light .preview-label {
   color: #4a505c;
 }
 .dark .preview-label {
-  color: #c4c8d0;
+  color: #b5bbc6;
 }
 .defaults {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
   margin: 0;
-  padding: 12px 0 0;
+  padding: 0;
   border: 0;
-  border-top: 1px solid var(--line);
 }
 .defaults legend {
-  padding: 0 0 6px;
+  padding: 0 0 4px;
 }
-.defaults .hint {
-  margin: 0;
-  color: var(--ink-2);
+.checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 24px;
 }
 .check {
   display: flex;
@@ -501,36 +737,6 @@ legend {
 }
 .now {
   color: var(--ink-2);
-}
-.error {
-  flex-basis: 100%;
-  font-weight: 500;
-  color: var(--danger);
-}
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.spacer {
-  flex: 1;
-}
-.done {
-  margin: 0;
-  color: var(--know);
-  font-weight: 500;
-}
-.form-error {
-  margin: 0;
-}
-.confirm {
-  padding: 14px;
-  border: 1px solid var(--danger);
-  border-radius: var(--radius-card);
-}
-.confirm p {
-  margin: 0 0 8px;
 }
 @media (max-width: 760px) {
   .list {
