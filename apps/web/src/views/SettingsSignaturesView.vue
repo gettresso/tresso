@@ -4,7 +4,7 @@ import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { SignatureUpdate, SyncedSignature } from '@tresso/core'
-import { ApiError, errorMessage } from '@/api/errors'
+import { ApiError, serverSaid } from '@/api/errors'
 import FieldLabel from '@/forms/FieldLabel.vue'
 import { provideRequiredFields } from '@/forms/required'
 import { signatureSchema, type SignatureValues } from '@/forms/signatures'
@@ -251,14 +251,14 @@ function changes(current: SignatureValues): SignatureUpdate {
 }
 
 /**
- * The one red line a failed save or delete leaves: what the server said when it answered, and otherwise (no answer
- * at all) to check the connection, never "Failed to fetch".
+ * The one red line a failed save or delete leaves: the server's own words when it gave a reason, and otherwise (no
+ * answer, or an answer without a reason) to check the connection, never "Failed to fetch" or a request line.
  */
 function failure(e: unknown, deleting: boolean): string {
   const lead = deleting ? 'The signature was not deleted.' : 'The signature was not saved.'
-  // ApiError falls back to "Request to <path> failed (<status>)." when the body had no detail: that is no text to show.
-  if (e instanceof ApiError && !/^Request to \S+ failed \(\d+\)\.$/.test(e.message)) {
-    return `${lead} ${errorMessage(e)}`
+  const said = serverSaid(e)
+  if (said !== null) {
+    return `${lead} ${said}`
   }
 
   return deleting ? `${lead} Check your connection and try again.` : `${lead} Check your connection and save again.`
