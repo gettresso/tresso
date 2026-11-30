@@ -20,6 +20,11 @@ function status(view: VueWrapper): string {
   return view.get('[role="listitem"] .status').text()
 }
 
+/** The texts of the buttons drawn in ink: never more than one. */
+function inkButtons(view: VueWrapper): string[] {
+  return view.findAll('.button-primary').map((button) => button.text())
+}
+
 function release(version: string) {
   return { version } as never
 }
@@ -48,7 +53,7 @@ describe('SettingsUpdatesView', () => {
     expect(checkNow).toHaveBeenCalledWith(true)
   })
 
-  it('on a Mac opens the system update window, without a claim that it asks and without an install button', async () => {
+  it('on a Mac opens the system update window, says only how often it checks, and has no install button', async () => {
     const updates = useUpdatesStore()
     updates.channel = 'sparkle'
     updates.version = '0.3.0'
@@ -58,7 +63,7 @@ describe('SettingsUpdatesView', () => {
     await checkButton(view).trigger('click')
 
     expect(view.text()).toContain('You have Tresso 0.3.0.')
-    expect(status(view)).toBe('Tresso checks for updates by itself')
+    expect(status(view)).toBe('Tresso checks for updates by itselfEvery few hours.')
     expect(view.text()).not.toContain('Sparkle')
     expect(rowButton(view).exists()).toBe(false)
     expect(checkNow).toHaveBeenCalledWith(true)
@@ -102,7 +107,7 @@ describe('SettingsUpdatesView', () => {
     view.unmount()
   })
 
-  it('offers a found release in the row, outlined, while Check for updates stays the ink button', async () => {
+  it('offers a found release in the row as the ink button, with Check for updates quiet', async () => {
     const updates = useUpdatesStore()
     updates.channel = 'tauri'
     updates.phase = 'available'
@@ -113,8 +118,10 @@ describe('SettingsUpdatesView', () => {
 
     expect(status(view)).toBe('Tresso 6.0.163 is availableInstalling takes a moment and starts Tresso again.')
     expect(rowButton(view).text()).toBe('Install and relaunch')
-    expect(rowButton(view).classes()).not.toContain('button-primary')
-    expect(view.findAll('.button-primary').map((button) => button.text())).toEqual(['Check for updates'])
+    expect(inkButtons(view)).toEqual(['Install and relaunch'])
+    expect(checkButton(view).classes()).toContain('button-quiet')
+    // Centred beside the status, not in ListRow's action slot, which lines up with the top of a text column.
+    expect(rowButton(view).element.parentElement!.classList.contains('body')).toBe(true)
 
     await rowButton(view).trigger('click')
     expect(install).toHaveBeenCalledTimes(1)
@@ -215,6 +222,7 @@ describe('SettingsUpdatesView', () => {
     vi.spyOn(updates, 'checkNow').mockImplementation(async () => {
       updates.phase = 'failed'
       updates.error = 'Checking for updates failed: offline'
+      updates.errorKind = 'check'
     })
     const view = mount(SettingsUpdatesView)
 
@@ -236,6 +244,7 @@ describe('SettingsUpdatesView', () => {
     updates.update = release('6.0.163')
     vi.spyOn(updates, 'checkNow').mockImplementation(async () => {
       updates.error = 'Checking for updates failed: offline'
+      updates.errorKind = 'check'
     })
     const view = mount(SettingsUpdatesView)
 
@@ -252,6 +261,7 @@ describe('SettingsUpdatesView', () => {
     updates.phase = 'failed'
     updates.update = release('6.0.163')
     updates.error = 'Downloading Tresso 6.0.163 failed: disk full'
+    updates.errorKind = 'download'
     const install = vi.spyOn(updates, 'install').mockResolvedValue()
 
     const view = mount(SettingsUpdatesView)
@@ -266,9 +276,108 @@ describe('SettingsUpdatesView', () => {
     const updates = useUpdatesStore()
     updates.channel = 'sparkle'
     updates.error = 'The draft could not be saved, so Tresso did not restart for the update: saving it is taking too long'
+    updates.errorKind = 'save'
 
     const view = mount(SettingsUpdatesView)
 
     expect(view.get('.attention').text()).toBe(updates.error)
+  })
+
+  it('does not call an error of another kind "could not check", even with no release on offer', () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'failed'
+    updates.error = 'The draft could not be saved, so Tresso did not reload: disk full'
+    updates.errorKind = 'reload'
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(view.get('.attention').text()).toBe('The draft could not be saved, so Tresso did not reload: disk full')
+    expect(view.text()).not.toContain(COULD_NOT_CHECK)
+  })
+
+  it.each([
+    ['check', 'Checking for updates failed: offline', COULD_NOT_CHECK],
+    ['download', 'Downloading Tresso 6.0.163 failed: disk full', 'Downloading Tresso 6.0.163 failed: disk full'],
+    ['install', 'Installing Tresso 6.0.163 failed: access denied', 'Installing Tresso 6.0.163 failed: access denied'],
+    ['save', 'The draft could not be saved, so Tresso did not restart: disk full', 'The draft could not be saved, so Tresso did not restart: disk full'],
+    ['reload', 'The draft could not be saved, so Tresso did not reload: disk full', 'The draft could not be saved, so Tresso did not reload: disk full'],
+  ] as const)('shows an error of kind %s as one red row', (kind, error, shown) => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'available'
+    updates.update = release('6.0.163')
+    updates.error = error
+    updates.errorKind = kind
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(view.findAll('.attention').map((row) => row.text())).toEqual([shown])
+  })
+
+  it('says it is installing, with both buttons off', async () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'installing'
+    updates.update = release('6.0.163')
+    const install = vi.spyOn(updates, 'install').mockResolvedValue()
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(status(view)).toBe('Tresso 6.0.163 is availableIt is being downloaded and installed.')
+    expect(rowButton(view).text()).toBe('Restart to update')
+    expect(rowButton(view).attributes('aria-disabled')).toBe('true')
+    expect(checkButton(view).attributes('aria-disabled')).toBe('true')
+    expect(inkButtons(view)).toEqual(['Check for updates'])
+    await rowButton(view).trigger('click')
+    expect(install).not.toHaveBeenCalled()
+  })
+
+  it('says an update is installed when only the restart into it failed, with no busy line, dead button or red row', () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'installing'
+    updates.update = release('6.0.163')
+    updates.installed = '6.0.163'
+    updates.error = 'Tresso 6.0.163 is installed. Quit and open Tresso to start it (no permission).'
+    updates.errorKind = 'restart'
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(status(view)).toBe('Tresso 6.0.163 is installedQuit and open Tresso to start it.')
+    expect(view.find('button').exists()).toBe(false)
+    expect(view.find('.attention').exists()).toBe(false)
+    expect(view.find('[role="progressbar"]').exists()).toBe(false)
+  })
+
+  it.each([
+    ['idle', false, 'Check for updates'],
+    ['checking', false, 'Check for updates'],
+    ['latest', false, 'Check for updates'],
+    ['available', true, 'Install and relaunch'],
+    ['failed', true, 'Install and relaunch'],
+    ['downloading', true, 'Check for updates'],
+    ['ready', true, 'Restart to update'],
+    ['waiting', true, 'Check for updates'],
+    ['installing', true, 'Check for updates'],
+  ] as const)('in phase %s (a release on offer: %s) draws only %s in ink', (phase, offered, ink) => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = phase
+    updates.update = offered ? release('6.0.163') : null
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(inkButtons(view)).toEqual([ink])
+    expect(checkButton(view).classes()).toContain(ink === 'Check for updates' ? 'button-primary' : 'button-quiet')
+  })
+
+  it('keeps Check for updates in ink on a Mac', () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'sparkle'
+
+    const view = mount(SettingsUpdatesView)
+
+    expect(inkButtons(view)).toEqual(['Check for updates'])
   })
 })

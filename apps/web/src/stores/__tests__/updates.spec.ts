@@ -169,10 +169,18 @@ describe('updates store', () => {
     await updates.checkNow(false)
     expect(updates.phase).toBe('idle')
     expect(updates.error).toBeNull()
+    expect(updates.errorKind).toBeNull()
 
     await updates.checkNow(true)
     expect(updates.phase).toBe('failed')
     expect(updates.error).toContain('offline')
+    expect(updates.errorKind).toBe('check')
+
+    // A new check clears the error and its kind together.
+    platform.fail = null
+    await updates.checkNow(true)
+    expect(updates.error).toBeNull()
+    expect(updates.errorKind).toBeNull()
   })
 
   it('downloads with progress, installs, and restarts into the new version', async () => {
@@ -212,6 +220,7 @@ describe('updates store', () => {
 
     expect(updates.phase).toBe('failed')
     expect(updates.error).toBe('Downloading Tresso 0.3.0 failed: signature mismatch')
+    expect(updates.errorKind).toBe('download')
     expect(installed).toEqual([])
     expect(platform.restarts).toBe(0)
   })
@@ -230,6 +239,8 @@ describe('updates store', () => {
     await updates.install()
     expect(updates.phase).toBe('failed')
     expect(updates.error).toBe('Installing Tresso 0.3.0 failed: access denied')
+    expect(updates.errorKind).toBe('install')
+    expect(updates.installed).toBeNull()
     expect(platform.restarts).toBe(0)
 
     fails = false
@@ -313,6 +324,7 @@ describe('updates store', () => {
 
     expect(updates.phase).toBe('ready')
     expect(updates.error).toContain('The draft could not be saved, so Tresso did not restart: disk full')
+    expect(updates.errorKind).toBe('save')
     expect(installed).toEqual([])
     expect(platform.restarts).toBe(0)
   })
@@ -373,6 +385,7 @@ describe('updates store', () => {
 
       expect(reload).not.toHaveBeenCalled()
       expect(updates.error).toBe('The draft could not be saved, so Tresso did not reload: disk full')
+      expect(updates.errorKind).toBe('reload')
     } finally {
       vi.unstubAllGlobals()
     }
@@ -437,8 +450,10 @@ describe('updates store', () => {
 
     await vi.waitFor(() => expect(platform.answers).toEqual([false]))
     expect(updates.error).toBe('The draft could not be saved, so Tresso did not restart for the update: disk full')
+    expect(updates.errorKind).toBe('save')
     updates.later()
     expect(updates.error).toBeNull()
+    expect(updates.errorKind).toBeNull()
   })
 
   it('goes back to the download, saying why, when the save after the wait fails', async () => {
@@ -573,6 +588,8 @@ describe('updates store', () => {
     expect(updates.phase).toBe('installing')
     expect(installed).toEqual(['0.3.0'])
     expect(updates.error).toContain('is installed. Quit and open Tresso')
+    expect(updates.errorKind).toBe('restart')
+    expect(updates.installed).toBe('0.3.0')
   })
 
   it('lets "Later" put a failed download aside too', async () => {
@@ -588,6 +605,7 @@ describe('updates store', () => {
 
     expect(updates.phase).toBe('available')
     expect(updates.error).toBeNull()
+    expect(updates.errorKind).toBeNull()
     expect(updates.dismissed).toBe('0.3.0')
   })
 
@@ -642,5 +660,27 @@ describe('updates store', () => {
 
     expect(updates.phase).toBe('available')
     expect(updates.error).toContain('offline')
+    expect(updates.errorKind).toBe('check')
+  })
+
+  it('keeps the installed version apart from the error, so a later Reload that clears the error does not lose it', async () => {
+    const reload = vi.fn<() => void>()
+    vi.stubGlobal('location', { ...window.location, reload })
+    try {
+      platform.found = release('0.3.0')
+      platform.restartFails = true
+      const updates = useUpdatesStore()
+      await updates.start(false)
+      await updates.checkNow(true)
+      await updates.install()
+
+      await updates.reloadApp()
+
+      expect(updates.error).toBeNull()
+      expect(updates.errorKind).toBeNull()
+      expect(updates.installed).toBe('0.3.0')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
