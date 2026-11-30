@@ -39,6 +39,8 @@ const deletable = computed(() => !isNew.value && existing.value !== null && !exi
 const loading = computed(() => !isNew.value && !mail.ready)
 
 const saving = ref(false)
+/** Set while this page deletes its smart inbox, so the synced copy losing it does not count as a delete elsewhere. */
+let removing = false
 /** What the one red row says after a save or a delete failed for a reason no field shows; null when nothing failed. */
 const failure = ref<string | null>(null)
 const confirmingRemoval = ref(false)
@@ -140,9 +142,15 @@ watch(
   () => [id.value, existing.value, mail.ready] as const,
   ([, smartInbox, ready], previous) => {
     if (!isNew.value && ready && smartInbox === null) {
-      // Nothing is left to save the changes to: an open question closes, and leaving does not ask.
+      // A delete this page started leaves by itself once the store is done; the inbox is gone from the synced copy
+      // before that, and a second navigation here would race it.
+      if (removing) {
+        return
+      }
+      // Deleted on another device: nothing is left to save the changes to, so an open question closes and leaving
+      // does not ask.
       discardGuard.keep()
-      void discardGuard.withoutAsking(() => router.replace(LIST))
+      void leave(null, 'replace')
       return
     }
     const switched = previous === undefined || previous[0] !== id.value || previous[1] === null
@@ -214,13 +222,15 @@ function failureText(start: string, retry: string, e: unknown): string {
 /**
  * Back to the list. Focus goes to the link that opens what the user was on (the smart inbox's own link, or New smart
  * inbox), and to the Smart inboxes entry of the settings menu when there is none, so it never drops to the page.
+ * Whether to move focus follows where the router is afterwards, not this navigation's own result: another one that
+ * reached the list first makes this one a duplicate, and focus must still land.
  */
-async function leave(focusOn: string | null): Promise<void> {
+async function leave(focusOn: string | null, how: 'push' | 'replace' = 'push'): Promise<void> {
   const target = focusOn === null ? null : router.resolve({ name: 'settings-smart-inbox', params: { smartInboxId: focusOn } }).href
   const list = router.resolve(LIST).href
   // Only called once the changes are saved, deleted or discarded: the guard does not ask again.
-  const failed = await discardGuard.withoutAsking(() => router.push(LIST))
-  if (failed) {
+  await discardGuard.withoutAsking(() => (how === 'replace' ? router.replace(LIST) : router.push(LIST)))
+  if (router.currentRoute.value.name !== 'settings-smart-inboxes') {
     return
   }
   await nextTick()
@@ -308,10 +318,12 @@ async function remove(): Promise<void> {
   }
   saving.value = true
   failure.value = null
+  removing = true
   try {
     await store.remove(id.value)
     await leave(null)
   } catch (e) {
+    removing = false
     // The question stays, with focus on its Delete button, so it can be tried again or kept.
     failure.value = failureText('The smart inbox was not deleted.', 'try again', e)
   } finally {
@@ -368,15 +380,18 @@ function saveShortcut(event: KeyboardEvent): void {
 
       <DiscardQuestion v-if="asking" v-bind="question" @discard="discardGuard.discard()" @keep="discardGuard.keep()" />
 
-      <div v-if="confirmingRemoval" class="ask" role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" @keydown.esc.stop.prevent="keepSmartInbox">
-        <span class="ask-text">
-          <span id="delete-title" class="row-title">Delete <span dir="auto">{{ existing?.name }}</span>?</span>
-          <span id="delete-text" class="line">Its mail is sorted again into the other smart inboxes, on every device.</span>
-        </span>
-        <button type="button" class="button outlined danger" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined" @click="remove">
-          Delete smart inbox
-        </button>
-        <button ref="keepButton" type="button" class="button button-quiet small" @click="keepSmartInbox">Keep it</button>
+      <!-- The look of every in-page confirmation (AccountCard's Remove, DiscardQuestion), not the board's paper card. -->
+      <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="delete-title" aria-describedby="delete-text" @keydown.esc.stop.prevent="keepSmartInbox">
+        <p id="delete-title">
+          <strong>Delete <span dir="auto">{{ existing?.name }}</span>?</strong>
+        </p>
+        <p id="delete-text">Its mail is sorted again into the other smart inboxes, on every device.</p>
+        <div class="confirm-actions">
+          <button type="button" class="button button-danger" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined" @click="remove">
+            Delete smart inbox
+          </button>
+          <button ref="keepButton" type="button" class="button button-quiet" @click="keepSmartInbox">Keep it</button>
+        </div>
       </div>
 
       <div class="card padded">
@@ -450,13 +465,11 @@ function saveShortcut(event: KeyboardEvent): void {
         </fieldset>
 
         <div role="list" aria-label="For matching mail" class="options">
-          <ListRow>
-            <template #text>
-              <span id="auto-create-todo-title" class="row-title">Auto-create todos</span>
-              <span id="auto-create-todo-help" class="line">
-                {{ verdict === 'do' ? 'New unread mail that lands here becomes a todo, linked to the email.' : 'Only available with the Do verdict.' }}
-              </span>
-              <span v-if="errors.autoCreateTodo" id="auto-create-todo-error" class="error">{{ errors.autoCreateTodo }}</span>
+          <!-- Title and line are text only: a wrapping row keeps the switch centred. A refusal goes under the row. -->
+          <ListRow wrap>
+            <template #title><span id="auto-create-todo-title">Auto-create todos</span></template>
+            <template #line>
+              <span id="auto-create-todo-help">{{ verdict === 'do' ? 'New unread mail that lands here becomes a todo, linked to the email.' : 'Only available with the Do verdict.' }}</span>
             </template>
             <template #action>
               <ToggleSwitch
@@ -468,7 +481,9 @@ function saveShortcut(event: KeyboardEvent): void {
                 :class="{ dimmed: verdict !== 'do' }"
               />
             </template>
+            <span v-if="errors.autoCreateTodo" id="auto-create-todo-error" class="error">{{ errors.autoCreateTodo }}</span>
           </ListRow>
+          <!-- Its line holds a link, which the plain line of a row does not take: this row keeps the text column. -->
           <ListRow>
             <template #text>
               <span id="batch-delivery-title" class="row-title">Deliver in batches</span>
@@ -676,44 +691,27 @@ textarea[aria-invalid='true'] {
 .dimmed {
   opacity: 0.5;
 }
-.ask {
+.confirm {
+  padding: 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-card);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink);
+}
+.confirm p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.confirm-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 14px 16px;
-  border-radius: 14px;
-  background: var(--paper);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
 }
-.ask-text {
-  display: flex;
-  flex: 1 1 260px;
-  flex-direction: column;
-  min-width: 0;
-}
-.ask-text .row-title {
-  overflow-wrap: anywhere;
-}
-.outlined {
-  flex-shrink: 0;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--paper);
-}
-.outlined.danger {
-  color: var(--danger);
-}
-.outlined:hover {
-  background: color-mix(in srgb, var(--ink) 4.5%, var(--paper));
-}
-.outlined[aria-disabled='true'] {
+/* Delete stays focusable while it works, so focus is not lost; it does nothing until the answer is in. */
+.confirm .button[aria-disabled='true'] {
   opacity: 0.55;
   cursor: default;
-}
-.small {
-  height: 32px;
-  padding: 0 10px;
 }
 </style>

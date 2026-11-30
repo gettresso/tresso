@@ -5,6 +5,7 @@ import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter, RouterLink, RouterView, type Router } from 'vue-router'
 import type { SmartInbox, SyncedSmartInbox } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import SettingsSmartInboxEditView from '../SettingsSmartInboxEditView.vue'
 
 function smartInbox(id: string, builtin: SyncedSmartInbox['builtin'], extra: Partial<SyncedSmartInbox> = {}): SyncedSmartInbox {
@@ -444,8 +445,9 @@ describe('SettingsSmartInboxEditView', () => {
     expect(active()?.textContent).toBe('Edit Invoices')
   })
 
+  /** The shared DiscardQuestion: the one in-page question with Keep editing (the delete question has Keep it). */
   function discardQuestion(page: VueWrapper) {
-    return page.find('.confirm[role="alertdialog"]')
+    return page.findAllComponents(DiscardQuestion)[0]?.find('[role="alertdialog"]') ?? page.find('[data-none]')
   }
 
   async function reply(page: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
@@ -635,6 +637,51 @@ describe('SettingsSmartInboxEditView', () => {
     await settle()
 
     expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Smart inboxes')
+  })
+
+  it('draws the delete question as every in-page confirmation, with the danger and quiet buttons', async () => {
+    const page = await mountFor('invoices')
+
+    await openDelete(page)
+    const ask = page.get('[role="alertdialog"]')
+    expect(ask.classes()).toContain('confirm')
+    const [remove, keep] = ask.findAll('button')
+    expect(remove!.classes()).toEqual(expect.arrayContaining(['button', 'button-danger']))
+    expect(keep!.classes()).toEqual(expect.arrayContaining(['button', 'button-quiet']))
+  })
+
+  it('lands focus once after a delete while the synced copy already lost the smart inbox', async () => {
+    const mail = useMailStore()
+    vi.mocked(mail.syncNow).mockImplementation(async () => {
+      mail.smartInboxes = mail.smartInboxes.filter((smartInbox) => smartInbox.id !== 'invoices')
+    })
+    const navigations: string[] = []
+    router.afterEach((to) => {
+      navigations.push(String(to.name))
+    })
+    const page = await mountFor('invoices')
+    navigations.length = 0
+
+    await openDelete(page)
+    await page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
+    await settle()
+
+    expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+    expect(navigations).toEqual(['settings-smart-inboxes'])
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Smart inboxes')
+  })
+
+  it('leaves for the list with focus on Smart inboxes when the smart inbox is deleted elsewhere while focus is in the form', async () => {
+    const page = await mountFor('invoices')
+
+    ;(page.get('#smart-inbox-name').element as HTMLInputElement).focus()
+    const mail = useMailStore()
+    mail.smartInboxes = mail.smartInboxes.filter((smartInbox) => smartInbox.id !== 'invoices')
+    await settle()
+
     expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
     expect(active()?.textContent).toBe('Smart inboxes')
   })
