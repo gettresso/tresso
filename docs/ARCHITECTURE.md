@@ -1841,11 +1841,14 @@ past their due date (3.15) come the same way: the app shows those the server del
 calendar notifications (reminders, leave now, briefs, follow-ups), from the delta's `notifications`, whose rows name the
 channels each went to (`apps/web/src/mail/calendarNotifications.ts`): those delivered to the desktop channel and not
 dismissed, each round once (a snooze or a moved occurrence delivers one again), with the title and text of their push,
-and none delivered more than two hours ago (as long as the push services keep trying). Unlike mail they come also
-while the app has focus, which shows them nowhere else, and each comes on its own; a click opens the event
-(`/calendar/events/{id}`). Delivery times are compared on the server's clock. The app never subscribes to Web Push
-itself, but a browser on the same computer can: the settings page says to leave browser notifications off there, or
-each one comes twice.
+none delivered more than two hours ago (as long as the push services keep trying), and none but follow-ups more than
+15 minutes after their occurrence started or, when that came later, after they were delivered (as the server stops
+delivering them then: a computer that slept does not bring up reminders of meetings well under way). Unlike mail they
+come also while the app has focus, which shows them nowhere else, and each comes on its own; a click opens the event
+(`/calendar/events/{id}`). Delivery times are compared on the server's clock. On macOS the plugin cannot ask for a
+banner while Tresso is in front, so one that comes then may only reach Notification Center. The app never subscribes
+to Web Push itself, but a browser on the same computer can: the settings page says to leave browser notifications off
+there, or each one comes twice.
 
 Browsers get Web Push from the server. Settings > Notifications turns it on per browser: the browser asks the user,
 subscribes with the server's VAPID key and registers as a `web_push` device (and turning it off removes the device and
@@ -1859,8 +1862,14 @@ open, and a click opens what it is about in an open tab (which routes there itse
 chooses where new mail notifies (phone, desktop and browsers, email: `channelsByKind.mail`) and whether meetings hold
 it (`holdMailInMeetings`). `/thread/{id}`, where every mail notification leads, opens the conversation in the Unified
 Inbox. `/calendar/events/{id}` (with `?occurrence=` and the recurrence id for one of a series), where every calendar
-notification leads, opens the calendar on the occurrence's day with the event open, once the copy has it; when the
-copy synced without it (removed, or on a hidden calendar) the calendar stays where it is and says so.
+notification leads (and the "Open in Tresso" link of a notification email), opens the calendar on the occurrence's day
+with the event open and the focus on its heading, so it is announced. The copy may not have the event yet (a click
+can be quicker than the delta, a tab in the background behind): as for a conversation, the calendar pulls once, and
+only a read of the copy begun after a pull sent after the link came tells that the event is gone (removed, or on a
+hidden calendar); the calendar then stays where it is and says so above the view. While that pull fails it says the
+event opens once Tresso can sync again. Known limit: the event is looked for two days either side of where the link
+puts it, so a link to a series whose occurrence an override moved further away, or to an override removed since, is
+taken for gone.
 
 The mobile app (Expo Router, screens in `apps/mobile/src/app`) is the `mobile` OAuth client with the same redirect
 URI. expo-auth-session opens the authorization page in the system's authentication browser
