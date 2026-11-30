@@ -321,7 +321,7 @@ h1 {
 }
 .tool:disabled,
 .age:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .outlined {

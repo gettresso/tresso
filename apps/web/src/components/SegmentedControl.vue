@@ -89,7 +89,7 @@ const emit = defineEmits<{ choose: [value: T] }>()
   outline-offset: 1px;
 }
 .segment:disabled {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 /* Touch size on a phone. */

@@ -207,7 +207,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
 }
 .trigger:disabled {
   cursor: default;
-  opacity: 0.7;
+  opacity: 0.4;
 }
 .unclassified,
 .smart-inbox {

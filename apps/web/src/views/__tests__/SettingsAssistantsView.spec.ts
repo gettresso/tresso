@@ -348,6 +348,11 @@ describe('Settings, Apps, AI assistants', () => {
     expect(wrapper.text()).not.toContain('Undo revoke')
     expect(wrapper.findAll('.client-meta')[1]!.text()).toBe('Access revoked')
     expect(wrapper.findAll('[role="switch"]').every((one) => one.attributes('aria-checked') === 'false' && one.attributes('aria-disabled') === 'true')).toBe(true)
+    // Each locked switch says why to a screen reader as well: its own note, then the revoked note.
+    expect(note.attributes('id')).toBe('revoked-note')
+    for (const perm of wrapper.findAll('.perm')) {
+      expect(perm.get('[role="switch"]').attributes('aria-describedby')).toBe(`${perm.get('.perm-note').attributes('id')} revoked-note`)
+    }
   })
 
   it('says why revoking failed and keeps the app', async () => {
@@ -360,6 +365,7 @@ describe('Settings, Apps, AI assistants', () => {
     expect(wrapper.get('dialog [role="alert"]').text()).toBe('Connected app not found.')
     expect(wrapper.get('.revoked-note').text()).toBe('')
     expect(wrapper.findAll('.client-meta')[0]!.text()).not.toBe('Access revoked')
+    expect(wrapper.findAll('[role="switch"]').filter((one) => one.attributes('aria-describedby')!.includes('revoked-note'))).toEqual([])
   })
 
   it('marks a permission that was never granted, and says so to a screen reader too', async () => {

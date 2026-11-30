@@ -170,6 +170,14 @@ function granted(app: ConnectedApp, scope: string): boolean {
 function locked(app: ConnectedApp, scope: string): boolean {
   return isRevoked(app) || (!granted(app, scope) && !checked(app, scope))
 }
+/**
+ * What a permission switch says besides its name: its note, or, when it is locked, why as well. A revoked app's
+ * switches add the revoked note; a permission that was never allowed has its own reason in place of the note.
+ */
+function described(app: ConnectedApp, scope: string): string {
+  if (isRevoked(app)) return `perm-note-${scope} revoked-note`
+  return locked(app, scope) ? `perm-never-${scope}` : `perm-note-${scope}`
+}
 function toggle(app: ConnectedApp, scope: string): void {
   if (locked(app, scope)) return
   const shown = scopesShown(app)
@@ -398,12 +406,12 @@ watch(
             </div>
             <button v-if="!isRevoked(selected)" ref="revokeButton" type="button" class="button revoke" @click="ask(selected)">Revoke access</button>
           </div>
-          <div v-show="isRevoked(selected)" ref="revokedNote" tabindex="-1" role="status" class="revoked-note">{{ revokedSaid[selected.id] ?? '' }}</div>
+          <div v-show="isRevoked(selected)" id="revoked-note" ref="revokedNote" tabindex="-1" role="status" class="revoked-note">{{ revokedSaid[selected.id] ?? '' }}</div>
 
           <div role="group" aria-labelledby="perm-title" class="perms">
             <span id="perm-title" class="perms-title">Permissions</span>
             <div class="perm-grid">
-              <div v-for="scope in ASSISTANT_SCOPES" :key="scope.value" class="perm" :class="{ dim: isRevoked(selected), never: !isRevoked(selected) && locked(selected, scope.value) }">
+              <div v-for="scope in ASSISTANT_SCOPES" :key="scope.value" class="perm" :class="{ never: !isRevoked(selected) && locked(selected, scope.value) }">
                 <span class="perm-text">
                   <span class="perm-label">{{ scope.label }}</span>
                   <span :id="`perm-note-${scope.value}`" class="perm-note">{{ scope.description }}</span>
@@ -417,7 +425,7 @@ watch(
                   class="switch"
                   :aria-checked="checked(selected, scope.value) ? 'true' : 'false'"
                   :aria-label="`${scope.label} for ${selected.name}`"
-                  :aria-describedby="!isRevoked(selected) && locked(selected, scope.value) ? `perm-never-${scope.value}` : `perm-note-${scope.value}`"
+                  :aria-describedby="described(selected, scope.value)"
                   :aria-disabled="locked(selected, scope.value) ? 'true' : undefined"
                   @click="toggle(selected, scope.value)"
                 >
@@ -826,9 +834,6 @@ h3 {
   box-sizing: border-box;
   border-top: 1px solid var(--line);
 }
-.perm.dim {
-  opacity: 0.5;
-}
 .perm-text {
   display: flex;
   flex: 1;
@@ -853,11 +858,6 @@ h3 {
 }
 .perm-text .form-error {
   font-size: 12px;
-}
-.perm.never .perm-label,
-.perm.never .perm-note,
-.perm.never .switch {
-  opacity: 0.5;
 }
 .clients-empty,
 .clients-warning {
@@ -933,7 +933,9 @@ h3 {
   justify-content: flex-end;
   background: var(--ink);
 }
+/* Locked (revoked, or never allowed): the one dim value of an unavailable control. */
 .switch[aria-disabled='true'] {
+  opacity: 0.4;
   cursor: default;
 }
 .knob {

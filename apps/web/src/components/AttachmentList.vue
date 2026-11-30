@@ -308,10 +308,10 @@ function notScanned(attachment: MessageAttachment): string {
   flex-shrink: 0;
   cursor: pointer;
 }
-.download:disabled {
-  border-color: var(--line);
-  background: var(--ground);
-  color: var(--ink-3);
+/* Not available (scanning, blocked, not scanned): the button as it is, at the one dim value of an unavailable control. */
+.download:disabled,
+.unavailable:disabled {
+  opacity: 0.4;
   cursor: not-allowed;
 }
 .blocked {
@@ -354,12 +354,11 @@ function notScanned(attachment: MessageAttachment): string {
 .unavailable {
   height: 34px;
   padding: 0 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
-  background: var(--ground);
-  color: var(--ink-3);
+  background: var(--surface);
+  color: var(--ink);
   font: 600 13px var(--font-ui);
-  cursor: not-allowed;
 }
 .blocked-note {
   margin: 0;

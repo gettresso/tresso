@@ -422,7 +422,7 @@ h2 {
   background: var(--ground);
 }
 .row-button[aria-disabled='true'] {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 </style>

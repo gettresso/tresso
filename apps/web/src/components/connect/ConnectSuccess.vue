@@ -173,7 +173,7 @@ function done(): void {
 }
 /* Dimmed like a disabled button while the dialog works, but still focusable, so focus stays where it was. */
 .button[aria-disabled='true'] {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 .button-primary[aria-disabled='true']:hover {

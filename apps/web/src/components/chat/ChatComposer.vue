@@ -176,7 +176,7 @@ defineExpose({ focus: () => field.value?.focus() })
   outline-offset: 1px;
 }
 .attach:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .field {
@@ -198,7 +198,7 @@ defineExpose({ focus: () => field.value?.focus() })
   outline-offset: 1px;
 }
 .field:disabled {
-  opacity: 0.6;
+  opacity: 0.4;
 }
 .send {
   flex: none;

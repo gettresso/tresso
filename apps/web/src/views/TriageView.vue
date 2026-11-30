@@ -593,7 +593,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
 }
 .decision:disabled,
 .hint:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .decision-label {
