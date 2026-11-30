@@ -15,6 +15,7 @@ import {
   type ImportRoute,
   type MailAccountCheck,
   type MailAccountImport,
+  type MailServiceProvider,
   type OAuthProviderId,
   type ProviderConnection,
   type ProviderFeature,
@@ -62,7 +63,14 @@ export function isProviderPage(url: string): boolean {
 export interface ImportRow {
   id: string
   address: string
+  /** How the one who made the list said the address connects; an app can set it for any address. */
   hint: ImportProviderHint | null
+  /**
+   * The large provider the server's lookup (/api/v1/mail-server-settings) reported for the address; null before the
+   * address is looked up, when the lookup failed, and for any other provider. This is the server's answer, and the only
+   * thing a brand mark may follow: not `hint`, and not `route`, which follows the hint when the lookup found nothing.
+   */
+  provider: MailServiceProvider | null
   /** As the API says it. */
   state: ImportEntryState
   failure: ImportFailure | null
@@ -190,6 +198,7 @@ export function useAccountImport(importId: Ref<string | null>) {
         id: entry.id,
         address: entry.address,
         hint: entry.provider,
+        provider: looked ? (suggestion?.provider ?? null) : null,
         state: entry.state,
         failure: entry.failure,
         approvalUrl: entry.approvalUrl,

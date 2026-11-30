@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, toRef, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
+import type { ImportGroup } from '@tresso/core'
+import ProviderMark from '@/components/ProviderMark.vue'
+import type { MailProviderKind } from '@/components/providerMarks'
 import { useAccountsStore } from '@/stores/accounts'
 import ConnectChecks from './ConnectChecks.vue'
 import ImportPasswordForm from './ImportPasswordForm.vue'
-import ProviderMark from './ProviderMark.vue'
 import {
   ALREADY_HINT,
   approveHint,
@@ -40,6 +42,7 @@ import {
   waitingHint,
   type CheckProblem,
 } from './importTexts'
+import { markKind } from './providers'
 import { useAccountImport, type ImportRow } from './useAccountImport'
 
 /**
@@ -114,6 +117,25 @@ function action(row: ImportRow): { label: string; run: () => void; toggle: boole
 
 function providerOf(row: ImportRow) {
   return row.route?.kind === 'oauth' ? row.route.provider : null
+}
+
+/** The mark of a group: how all its rows sign in (at Microsoft, at Google, or with a password), never an address. */
+function groupMark(group: ImportGroup): MailProviderKind {
+  return markKind(GROUPS[group].mark)
+}
+
+/**
+ * The mark of a row: Google's or Microsoft's only when the server's lookup reported that provider for the address and
+ * the row signs in at that same provider; the mail icon otherwise, also for a row the server gave no answer for.
+ *
+ * Security: the brand comes only from `row.provider`, the server's answer, never from the address, its domain or the
+ * hint of the app that made the list. The route can take a brand away (a provider this server cannot sign in with
+ * connects with a password, and the account it adds is a mail server account) but never add one: it follows the hint
+ * when the lookup found nothing.
+ */
+function rowMark(row: ImportRow): MailProviderKind {
+  const found = row.provider === null ? 'mail' : markKind(row.provider)
+  return row.route?.kind === 'oauth' && row.route.provider === found ? found : 'mail'
 }
 
 function hint(row: ImportRow): string | null {
@@ -289,7 +311,7 @@ const lookStage = computed(() => page.lookStage.value)
             </div>
             <div v-if="page.skippedRows.value.length > 0" class="ending-column">
               <span class="column-title">{{ DONE.skipped }}</span>
-              <span v-for="row in page.skippedRows.value" :key="row.id" class="skipped">{{ row.address }}</span>
+              <span v-for="row in page.skippedRows.value" :key="row.id" class="skipped" dir="auto">{{ row.address }}</span>
             </div>
           </div>
           <span v-if="page.skippedRows.value.length > 0" class="small-note">{{ stillAddLine(page.list.value.expiresAt) }}</span>
@@ -345,7 +367,7 @@ const lookStage = computed(() => page.lookStage.value)
           <ul class="rows">
             <li v-for="row in page.rows.value" :key="row.id" class="row">
               <div class="row-line">
-                <span class="row-address">{{ row.address }}</span>
+                <span class="row-address" dir="auto">{{ row.address }}</span>
               </div>
             </li>
           </ul>
@@ -358,7 +380,7 @@ const lookStage = computed(() => page.lookStage.value)
         <template v-else>
           <section v-for="group in page.groups.value" :key="group.group" class="card group" :aria-labelledby="`bulk-${group.group}`">
             <div class="group-head">
-              <ProviderMark :provider="GROUPS[group.group].mark" :size="32" :font-size="15" />
+              <ProviderMark :kind="groupMark(group.group)" :size="32" />
               <div class="group-titles">
                 <h3 :id="`bulk-${group.group}`" class="group-title">{{ GROUPS[group.group].title }}</h3>
                 <span class="group-how">{{ GROUPS[group.group].how }}</span>
@@ -368,9 +390,9 @@ const lookStage = computed(() => page.lookStage.value)
             <ul class="rows">
               <li v-for="row in group.rows" :key="row.id" class="row" :data-row="row.id">
                 <div class="row-line">
-                  <ProviderMark :provider="GROUPS[group.group].mark" :size="24" :font-size="12" />
+                  <ProviderMark :kind="rowMark(row)" :size="24" />
                   <span class="row-who">
-                    <span class="row-address">{{ row.address }}</span>
+                    <span class="row-address" dir="auto">{{ row.address }}</span>
                     <span v-if="hint(row)" class="row-hint">{{ hint(row) }}</span>
                   </span>
                   <span class="row-state" :class="ROW_STATES[row.view].tone">

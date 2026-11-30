@@ -13,8 +13,6 @@ export interface ProviderDescription {
   name: string
   /** The company in sentences: "You sign in on Microsoft's own page". */
   company: string
-  /** The letter on the provider's round mark. */
-  mark: string
   /** What the provider list says under the name. */
   note: string
   kind: ConnectKind
@@ -35,19 +33,19 @@ export interface AppPasswordGuide {
   needs: string
 }
 
-function described(id: MailServiceProvider, mark: string, note: string, kind: ConnectKind): ProviderDescription {
-  return { id, name: providerLabel(id), company: providerCompany(id), mark, note, kind }
+function described(id: MailServiceProvider, note: string, kind: ConnectKind): ProviderDescription {
+  return { id, name: providerLabel(id), company: providerCompany(id), note, kind }
 }
 
 /** In the order the provider list shows them. */
 export const PROVIDERS: Record<ProviderChoice, ProviderDescription> = {
-  google: described('google', 'G', 'Gmail and Google Workspace', 'oauth'),
-  outlook: described('outlook', 'O', 'Outlook.com, Hotmail and Live', 'oauth'),
-  m365: described('m365', 'M', 'Work or school account', 'oauth'),
-  icloud: described('icloud', 'i', 'iCloud, me.com and mac.com', 'app-password'),
-  yahoo: described('yahoo', 'Y', 'Yahoo Mail', 'app-password'),
-  exchange: { id: 'exchange', name: 'Exchange', company: 'your company', mark: 'E', note: "Your company's own mail server", kind: 'manual' },
-  manual: { id: 'manual', name: 'Set up manually', company: 'your provider', mark: '@', note: 'Any other mail server', kind: 'manual' },
+  google: described('google', 'Gmail and Google Workspace', 'oauth'),
+  outlook: described('outlook', 'Outlook.com, Hotmail and Live', 'oauth'),
+  m365: described('m365', 'Work or school account', 'oauth'),
+  icloud: described('icloud', 'iCloud, me.com and mac.com', 'app-password'),
+  yahoo: described('yahoo', 'Yahoo Mail', 'app-password'),
+  exchange: { id: 'exchange', name: 'Exchange', company: 'your company', note: "Your company's own mail server", kind: 'manual' },
+  manual: { id: 'manual', name: 'Set up manually', company: 'your provider', note: 'Any other mail server', kind: 'manual' },
 }
 
 /**
@@ -93,8 +91,10 @@ export const APP_PASSWORD_GUIDES: Record<'icloud' | 'yahoo', AppPasswordGuide> =
  * The mark next to a provider (components/ProviderMark.vue): Google's for Google, Microsoft's for Outlook and
  * Microsoft 365, and the plain mail icon for every other mail server (iCloud, Yahoo, Exchange, set up manually).
  *
- * Security: it is chosen from the provider the dialog holds (found by the server or picked from the list), never from
- * the address or a name a user typed, so a mail server cannot dress up as Google or Microsoft.
+ * Security: callers pass a provider the server found (the connect dialog's lookup, or a row's lookup in the list of
+ * accounts to add), one the user picked from the provider list, or the fixed value of a group in the list of accounts
+ * to add (where its rows sign in), never anything read from an address or a name a user or an app typed, so a mail
+ * server cannot dress up as Google or Microsoft.
  */
 export function markKind(provider: ProviderChoice): MailProviderKind {
   switch (provider) {
