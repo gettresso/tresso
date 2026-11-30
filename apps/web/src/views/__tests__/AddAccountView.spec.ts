@@ -696,24 +696,32 @@ describe('connecting a mail account', () => {
       expect(dialog(wrapper).get(`#${toggle.attributes('aria-describedby')}`).text()).toBe('Microsoft asks for calendar access on the same page.')
     })
 
-    it('announces a busy step once, politely', async () => {
+    it('announces only what the heading of a busy step does not say', async () => {
       const wrapper = await mountView()
       await dialog(wrapper).get('input[type="email"]').setValue('kim@company.example')
       await dialog(wrapper).get('form').trigger('submit')
       await flushPromises()
 
       expect(dialog(wrapper).get('h1').text()).toBe('Finding your provider')
-      expect(dialog(wrapper).findAll('[role="status"]').map((region) => region.text())).toEqual(['Finding your provider.'])
+      // The heading takes focus and says it; the live region does not repeat it.
+      expect(dialog(wrapper).findAll('[role="status"]').map((region) => region.text())).toEqual([''])
+      await settle()
+      await vi.advanceTimersByTimeAsync(400)
+      await settle()
+      await button(wrapper, 'Continue in browser').trigger('click')
+      await settle()
+      expect(dialog(wrapper).get('h1').text()).toBe('Finish in your browser')
+      expect(dialog(wrapper).get('[role="status"]').text()).toBe('Waiting for Microsoft.')
     })
 
-    it('shows a failed sign-in as a title and one sentence, announced once, politely', async () => {
+    it('shows a failed sign-in as a title and one sentence, and announces the sentence the heading does not say', async () => {
       connected = connection({ provider: 'microsoft', connected: null, connectError: 'denied' })
       const wrapper = await mountView('/settings/accounts/new?provider=microsoft&state=state-1&error=access_denied')
 
       expect(dialog(wrapper).get('h1').text()).toBe('Sign-in was cancelled')
       expect(dialog(wrapper).get('.cf-intro .cf-lead').text()).toBe('Nothing was connected, and you can try again whenever you like.')
       expect(dialog(wrapper).find('[role="alert"]').exists()).toBe(false)
-      expect(dialog(wrapper).get('[role="status"]').text()).toBe('Sign-in was cancelled. Nothing was connected, and you can try again whenever you like.')
+      expect(dialog(wrapper).get('[role="status"]').text()).toBe('Nothing was connected, and you can try again whenever you like.')
       expect(dialog(wrapper).findAll('.button-primary').map((candidate) => candidate.text())).toEqual(['Try again'])
       expect(button(wrapper, 'Choose another provider').exists()).toBe(true)
     })
