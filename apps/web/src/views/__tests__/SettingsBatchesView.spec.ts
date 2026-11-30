@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { batchTimeLabel, NO_UNSUBSCRIBE_ON_IMAP, type BatchSchedule, type SyncedMailAccount } from '@tresso/core'
+import { batchTimeLabel, type BatchSchedule, type SyncedMailAccount } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
 import SettingsBatchesView from '../SettingsBatchesView.vue'
 
@@ -9,6 +9,7 @@ const BROWSER_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 /** A zone other than the browser's, so a test can tell which one the form took. */
 const SAVED_ZONE = BROWSER_ZONE === 'Pacific/Chatham' ? 'Europe/Amsterdam' : 'Pacific/Chatham'
 const NEXT = '2026-10-20T14:00:00Z'
+const FIRST_NEXT = '2026-10-20T09:00:00Z'
 
 /** Form validation runs asynchronously; let it and the requests it starts finish. */
 async function settle(): Promise<void> {
@@ -21,14 +22,18 @@ async function settle(): Promise<void> {
 describe('SettingsBatchesView', () => {
   const writes: { method: string; body: unknown }[] = []
   let schedule: BatchSchedule
-  let refuse: boolean
+  /** How the next PUT fails: refused by the server, or never reaching it. */
+  let failSave: 'refuse' | 'network' | null
+  let failLoad: boolean
+  let wrapper: VueWrapper | null = null
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     writes.length = 0
-    refuse = false
-    schedule = { times: ['09:00', '16:00'], timeZone: SAVED_ZONE, configured: true, nextBatchAt: '2026-10-20T09:00:00Z' }
+    failSave = null
+    failLoad = false
+    schedule = { times: ['09:00', '16:00'], timeZone: SAVED_ZONE, configured: true, nextBatchAt: FIRST_NEXT }
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -37,11 +42,14 @@ describe('SettingsBatchesView', () => {
           return new Response('{}', { status: 404 })
         }
         if ((init?.method ?? 'GET') === 'GET') {
-          return new Response(JSON.stringify(schedule))
+          return failLoad ? new Response(JSON.stringify({ detail: 'Something broke.' }), { status: 500 }) : new Response(JSON.stringify(schedule))
         }
         const body = JSON.parse(String(init?.body)) as { times: string[]; timeZone: string }
         writes.push({ method: init?.method ?? 'GET', body })
-        if (refuse) {
+        if (failSave === 'network') {
+          throw new TypeError('Failed to fetch')
+        }
+        if (failSave === 'refuse') {
           return new Response(JSON.stringify({ detail: 'timeZone: Use a known time zone.', violations: [{ propertyPath: 'timeZone', message: 'Use a known time zone.' }] }), { status: 422 })
         }
         return new Response(JSON.stringify({ ...body, configured: true, nextBatchAt: NEXT }))
@@ -50,31 +58,50 @@ describe('SettingsBatchesView', () => {
   })
 
   afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
     vi.unstubAllGlobals()
     sessionStorage.clear()
   })
 
   async function mountView() {
-    const wrapper = mount(SettingsBatchesView)
+    wrapper = mount(SettingsBatchesView, { attachTo: document.body })
     await settle()
     return wrapper
   }
 
-  function timeInputs(wrapper: Awaited<ReturnType<typeof mountView>>) {
-    return wrapper.findAll<HTMLInputElement>('input[type="time"]')
+  type View = Awaited<ReturnType<typeof mountView>>
+
+  function timeInputs(view: View) {
+    return view.findAll<HTMLInputElement>('input[type="time"]')
+  }
+
+  function addButton(view: View) {
+    return view.findAll('button').find((button) => button.text() === 'Add a batch time')!
+  }
+
+  function saveButton(view: View) {
+    return view.findAll('button').find((button) => button.text() === 'Save')!
+  }
+
+  /** Clicks Save, which submits the form it heads. */
+  async function clickSave(view: View): Promise<void> {
+    await saveButton(view).trigger('click')
+    await settle()
   }
 
   function mailAccount(id: string, displayName: string, provider: string): SyncedMailAccount {
     return { id, emailAddress: `${id}@example.test`, displayName, provider, status: 'active', statusDetail: null, lastSyncedAt: null, defaultSignatureId: null, calendarStatus: 'unknown', calendarStatusDetail: null }
   }
 
-  it('explains why IMAP accounts offer no one-click unsubscribe, naming them', async () => {
-    useMailStore().accounts = [mailAccount('work', 'Work', 'imap'), mailAccount('gmail', 'Personal', 'gmail')]
+  it('names each mail server account that offers no one-click unsubscribe, with why', async () => {
+    useMailStore().accounts = [mailAccount('work', 'Work', 'imap'), mailAccount('gmail', 'Personal', 'gmail'), mailAccount('home', 'Home', 'imap')]
 
     const note = (await mountView()).get('[role="note"]')
+    const rows = note.findAll('[role="listitem"]')
 
-    expect(note.text()).toContain(NO_UNSUBSCRIBE_ON_IMAP)
-    expect(note.text()).toContain('This applies to Work.')
+    expect(rows.map((row) => row.find('.row-title').text())).toEqual(['No one-click unsubscribe for work@example.test', 'No one-click unsubscribe for home@example.test'])
+    expect(rows[0]!.text()).toContain("Tresso cannot check who really sent mail on this kind of account, so unsubscribe on the sender's website.")
   })
 
   it('has nothing to explain when every account can unsubscribe', async () => {
@@ -83,82 +110,171 @@ describe('SettingsBatchesView', () => {
     expect((await mountView()).find('[role="note"]').exists()).toBe(false)
   })
 
-  it('shows the saved times and zone, and marks the required fields from the schema', async () => {
-    const wrapper = await mountView()
+  it('shows the saved times, zone and next batch, with Save dimmed until something changes', async () => {
+    const view = await mountView()
 
-    expect(timeInputs(wrapper).map((input) => input.element.value)).toEqual(['09:00', '16:00'])
-    expect(wrapper.get<HTMLSelectElement>('#batch-time-zone').element.value).toBe(SAVED_ZONE)
-    const required = wrapper.findAll('.field-label').filter((label) => label.find('.required').exists())
-    expect(required.map((label) => label.text().replace(/\s*\*\s*\(required\)$/, ''))).toEqual(['Batch times', 'Time zone'])
+    expect(view.get('h2').text()).toBe('Batched delivery')
+    expect(timeInputs(view).map((input) => input.element.value)).toEqual(['09:00', '16:00'])
+    expect(timeInputs(view).map((input) => input.attributes('aria-label'))).toEqual(['Batch time 1', 'Batch time 2'])
+    expect(view.get<HTMLSelectElement>('#batch-time-zone').element.value).toBe(SAVED_ZONE)
+    expect(view.text()).toContain('Batch times are in this time zone.')
+    expect(view.text()).toContain(`Next batch at ${batchTimeLabel(Date.parse(FIRST_NEXT))}`)
+    expect(view.text()).toContain('Up to 8 a day')
+    expect(saveButton(view).attributes('aria-disabled')).toBe('true')
+
+    await clickSave(view)
+    expect(writes).toEqual([])
+
+    await timeInputs(view)[1]!.setValue('17:00')
+    await settle()
+
+    expect(saveButton(view).attributes('aria-disabled')).toBeUndefined()
+    expect(view.text()).not.toContain('Next batch at')
   })
 
-  it('offers the browser\'s time zone while the user has not picked one', async () => {
+  it('offers the browser\'s time zone while the user has not picked one, and saving makes it theirs', async () => {
     schedule = { ...schedule, configured: false, timeZone: SAVED_ZONE }
-    const wrapper = await mountView()
+    const view = await mountView()
 
-    expect(wrapper.get<HTMLSelectElement>('#batch-time-zone').element.value).toBe(BROWSER_ZONE)
-    expect(wrapper.text()).toContain('This is the time zone of this device.')
+    expect(view.get<HTMLSelectElement>('#batch-time-zone').element.value).toBe(BROWSER_ZONE)
+    expect(view.text()).toContain('The time zone of this device. Save to use it for your batches.')
+    expect(view.text()).not.toContain('Next batch at')
+    expect(saveButton(view).attributes('aria-disabled')).toBeUndefined()
 
-    await wrapper.get('form').trigger('submit')
-    await settle()
+    await clickSave(view)
 
     expect(writes).toEqual([{ method: 'PUT', body: { times: ['09:00', '16:00'], timeZone: BROWSER_ZONE } }])
+    expect(view.text()).toContain('Batch times are in this time zone.')
   })
 
-  it('needs at least one time', async () => {
-    const wrapper = await mountView()
+  it('needs at least one time, and says so as soon as the last one goes', async () => {
+    const view = await mountView()
 
-    await wrapper.get('button[aria-label="Remove batch time 2"]').trigger('click')
-    await wrapper.get('button[aria-label="Remove batch time 1"]').trigger('click')
-    await wrapper.get('form').trigger('submit')
+    await view.get('button[aria-label="Remove batch time 2"]').trigger('click')
+    await settle()
+    expect(document.activeElement).toBe(addButton(view).element)
+    await view.get('button[aria-label="Remove batch time 1"]').trigger('click')
     await settle()
 
+    expect(view.text()).toContain('Add at least one batch time.')
+    expect(view.text()).not.toContain('Up to 8 a day')
+    expect(addButton(view).attributes('aria-describedby')).toBe('batch-times-error')
+    expect(document.activeElement).toBe(addButton(view).element)
+
+    await clickSave(view)
+
     expect(writes).toEqual([])
-    expect(wrapper.text()).toContain('Add at least one batch time.')
+    expect(document.activeElement).toBe(addButton(view).element)
   })
 
-  it('refuses a time twice before asking the server', async () => {
-    const wrapper = await mountView()
+  it('moves focus to the next row\'s remove button after removing a time', async () => {
+    schedule = { ...schedule, times: ['09:00', '12:00', '16:00'] }
+    const view = await mountView()
 
-    await timeInputs(wrapper)[1]!.setValue('09:00')
-    await wrapper.get('form').trigger('submit')
+    await view.get('button[aria-label="Remove batch time 1"]').trigger('click')
     await settle()
 
-    expect(writes).toEqual([])
-    expect(wrapper.text()).toContain('09:00 is already a batch time.')
-    expect(timeInputs(wrapper)[1]!.attributes('aria-invalid')).toBe('true')
+    expect(timeInputs(view).map((input) => input.element.value)).toEqual(['12:00', '16:00'])
+    expect(document.activeElement).toBe(view.get('button[aria-label="Remove batch time 1"]').element)
   })
 
-  it('adds up to eight times and saves them in the order of the day, with the next batch', async () => {
-    const wrapper = await mountView()
+  it('refuses a time twice before asking the server, and puts the cursor on it', async () => {
+    const view = await mountView()
 
-    await wrapper.get('button[aria-label="Remove batch time 1"]').trigger('click')
-    const add = wrapper.findAll('button').find((button) => button.text() === '+ Add a batch time')!
-    await add.trigger('click')
-    expect(timeInputs(wrapper).map((input) => input.element.value)).toEqual(['16:00', '08:00'])
+    await timeInputs(view)[1]!.setValue('09:00')
+    await clickSave(view)
+
+    expect(writes).toEqual([])
+    expect(view.text()).toContain('09:00 is already a batch time.')
+    expect(timeInputs(view)[1]!.attributes('aria-invalid')).toBe('true')
+    expect(timeInputs(view)[1]!.attributes('aria-describedby')).toBe('batch-time-error-1')
+    expect(document.activeElement).toBe(timeInputs(view)[1]!.element)
+  })
+
+  it('adds up to eight times, each focused, and saves them in the order of the day with the next batch', async () => {
+    const view = await mountView()
+
+    await view.get('button[aria-label="Remove batch time 1"]').trigger('click')
+    await addButton(view).trigger('click')
+    await settle()
+    expect(timeInputs(view).map((input) => input.element.value)).toEqual(['16:00', '08:00'])
+    expect(document.activeElement).toBe(timeInputs(view)[1]!.element)
     for (let i = 0; i < 6; i++) {
-      await add.trigger('click')
+      await addButton(view).trigger('click')
     }
-    expect(timeInputs(wrapper)).toHaveLength(8)
-    expect(add.attributes('disabled')).toBeDefined()
-
-    await wrapper.get('form').trigger('submit')
     await settle()
+    expect(timeInputs(view)).toHaveLength(8)
+    expect(document.activeElement).toBe(timeInputs(view)[7]!.element)
+    expect(addButton(view).attributes('aria-disabled')).toBe('true')
+    await addButton(view).trigger('click')
+    await settle()
+    expect(timeInputs(view)).toHaveLength(8)
+
+    saveButton(view).element.focus()
+    await clickSave(view)
 
     expect(writes).toEqual([
       { method: 'PUT', body: { times: ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '16:00'], timeZone: SAVED_ZONE } },
     ])
-    expect(wrapper.get('[role="status"]').text()).toBe(`Saved. Next batch at ${batchTimeLabel(Date.parse(NEXT))}.`)
-  })
+    const statuses = view.findAll('[role="status"]')
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]!.text()).toBe(`Saved. Next batch at ${batchTimeLabel(Date.parse(NEXT))}.`)
+    expect(saveButton(view).attributes('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(saveButton(view).element)
 
-  it('shows what the server refused on the field', async () => {
-    const wrapper = await mountView()
-    refuse = true
-
-    await wrapper.get('form').trigger('submit')
+    await timeInputs(view)[0]!.setValue('07:00')
     await settle()
 
-    expect(wrapper.get('#batch-time-zone').attributes('aria-invalid')).toBe('true')
-    expect(wrapper.text()).toContain('Use a known time zone.')
+    expect(view.get('[role="status"]').text()).toBe('')
+  })
+
+  it('shows what the server refused on the field, and puts the cursor there', async () => {
+    const view = await mountView()
+    failSave = 'refuse'
+
+    await timeInputs(view)[1]!.setValue('17:00')
+    await clickSave(view)
+
+    expect(view.get('#batch-time-zone').attributes('aria-invalid')).toBe('true')
+    expect(view.get('#batch-time-zone').attributes('aria-describedby')).toBe('batch-time-zone-hint batch-time-zone-error')
+    expect(view.text()).toContain('Use a known time zone.')
+    expect(document.activeElement).toBe(view.get('#batch-time-zone').element)
+    expect(view.text()).not.toContain('Your changes were not saved.')
+  })
+
+  it('says once in a red row when a save did not get through, and keeps the changes', async () => {
+    const view = await mountView()
+    failSave = 'network'
+
+    await timeInputs(view)[1]!.setValue('17:00')
+    await clickSave(view)
+
+    const statuses = view.findAll('[role="status"]').map((status) => status.text())
+    // The header's save result stays empty: the red row is the one thing said.
+    expect(statuses).toEqual(['', 'Your changes were not saved. Check your connection and save again.'])
+    expect(timeInputs(view)[1]!.element.value).toBe('17:00')
+    expect(saveButton(view).attributes('aria-disabled')).toBeUndefined()
+
+    failSave = null
+    await clickSave(view)
+
+    expect(view.text()).not.toContain('Your changes were not saved.')
+    expect(view.text()).toContain('Saved. Next batch at')
+  })
+
+  it('offers to try again when the times could not be loaded, then focuses the first time', async () => {
+    failLoad = true
+    const view = await mountView()
+
+    expect(view.text()).toContain('Your batch times could not be loaded.')
+    expect(view.find('input[type="time"]').exists()).toBe(false)
+    expect(view.findAll('button').some((button) => button.text() === 'Save')).toBe(false)
+
+    failLoad = false
+    await view.findAll('button').find((button) => button.text() === 'Try again')!.trigger('click')
+    await settle()
+
+    expect(view.text()).not.toContain('could not be loaded')
+    expect(document.activeElement).toBe(timeInputs(view)[0]!.element)
   })
 })
