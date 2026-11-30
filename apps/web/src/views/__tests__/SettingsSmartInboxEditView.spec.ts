@@ -1004,6 +1004,7 @@ describe('SettingsSmartInboxEditView', () => {
     })
 
     it('returns to the list when the leave a delete let go could not load its page', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const page = await mountFor('invoices')
       await startHeldDelete(page)
 
@@ -1039,6 +1040,97 @@ describe('SettingsSmartInboxEditView', () => {
   })
 
   describe('when a navigation cannot load its page', () => {
+    /** The router's navigation errors, which the page prints as the router would. */
+    let printed: ReturnType<typeof vi.spyOn>
+
+    beforeEach(() => {
+      printed = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    })
+
+    /**
+     * Holds every navigation to Batched delivery in a global guard until the returned function is called: a slow page,
+     * so a second navigation can cancel it.
+     */
+    function slowBatches(): () => void {
+      let open!: () => void
+      const gate = new Promise<void>((resolve) => {
+        open = resolve
+      })
+      router.beforeEach(async (to) => {
+        if (to.name === 'settings-batches') {
+          await gate
+        }
+        return true
+      })
+      return open
+    }
+
+    /** Successful navigations from now on, by route name. */
+    function arrivals(): string[] {
+      const names: string[] = []
+      router.afterEach((to, _from, failure) => {
+        if (failure === undefined) names.push(String(to.name))
+      })
+      return names
+    }
+
+    it('prints the error as the router would, while the page listens for it', async () => {
+      await mountFor('invoices')
+
+      await router.push({ name: 'settings-broken' }).catch(() => undefined)
+      await settle()
+
+      expect(printed).toHaveBeenCalledWith(expect.objectContaining({ message: 'Failed to fetch dynamically imported module' }))
+    })
+
+    it('returns to the list once after a save, when the leave it let go is cancelled by one that cannot load', async () => {
+      answer = 'held'
+      const page = await mountFor('invoices')
+      const open = slowBatches()
+      const names = arrivals()
+      await page.get('#smart-inbox-name').setValue('Bills')
+      await page.get('form').trigger('submit')
+      await settle()
+
+      const slow = router.push({ name: 'settings-batches' })
+      await settle()
+      release!()
+      await settle()
+      expect(await router.push({ name: 'settings-broken' }).catch(() => 'failed')).toBe('failed')
+      await settle()
+      open()
+      await slow
+      await settle()
+
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+      expect(names).toEqual(['settings-smart-inboxes'])
+    })
+
+    it('returns to the list once after a delete, when the leave it let go is cancelled by one that cannot load', async () => {
+      const page = await mountFor('invoices')
+      const open = slowBatches()
+      const names = arrivals()
+      await openDelete(page)
+      answer = 'held'
+      await page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
+      await settle()
+
+      const slow = router.push({ name: 'settings-batches' })
+      await settle()
+      release!()
+      await settle()
+      expect(await router.push({ name: 'settings-broken' }).catch(() => 'failed')).toBe('failed')
+      await settle()
+      open()
+      await slow
+      await settle()
+
+      expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+      expect(names).toEqual(['settings-smart-inboxes'])
+    })
+
     it('forgets it, so the next save still returns to the list', async () => {
       const page = await mountFor('invoices')
 

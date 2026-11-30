@@ -117,6 +117,8 @@ let heldLeave: HeldLeave | null = null
 let unmounted = false
 onBeforeUnmount(() => {
   unmounted = true
+  // Nothing waits on a navigation of a page that is gone.
+  heldLeave?.end()
 })
 /** Navigations this page starts itself (back to the list after a save or a delete): they are not the user's. */
 let leavingOnPurpose = 0
@@ -131,7 +133,13 @@ function holdLeave(to: RouteLocationNormalized): true | Promise<boolean> {
   const ended = new Promise<void>((resolve) => {
     end = resolve
   })
+  // A newer navigation of the user's replaces an older one that is still held (it cancels it, or a guard redirected
+  // it): whatever waits on the older one waits on the newer one now, and goes on when that one ends.
+  const previous = heldLeave
   heldLeave = { to, ended, end }
+  if (previous !== null) {
+    void ended.then(previous.end)
+  }
   // A delete on its way: the leave goes once the smart inbox is deleted, and is dropped when the delete failed.
   return deleteOutcome ?? true
 }
@@ -144,9 +152,16 @@ function leaveEnded(to: RouteLocationNormalized): void {
     heldLeave = null
   }
 }
-// A navigation ends in afterEach, or in onError when it threw (vue-router skips afterEach then).
+// A navigation ends in afterEach, or in onError when it threw (vue-router skips afterEach then). The router prints a
+// navigation error itself only while nobody listens for one, and no other part of the app does: so this handler prints
+// it as the router would, and the error stays visible while this page is open.
 onScopeDispose(router.afterEach((to) => leaveEnded(to)))
-onScopeDispose(router.onError((_error, to) => leaveEnded(to)))
+onScopeDispose(
+  router.onError((error: unknown, to) => {
+    leaveEnded(to)
+    console.error(error)
+  }),
+)
 
 /**
  * Once the user's navigation that a save or a delete let go has ended: when it did not take the page away from where
