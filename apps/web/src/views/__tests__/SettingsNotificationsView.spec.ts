@@ -1,7 +1,29 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
 import SettingsNotificationsView from '../SettingsNotificationsView.vue'
+
+const platform = vi.hoisted(() => ({ desktop: false, push: false }))
+
+vi.mock('@/platform/desktop', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/platform/desktop')>()
+  return {
+    ...original,
+    get isDesktop() {
+      return platform.desktop
+    },
+  }
+})
+
+vi.mock('@/platform/webPush', () => ({
+  webPushSupported: vi.fn<() => boolean>(() => platform.push),
+  currentSubscription: vi.fn<() => Promise<PushSubscription | null>>(async () => null),
+  enableWebPush: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+  disableWebPush: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
+}))
+
+const webPush = await import('@/platform/webPush')
 
 /** Form validation runs asynchronously; let it and the requests it starts finish. */
 async function settle(): Promise<void> {
@@ -11,15 +33,39 @@ async function settle(): Promise<void> {
   }
 }
 
+/** The switch named by the row title it points at. */
+function switchFor(wrapper: VueWrapper, title: string) {
+  const found = wrapper.findAll('[role="switch"]').find((toggle) => {
+    const id = toggle.attributes('aria-labelledby')
+    return id !== undefined && wrapper.find(`#${id}`).text() === title
+  })
+  if (found === undefined) throw new Error(`No switch named ${title}`)
+  return found
+}
+
+function saveButton(wrapper: VueWrapper) {
+  return wrapper.findAll('button').find((button) => button.text() === 'Save')!
+}
+
 describe('SettingsNotificationsView', () => {
   const requests: { method: string; path: string; body: unknown }[] = []
   let settings: Record<string, unknown>
+  let failPatch: boolean
+  let failGet: boolean
+  /** While set, a PATCH waits for it: the save is in flight. */
+  let patchGate: Promise<void> | null
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
+    platform.desktop = false
+    platform.push = false
     requests.length = 0
+    failPatch = false
+    failGet = false
+    patchGate = null
     settings = { channelsByKind: { brief: ['email'] }, holdMailInMeetings: true, mailPreviews: true }
+    vi.stubGlobal('Notification', { permission: 'default' })
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -27,63 +73,300 @@ describe('SettingsNotificationsView', () => {
         const method = init?.method ?? 'GET'
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined
         requests.push({ method, path: url.pathname, body })
-        if (method === 'PATCH' && body !== undefined) {
-          const channelsByKind = { ...(settings.channelsByKind as object), ...(body.channelsByKind as object) }
-          settings = { ...settings, ...body, channelsByKind }
+        if (method === 'GET' && failGet) {
+          return new Response(JSON.stringify({ detail: 'The settings could not be read.' }), { status: 400 })
+        }
+        if (method === 'PATCH') {
+          if (failPatch) throw new TypeError('Failed to fetch')
+          if (patchGate !== null) await patchGate
+          if (body !== undefined) {
+            const channelsByKind = { ...(settings.channelsByKind as object), ...(body.channelsByKind as object) }
+            settings = { ...settings, ...body, channelsByKind }
+          }
         }
         return new Response(JSON.stringify(settings))
       }),
     )
+    vi.mocked(webPush.currentSubscription).mockResolvedValue(null)
+    vi.mocked(webPush.enableWebPush).mockReset().mockResolvedValue(undefined)
+    vi.mocked(webPush.disableWebPush).mockReset().mockResolvedValue(undefined)
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
-    vi.restoreAllMocks()
     sessionStorage.clear()
+    document.body.innerHTML = ''
   })
 
-  it('shows the default channels for mail and saves the user’s choice for mail only', async () => {
+  it('shows the loading state until the settings arrive', async () => {
     const wrapper = mount(SettingsNotificationsView)
+    expect(wrapper.get('.state[role="status"]').text()).toContain('Loading your settings')
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
+    await settle()
+    expect(wrapper.find('.state').exists()).toBe(false)
+  })
+
+  it('shows the default channels for mail as switches and saves the user’s choice for mail only', async () => {
+    const wrapper = mount(SettingsNotificationsView, { attachTo: document.body })
     await settle()
 
-    const boxes = wrapper.findAll('fieldset input[type="checkbox"]')
-    expect(boxes.map((box) => (box.element as HTMLInputElement).checked)).toEqual([true, true, false])
+    expect(wrapper.get('h2').text()).toBe('Notifications')
+    const titles = ['Phone', 'Desktop app and browsers', 'Email']
+    expect(titles.map((title) => switchFor(wrapper, title).attributes('aria-checked'))).toEqual(['true', 'true', 'false'])
 
-    await boxes[1]!.setValue(false)
-    await boxes[2]!.setValue(true)
-    await wrapper.get('form').trigger('submit')
+    await switchFor(wrapper, 'Desktop app and browsers').trigger('click')
+    await switchFor(wrapper, 'Email').trigger('click')
+    const save = saveButton(wrapper)
+    expect(save.attributes('aria-disabled')).toBeUndefined()
+    ;(save.element as HTMLButtonElement).focus()
+    await save.trigger('click')
     await settle()
 
     const patch = requests.find((request) => request.method === 'PATCH')
     expect(patch).toEqual({ method: 'PATCH', path: '/api/v1/notification-settings', body: { channelsByKind: { mail: ['phone', 'email'] }, holdMailInMeetings: true, mailPreviews: true } })
-    expect(wrapper.get('[role="status"]').text()).toBe('Saved.')
+    expect(wrapper.get('.result[role="status"]').text()).toBe('Saved.')
     expect(settings.channelsByKind).toEqual({ brief: ['email'], mail: ['phone', 'email'] })
+    // Nothing left to save: dimmed again, never disabled, so the focus stays on it.
+    expect(save.attributes('aria-disabled')).toBe('true')
+    expect(save.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(save.element)
+    wrapper.unmount()
+  })
+
+  it('keeps Save waiting until something differs from what is saved, and a press then does nothing', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    const save = saveButton(wrapper)
+    expect(save.attributes('aria-disabled')).toBe('true')
+    await save.trigger('click')
+    await settle()
+    expect(requests.some((request) => request.method === 'PATCH')).toBe(false)
+    expect(wrapper.get('.result').text()).toBe('')
+
+    const phone = switchFor(wrapper, 'Phone')
+    await phone.trigger('click')
+    expect(save.attributes('aria-disabled')).toBeUndefined()
+    // Back to what is saved, in another order: nothing to save.
+    await phone.trigger('click')
+    expect(save.attributes('aria-disabled')).toBe('true')
   })
 
   it('says so when no channel is left', async () => {
     const wrapper = mount(SettingsNotificationsView)
     await settle()
 
-    for (const box of wrapper.findAll('fieldset input[type="checkbox"]').slice(0, 2)) {
-      await box.setValue(false)
-    }
-    await wrapper.get('form').trigger('submit')
+    await switchFor(wrapper, 'Phone').trigger('click')
+    await switchFor(wrapper, 'Desktop app and browsers').trigger('click')
+    await saveButton(wrapper).trigger('click')
     await settle()
 
-    expect(wrapper.get('[role="status"]').text()).toBe('Saved. New mail no longer notifies you.')
+    expect(wrapper.get('.result[role="status"]').text()).toBe('Saved. New mail no longer notifies you.')
   })
 
-  it('turns message content off in notifications', async () => {
+  it('turns message content off in notifications and keeps the privacy note', async () => {
     const wrapper = mount(SettingsNotificationsView)
     await settle()
 
-    const previews = wrapper.findAll('input[type="checkbox"]').find((box) => box.element.closest('label')?.textContent?.includes('Show message content'))
-    expect((previews!.element as HTMLInputElement).checked).toBe(true)
-    await previews!.setValue(false)
-    await wrapper.get('form').trigger('submit')
+    const previews = switchFor(wrapper, 'Show message content')
+    expect(previews.attributes('aria-checked')).toBe('true')
+    expect(wrapper.get(`#${previews.attributes('aria-describedby')}`).text()).toContain('pass through Expo, Apple and Google unencrypted')
+    await previews.trigger('click')
+    await saveButton(wrapper).trigger('click')
     await settle()
 
     expect(requests.find((request) => request.method === 'PATCH')?.body).toMatchObject({ mailPreviews: false })
     expect(settings.mailPreviews).toBe(false)
+  })
+
+  it('saves holding notifications in meetings', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    await switchFor(wrapper, 'Hold notifications while I am in a meeting').trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    expect(requests.find((request) => request.method === 'PATCH')?.body).toMatchObject({ holdMailInMeetings: false })
+  })
+
+  it('locks the switches and Save while a save is in flight', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    await switchFor(wrapper, 'Email').trigger('click')
+    let release: () => void = () => undefined
+    patchGate = new Promise<void>((resolve) => (release = resolve))
+    await saveButton(wrapper).trigger('click')
+    // Busy from the press on, before validation has even finished.
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
+    expect(saveButton(wrapper).attributes('aria-busy')).toBe('true')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
+    const email = switchFor(wrapper, 'Email')
+    expect(email.attributes('aria-disabled')).toBe('true')
+    await email.trigger('click')
+    expect(email.attributes('aria-checked')).toBe('true')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+    expect(requests.filter((request) => request.method === 'PATCH')).toHaveLength(1)
+
+    release()
+    await settle()
+    expect(wrapper.get('.result').text()).toBe('Saved.')
+    expect(switchFor(wrapper, 'Email').attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('says a failed save plainly and keeps the unsaved choice ready to save again', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    failPatch = true
+    await switchFor(wrapper, 'Email').trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    const rows = wrapper.findAll('.attention')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.attributes('role')).toBe('status')
+    expect(rows[0]!.text()).toBe('Your changes were not saved. Check your connection and save again.')
+    expect(wrapper.get('.result').text()).toBe('')
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBeUndefined()
+
+    failPatch = false
+    await saveButton(wrapper).trigger('click')
+    await settle()
+    expect(wrapper.find('.attention').exists()).toBe(false)
+    expect(wrapper.get('.result').text()).toBe('Saved.')
+  })
+
+  it('shows no switches when the settings could not be read, and reads them again on Try again', async () => {
+    failGet = true
+    const wrapper = mount(SettingsNotificationsView, { attachTo: document.body })
+    await settle()
+
+    const row = wrapper.get('.attention')
+    expect(row.text()).toContain('Your notification settings could not be loaded.')
+    expect(wrapper.findAll('[role="switch"]')).toHaveLength(0)
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
+
+    // A read that fails again keeps the row and its button.
+    await row.get('button').trigger('click')
+    await settle()
+    expect(wrapper.find('.attention').exists()).toBe(true)
+
+    failGet = false
+    await wrapper.get('.attention button').trigger('click')
+    await settle()
+    expect(wrapper.find('.attention').exists()).toBe(false)
+    const phone = switchFor(wrapper, 'Phone')
+    expect(phone.attributes('aria-checked')).toBe('true')
+    expect(document.activeElement).toBe(phone.element)
+    wrapper.unmount()
+  })
+
+  it('names the channel after this computer in the desktop app and has no browser card there', async () => {
+    platform.desktop = true
+    // The desktop app keeps its sign-in in the keychain, which a test has not: answer the read directly.
+    vi.spyOn(useAuthStore(), 'api').mockResolvedValue(settings as never)
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    expect(switchFor(wrapper, 'This computer and browsers').attributes('aria-checked')).toBe('true')
+    expect(wrapper.find('[aria-label="This browser"]').exists()).toBe(false)
+  })
+
+  describe('this browser', () => {
+    beforeEach(() => {
+      platform.push = true
+    })
+
+    it('asks for permission only on Turn on, acts at once without Save, and turns off again', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+
+      const card = wrapper.get('[aria-label="This browser"]')
+      expect(card.text()).toContain('Off. Turn it on only if you do not use the Tresso app on this computer.')
+      expect(card.find('[role="switch"]').exists()).toBe(false)
+      expect(webPush.enableWebPush).not.toHaveBeenCalled()
+
+      vi.mocked(webPush.currentSubscription).mockResolvedValue({} as PushSubscription)
+      await card.get('button').trigger('click')
+      await settle()
+
+      expect(webPush.enableWebPush).toHaveBeenCalledOnce()
+      expect(vi.mocked(webPush.enableWebPush).mock.calls[0]![2]).toBe('user-1')
+      expect(card.text()).toContain('On. Notifications come here, also while Tresso is closed.')
+      expect(card.get('button').text()).toBe('Turn off')
+      expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
+      expect(requests.some((request) => request.method === 'PATCH')).toBe(false)
+
+      vi.mocked(webPush.currentSubscription).mockResolvedValue(null)
+      await card.get('button').trigger('click')
+      await settle()
+      expect(webPush.disableWebPush).toHaveBeenCalledOnce()
+      expect(card.get('button').text()).toBe('Turn on')
+    })
+
+    it('shows it on when this browser already has permission and a subscription', async () => {
+      vi.stubGlobal('Notification', { permission: 'granted' })
+      vi.mocked(webPush.currentSubscription).mockResolvedValue({} as PushSubscription)
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+
+      expect(wrapper.get('[aria-label="This browser"]').get('button').text()).toBe('Turn off')
+    })
+
+    it('says so in one attention row when the browser blocks notifications', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      vi.mocked(webPush.enableWebPush).mockImplementation(async () => {
+        vi.stubGlobal('Notification', { permission: 'denied' })
+        throw new Error('Notifications are blocked for Tresso in this browser. Allow them in the site settings and try again.')
+      })
+
+      const card = wrapper.get('[aria-label="This browser"]')
+      await card.get('button').trigger('click')
+      await settle()
+
+      const rows = card.findAll('.attention')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]!.text()).toBe('Your browser blocks notifications for Tresso. Allow them in the browser settings.')
+      expect(card.get('button').text()).toBe('Turn on')
+    })
+
+    it('shows what else went wrong while turning it on', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      vi.mocked(webPush.enableWebPush).mockRejectedValue(new Error('This Tresso server does not send browser notifications (it has no Web Push key).'))
+
+      const card = wrapper.get('[aria-label="This browser"]')
+      await card.get('button').trigger('click')
+      await settle()
+
+      expect(card.get('.attention').text()).toBe('This Tresso server does not send browser notifications (it has no Web Push key).')
+    })
+
+    it('ignores a second press while it is busy', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      let finish: () => void = () => undefined
+      vi.mocked(webPush.enableWebPush).mockImplementation(() => new Promise<void>((resolve) => (finish = resolve)))
+
+      const button = wrapper.get('[aria-label="This browser"]').get('button')
+      await button.trigger('click')
+      expect(button.attributes('aria-disabled')).toBe('true')
+      await button.trigger('click')
+      expect(webPush.enableWebPush).toHaveBeenCalledOnce()
+      finish()
+      await settle()
+      expect(button.attributes('aria-disabled')).toBeUndefined()
+    })
   })
 })
