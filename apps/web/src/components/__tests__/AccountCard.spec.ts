@@ -16,6 +16,24 @@ function inPage() {
   return { plugins: [router], provide: { [matchedRouteKey as symbol]: computed(() => router.getRoutes()[0]) } }
 }
 
+/** An element's own children as name and text, empty text left out: what a <bdi> holds and what stays around it. */
+function parts(element: Element): [string, string][] {
+  return [...element.childNodes].filter((node) => node.textContent !== '').map((node) => [node.nodeName, node.textContent ?? ''])
+}
+
+/**
+ * As browsers do and jsdom does not: a button that turns disabled while it has the focus gives the focus up to the
+ * page. With this, a button disabled while a request runs loses the focus here as it would in the app.
+ */
+function dropFocusWhenDisabled(): MutationObserver {
+  const observer = new MutationObserver(() => {
+    const focused = document.activeElement
+    if (focused instanceof HTMLButtonElement && focused.disabled) focused.blur()
+  })
+  observer.observe(document.body, { attributes: true, attributeFilter: ['disabled'], subtree: true })
+  return observer
+}
+
 /** Today at 13:01 local time, so the row says "Synced 13:01" in any zone the tests run in. */
 const syncedToday = new Date(new Date().setHours(13, 1, 0, 0)).toISOString()
 
@@ -73,6 +91,7 @@ describe('AccountCard', () => {
           if (hold) await hold
           return patchStatus === 200 ? Response.json({ ...account('microsoft'), ...body }) : Response.json({ detail: 'The server refused the change.' }, { status: patchStatus })
         }
+        if (hold) await hold
         return deleteStatus === 204 ? new Response(null, { status: 204 }) : Response.json({ detail: 'The account could not be removed.' }, { status: deleteStatus })
       }),
     )
@@ -359,6 +378,59 @@ describe('AccountCard', () => {
       await flushPromises()
       expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/mail-accounts/work', body: undefined }])
     })
+
+    it('keeps the focus on Remove account while it removes; a second press removes nothing more, and Keep it waits', async () => {
+      let release!: () => void
+      hold = new Promise((resolve) => (release = resolve))
+      const observer = dropFocusWhenDisabled()
+      const w = row(account('microsoft'))
+      await choose(w, 'Remove account')
+      const question = w.get('[role="alertdialog"]')
+      const remove = question.findAll('button').find((b) => b.text() === 'Remove account')!
+      const keep = question.findAll('button').find((b) => b.text() === 'Keep it')!
+      ;(remove.element as HTMLButtonElement).focus()
+
+      await remove.trigger('click')
+      await flushPromises()
+      expect(remove.attributes('aria-disabled')).toBe('true')
+      expect(remove.attributes('disabled')).toBeUndefined()
+      expect(document.activeElement).toBe(remove.element)
+
+      // Too late to keep it, and one removal is under way: both presses do nothing.
+      expect(keep.attributes('aria-disabled')).toBe('true')
+      await keep.trigger('click')
+      await remove.trigger('click')
+      await flushPromises()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(true)
+      expect(requests.filter((r) => r.method === 'DELETE')).toHaveLength(1)
+      expect(document.activeElement).toBe(remove.element)
+
+      release()
+      await flushPromises()
+      observer.disconnect()
+    })
+
+    it('sets the typed name and the address apart in what recipients see, and the address in the question to remove', async () => {
+      const w = row(account('microsoft'))
+      await choose(w, 'Rename')
+      await w.get('input[aria-label="Display name"]').setValue('كيم (2)')
+      expect(parts(w.get('.recipients').element)).toEqual([
+        ['#text', 'Recipients see: '],
+        ['BDI', 'كيم (2)'],
+        ['#text', ' <'],
+        ['BDI', 'kim@company.example'],
+        ['#text', '>'],
+      ])
+
+      await w.findAll('.rename-actions button').find((b) => b.text() === 'Cancel')!.trigger('click')
+      await flushPromises()
+      await choose(w, 'Remove account')
+      expect(parts(w.get('[role="alertdialog"] strong').element)).toEqual([
+        ['#text', 'Remove '],
+        ['BDI', 'kim@company.example'],
+        ['#text', '?'],
+      ])
+    })
   })
 
   describe("the page's one ink button", () => {
@@ -533,6 +605,53 @@ describe('AccountCard', () => {
       expect(w.find('.server').exists()).toBe(false)
       expect(document.activeElement).toBe(moreButton(w).element)
     })
+
+    it('closes them on Discard changes after Close, also when the attention line was pressed while the question was open', async () => {
+      const w = row(account('imap', { status: 'auth_failed', statusDetail: 'Login refused' }))
+      await w.get('.attention button').trigger('click')
+      await settle()
+      await w.get('.server input').setValue('Kim at work')
+      await closeButton(w).trigger('click')
+      await settle()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(true)
+
+      // The attention line's Server settings does not take them away, so it waits on nothing and replaces nothing.
+      await w.get('.attention button').trigger('click')
+      await settle()
+      await answer(w, 'Discard changes')
+      await settle()
+
+      expect(w.find('.server').exists()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
+    })
+
+    it('lets only the action asked for last go ahead when several wait on the same question', async () => {
+      const w = await editing()
+      await choose(w, 'Rename')
+      expect(w.find('[role="alertdialog"]').exists()).toBe(true)
+      await closeButton(w).trigger('click')
+      await settle()
+
+      await answer(w, 'Discard changes')
+      await settle()
+
+      // Close was asked for last: the settings close, and no name field opens.
+      expect(w.find('.server').exists()).toBe(false)
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
+    })
+
+    it('names them for the account, and describes their Close, Save changes and Undo changes with that name', async () => {
+      const w = row(account('imap'))
+      await choose(w, 'Server settings')
+
+      const region = w.get('section.server')
+      const title = document.getElementById(region.attributes('aria-labelledby')!)!
+      expect(title.textContent?.trim()).toBe('Server settings for kim@company.example')
+      expect(title.querySelector('bdi')?.textContent).toBe('kim@company.example')
+      const describedBy = ['Close', 'Save changes', 'Undo changes'].map((label) => region.findAll('button').find((button) => button.text() === label)!.attributes('aria-describedby'))
+      expect(describedBy).toEqual([title.id, title.id, title.id])
+    })
   })
 
   describe('a changed name', () => {
@@ -648,14 +767,45 @@ describe('AccountCard', () => {
       expect(field.attributes('readonly')).toBeDefined()
       expect(w.get('.recipients').text()).toBe('Recipients see: Kim at work <kim@company.example>')
       expect(field.element.parentElement).toBe(w.get('.recipients').element.parentElement)
-      expect(w.findAll('.rename-actions button').map((button) => [button.text(), button.attributes('disabled')])).toEqual([
-        ['Save', ''],
-        ['Cancel', ''],
+      // Busy, never disabled, so the focus stays: aria-disabled while the name saves.
+      expect(w.findAll('.rename-actions button').map((button) => [button.text(), button.attributes('aria-disabled'), button.attributes('disabled')])).toEqual([
+        ['Save', 'true', undefined],
+        ['Cancel', 'true', undefined],
       ])
 
       release()
       await flushPromises()
       expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+    })
+
+    it('keeps the focus on Save while the name saves, and Save, Cancel and Escape do nothing meanwhile', async () => {
+      let release!: () => void
+      hold = new Promise((resolve) => (release = resolve))
+      const observer = dropFocusWhenDisabled()
+      const { w, field } = await renaming()
+      await field.setValue('Kim at work')
+      const save = w.findAll('.rename-actions button').find((b) => b.text() === 'Save')!
+      ;(save.element as HTMLButtonElement).focus()
+
+      await save.trigger('click')
+      await flushPromises()
+      expect(save.attributes('aria-disabled')).toBe('true')
+      expect(save.attributes('disabled')).toBeUndefined()
+      expect(document.activeElement).toBe(save.element)
+
+      await save.trigger('click')
+      await w.findAll('.rename-actions button').find((b) => b.text() === 'Cancel')!.trigger('click')
+      await field.trigger('keydown', { key: 'Escape' })
+      await flushPromises()
+      expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(true)
+      expect(document.activeElement).toBe(save.element)
+
+      release()
+      await flushPromises()
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
+      observer.disconnect()
     })
 
     it('saves with Save too', async () => {
