@@ -217,18 +217,32 @@ watch(view, async () => {
   dialog.value?.querySelector<HTMLElement>('h1')?.focus()
 })
 
+const linkPanel = ref<InstanceType<typeof WhatsAppLink> | null>(null)
+// Show a new code goes with its tile as the start it asked for runs ("Getting a code…" takes its place): the step's
+// heading takes the focus, as at a step change. The watcher runs before the dialog updates, while the button has it.
+watch(expiredShown, async (shown, wasShown) => {
+  const panel = linkPanel.value?.$el as HTMLElement | undefined
+  if (shown || !wasShown || panel === undefined || !panel.contains(document.activeElement)) {
+    return
+  }
+  await nextTick()
+  dialog.value?.querySelector<HTMLElement>('h1')?.focus()
+})
+
 const numberQuestion = ref<HTMLElement | null>(null)
 const numberCancel = ref<HTMLButtonElement | null>(null)
-// The number question of a connect opens while the focus is on the linked step's button (Try again, or Done while the
-// connect ran), which waits for the answer now: the focus goes to the question's safe answer, as a question takes it.
+// The number question opens: the focus goes to its safe answer, Cancel, as a question takes it. For a change of the
+// place always (it opens from Copy or Relay from this Mac); for a connect when it opened from the linked step's button
+// (Try again, or Done while the connect ran), which waits for the answer now. The connect by itself leaves the focus on
+// the step's heading.
 watch(
-  () => wa.askNumber === 'connect',
-  async (open) => {
-    if (!open || linkedButton.value === null || document.activeElement !== linkedButton.value) {
-      return
+  () => wa.askNumber,
+  async (task) => {
+    const fromLinkedButton = linkedButton.value !== null && document.activeElement === linkedButton.value
+    if (task === 'mode' || (task === 'connect' && fromLinkedButton)) {
+      await nextTick()
+      numberCancel.value?.focus()
     }
-    await nextTick()
-    numberCancel.value?.focus()
   },
 )
 /** The step the number question stopped: the connect, or the change of the place. */
@@ -303,8 +317,11 @@ async function answer(yes: boolean): Promise<void> {
     await savePlace(to, { copy: to === 'all' })
   }
   await nextTick()
-  // Back where the question came from; the picked place when that went.
-  ;(askedFrom?.isConnected ? askedFrom : placeButtons.value[place.value === 'all' ? 1 : 0])?.focus()
+  // Back where the question came from; the picked place when that went. Not when the switch stopped at the number
+  // question: that question has the focus now, on its safe answer.
+  if (wa.askNumber !== 'mode') {
+    ;(askedFrom?.isConnected ? askedFrom : placeButtons.value[place.value === 'all' ? 1 : 0])?.focus()
+  }
   askedFrom = null
 }
 
@@ -394,7 +411,7 @@ onUnmounted(() => {
 
     <template v-else-if="view === 'link'">
       <h1 id="wa-title" tabindex="-1">Scan this code with your phone</h1>
-      <WhatsAppLink :expired-shown="expiredShown" />
+      <WhatsAppLink ref="linkPanel" :expired-shown="expiredShown" />
     </template>
 
     <template v-else-if="view === 'linked'">

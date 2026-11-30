@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import { accountSubtitle } from '@tresso/core'
+import { accountSubtitle, type SyncedChatAccount } from '@tresso/core'
 import { useChatsStore } from '@/stores/chats'
 import { chatName } from '@/components/chat/chatTexts'
 import { deviceLabel, LEFT_OUT_KEPT, linkedAge, otherRelayText } from '@/components/chat/whatsappTexts'
@@ -20,7 +20,19 @@ import ToggleSwitch from '@/components/ToggleSwitch.vue'
 const chats = useChatsStore()
 const router = useRouter()
 
-const account = computed(() => chats.serverAccount)
+/**
+ * The server's account as last seen. The page is drawn from it, so after a removal it stays as it was (Remove busy, with
+ * the focus) until the route leaves for Accounts; "Loading WhatsApp…" shows only before an account was seen at all.
+ */
+const account = ref<SyncedChatAccount | null>(chats.serverAccount)
+watch(
+  () => chats.serverAccount,
+  (current) => {
+    if (current !== null) {
+      account.value = current
+    }
+  },
+)
 /** For "offline, last heard from 2 hours ago" and "Linked 3 days ago"; moves once a minute. */
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | null = null
@@ -50,13 +62,12 @@ async function remove(): Promise<void> {
   removeError.value = null
   try {
     await chats.removeFromServer()
-    // Gone from the server and from this copy: the page leaves for Accounts (the watcher below).
-    confirmingRemove.value = false
   } catch (cause) {
     removeError.value = cause instanceof Error ? cause.message : 'Your Tresso server could not take this change just now. Try again.'
-  } finally {
     removing.value = false
   }
+  // Removed: gone from the server and from this copy, so the page leaves for Accounts (the watcher below). Until it has,
+  // the question stays with Remove busy and the focus on it: there is nothing left to do here.
 }
 
 /** Cancel and Escape: no answer while the removal runs, as Cancel is off then. */

@@ -21,6 +21,12 @@ import SettingsWhatsAppBrowserView from '../SettingsWhatsAppBrowserView.vue'
 const fakes = vi.hoisted(() => ({ server: null as unknown }))
 vi.mock('@/api/chats', () => ({ useChatApi: () => fakes.server }))
 
+/** What has the focus once every microtask after a change ran: the first moment a frame could be drawn. */
+async function atFirstMacrotask(): Promise<Element | null> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return document.activeElement
+}
+
 /**
  * WhatsApp in the browser (app.gettresso.com, the WhatsApp plan's WP11): nothing of the bridge or the relay, and the
  * chats the server holds exactly while the copy has the server's WhatsApp account (a Mac relays them in "All my
@@ -327,10 +333,9 @@ describe('WhatsApp in the browser', () => {
       server.fail('removeAccount', new ChatApiError(503, 'Unavailable.'))
       ;(remove.element as HTMLButtonElement).focus()
       await remove.trigger('click')
-      await flushPromises()
+      expect(await atFirstMacrotask()).toBe(remove.element)
       expect(remove.text()).toBe('Removing…')
       expect([remove.attributes('disabled'), remove.attributes('aria-disabled'), remove.attributes('aria-busy')]).toEqual([undefined, 'true', 'true'])
-      expect(document.activeElement).toBe(remove.element)
       // Cancel stays off meanwhile; neither a second press nor Escape does anything.
       expect(view.get('[role="alertdialog"] .button-quiet').attributes('disabled')).toBeDefined()
       await remove.trigger('click')
@@ -340,6 +345,7 @@ describe('WhatsApp in the browser', () => {
 
       server.held.delete('removeAccount')
       answer()
+      expect(await atFirstMacrotask()).toBe(remove.element)
       await flushPromises()
       expect(remove.text()).toBe('Remove')
       expect([remove.attributes('aria-disabled'), remove.attributes('aria-busy')]).toEqual([undefined, undefined])
@@ -379,16 +385,23 @@ describe('WhatsApp in the browser', () => {
       expect(view.get('[role="alertdialog"] [role="alert"]').text()).toBe('Your Tresso server could not take this change just now. Try again.')
       expect(useChatsStore().enabled).toBe(true)
 
-      // The pull after it fails: the page still closes the confirmation and leaves, the chats gone from this device.
+      // The pull after it fails: the page leaves all the same, the chats gone from this device. Until it has, the page
+      // stays as it was, with Remove busy and the focus on it: no "Loading WhatsApp…" after a removal.
       vi.mocked(useMailStore().syncNow).mockResolvedValue()
-      await view.get('[role="alertdialog"] .button-danger').trigger('click')
+      const remove = view.get('[role="alertdialog"] .button-danger')
+      ;(remove.element as HTMLButtonElement).focus()
+      await remove.trigger('click')
+      expect(await atFirstMacrotask()).toBe(remove.element)
       await flushPromises()
       expect(server.callsOf('removeAccount')).toEqual([[ACCOUNT_ID], [ACCOUNT_ID]])
       expect(server.account).toBeNull()
-      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
       expect(await copy.chatAccounts()).toEqual([])
       await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('settings-accounts'))
       expect(useChatsStore().enabled).toBe(false)
+      expect(view.find('.state').exists()).toBe(false)
+      expect(view.get('h2').text()).toBe('WhatsApp')
+      expect([remove.text(), remove.attributes('aria-disabled'), remove.attributes('aria-busy')]).toEqual(['Removing…', 'true', 'true'])
+      expect(document.activeElement).toBe(remove.element)
     }, 10_000)
 
     it('goes back to Accounts once the account goes', async () => {

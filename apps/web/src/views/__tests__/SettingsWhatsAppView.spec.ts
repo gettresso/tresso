@@ -811,6 +811,32 @@ describe('SettingsWhatsAppView', () => {
       return found
     }
 
+    /** What has the focus once every microtask after a change ran: the first moment a frame could be drawn. */
+    async function atFirstMacrotask(): Promise<Element | null> {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      return document.activeElement
+    }
+
+    /** A store action that runs as `task` and stops at the number question, as the store's run() does for an unknown number. */
+    function refusedForNumber(task: 'take-over' | 'mode') {
+      let answer: () => void = () => undefined
+      return {
+        run: () => {
+          wa.askNumber = null
+          wa.busy = task
+          return new Promise<boolean>((resolve) => {
+            answer = () => {
+              wa.busy = null
+              wa.error = NUMBER_QUESTION
+              wa.askNumber = task
+              resolve(false)
+            }
+          })
+        },
+        refuse: () => answer(),
+      }
+    }
+
     /** Presses a button the way a keyboard user does: with the focus on it. */
     async function press(control: Pick<DOMWrapper<Element>, 'element' | 'trigger'>): Promise<void> {
       ;(control.element as HTMLElement).focus()
@@ -1082,7 +1108,7 @@ describe('SettingsWhatsAppView', () => {
       expect(document.activeElement).toBe(wrapper.get('.line').element)
     })
 
-    it('gives it to what goes on once Relay from this Mac answers the number question: the relay row, or the place', async () => {
+    it('gives it to what goes on once Relay from this Mac answers the number question: Use this Mac instead, or the place', async () => {
       const takeOver = held('take-over')
       const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(takeOver.run)
       wa.config = { ...CONFIG, mode: 'all' }
@@ -1091,10 +1117,18 @@ describe('SettingsWhatsAppView', () => {
       wa.error = NUMBER_QUESTION
       const wrapper = open()
       await press(button(wrapper, 'Relay from this Mac'))
-      await flushPromises()
+      // A take-over again, as a press of Use this Mac instead: it is busy with the focus while the row names the other Mac.
+      const takeOverButton = row(wrapper, 'Relaying Mac').element.get('button')
+      expect(await atFirstMacrotask()).toBe(takeOverButton.element)
       expect(useThisMac).toHaveBeenCalledWith({ number: true, keepGroups: false })
       expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
-      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+      expect(takeOverButton.text()).toBe('Taking over…')
+      expect(busyState(takeOverButton)).toEqual(BUSY)
+      expect(row(wrapper, 'Relaying Mac').value).toBe('Office iMac, online now')
+      // Once the row says this Mac relays, it has the focus.
+      wa.serverAccount = ACCOUNT
+      expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+      expect(row(wrapper, 'Relaying Mac').value).toBe("Kim's MacBook Pro, this Mac")
       takeOver.finish(true)
       await flushPromises()
 
@@ -1132,6 +1166,91 @@ describe('SettingsWhatsAppView', () => {
       await press(wrapper.get('[aria-labelledby="wa-number-title"]').findAll('button')[1]!)
       await flushPromises()
       expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
+    })
+
+    it('opens the number question with the focus on its Cancel, after Use this Mac instead, Use this Mac or Copy', async () => {
+      const numberCancel = (wrapper: VueWrapper) => wrapper.get('[aria-labelledby="wa-number-title"]').findAll('button')[1]!.element
+
+      // Use this Mac instead.
+      const direct = refusedForNumber('take-over')
+      const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(direct.run)
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = OTHER_RELAY
+      const first = open()
+      await press(row(first, 'Relaying Mac').element.get('button'))
+      direct.refuse()
+      expect(await atFirstMacrotask()).toBe(numberCancel(first))
+      expect(first.get('#wa-number-title').text()).toBe(NUMBER_QUESTION)
+      first.unmount()
+
+      // Use this Mac, in the question about group chats.
+      const asked = refusedForNumber('take-over')
+      useThisMac.mockImplementation(asked.run)
+      wa.askNumber = null
+      wa.config = { ...CONFIG, mode: 'all', includeGroups: false }
+      wa.serverAccount = { ...OTHER_RELAY, includeGroups: true }
+      const second = open()
+      await row(second, 'Relaying Mac').element.get('button').trigger('click')
+      await flushPromises()
+      await press(button(second, 'Use this Mac'))
+      asked.refuse()
+      expect(await atFirstMacrotask()).toBe(numberCancel(second))
+      second.unmount()
+
+      // Copy, in the question about the place.
+      const copy = refusedForNumber('mode')
+      vi.spyOn(wa, 'switchMode').mockImplementation(copy.run)
+      wa.askNumber = null
+      wa.config = CONFIG
+      wa.serverAccount = null
+      const third = open()
+      await third.get('#wa-place').setValue('all')
+      await flushPromises()
+      await press(third.get('[aria-labelledby="wa-mode-title"]').findAll('button')[0]!)
+      copy.refuse()
+      expect(await atFirstMacrotask()).toBe(numberCancel(third))
+      third.unmount()
+    })
+
+    it('gives it on from Dismiss to the switch, else to the relay row, once the line goes', async () => {
+      const dismiss = vi.spyOn(wa, 'dismissCarryCounts').mockImplementation(async () => {
+        wa.carryCounts = { lost: 0, cancelled: 0, unsure: 0, notSent: 0 }
+      })
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = ACCOUNT
+      wa.modeSwitch = { to: 'all', accountId: null, copy: true }
+      wa.carryCounts = { lost: 0, cancelled: 1, unsure: 0, notSent: 0 }
+      const wrapper = open()
+      await press(button(wrapper, 'Dismiss'))
+      expect(await atFirstMacrotask()).toBe(wrapper.get('#wa-switching').element)
+      expect(dismiss).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).not.toContain('was cancelled on another device')
+
+      wa.modeSwitch = null
+      wa.carryCounts = { lost: 0, cancelled: 1, unsure: 0, notSent: 0 }
+      await flushPromises()
+      await press(button(wrapper, 'Dismiss'))
+      expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+    })
+
+    it('names each Take back in with its chat, and gives the focus to the one before when the last chat is taken back', async () => {
+      const task = held('take-back')
+      vi.spyOn(wa, 'takeBackIn').mockImplementation(task.run)
+      wa.config = { ...CONFIG, leftOut: ['31612345678@s.whatsapp.net', '31687654321@s.whatsapp.net'] }
+      const wrapper = open()
+      await flushPromises()
+      const buttons = () => wrapper.get('[aria-labelledby="wa-left-out"]').findAll('button')
+      expect(buttons().map((takeBack) => [takeBack.text(), takeBack.attributes('aria-label')])).toEqual([
+        ['Take back in', 'Take back in +31612345678'],
+        ['Take back in', 'Take back in +31687654321'],
+      ])
+
+      await press(buttons()[1]!)
+      wa.config = { ...CONFIG, leftOut: ['31612345678@s.whatsapp.net'] }
+      expect(await atFirstMacrotask()).toBe(buttons()[0]!.element)
+      expect(buttons()[0]!.attributes('aria-label')).toBe('Take back in +31612345678')
+      task.finish(true)
+      await flushPromises()
     })
   })
 })
