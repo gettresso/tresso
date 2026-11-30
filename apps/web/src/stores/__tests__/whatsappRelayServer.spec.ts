@@ -55,21 +55,27 @@ const auth = reactive({
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
 
 /**
- * The mail copy as the mail store offers it, with the delta: a pull (`syncNow`) brings what the fake server holds, and
- * counts as a page with chat rows and a pull that ended.
+ * The mail copy as the mail store offers it, with the delta: a pull (`syncNow`) sends its request (numbered as the
+ * store numbers them, see deltaRequestsSent), brings what the fake server holds, and counts as a page with chat rows
+ * and a pull that ended, the copy current as of its request (pulledAsOf).
  */
 const mail = shallowReactive({
   synced: true,
   store: null as SqliteMailStore | null,
   pulls: 0,
+  requests: 0,
+  pulledAsOf: 0,
   chatChanges: 0,
   syncState: 'idle' as 'idle' | 'syncing' | 'error',
   currentStore: () => mail.store,
+  deltaRequestsSent: () => mail.requests,
   syncNow: async () => {
+    const request = ++mail.requests
     if (mail.store !== null) {
       await (fake.server as FakeChatServer).deliver(mail.store)
     }
     mail.chatChanges++
+    mail.pulledAsOf = Math.max(mail.pulledAsOf, request)
     mail.pulls++
   },
 })
@@ -135,6 +141,8 @@ describe('the WhatsApp relay store in "All my devices"', () => {
     mail.store = store
     mail.synced = true
     mail.pulls = 0
+    mail.requests = 0
+    mail.pulledAsOf = 0
     mail.chatChanges = 0
     mail.syncState = 'idle'
     vi.stubGlobal('localStorage', memoryStorage())
@@ -174,6 +182,22 @@ describe('the WhatsApp relay store in "All my devices"', () => {
     await mail.syncNow()
     await pass()
     return wa
+  }
+
+  /**
+   * A pull whose request goes out now. Its answer was made before what the test does next reached the server, so it
+   * brings nothing new; it comes in when the returned function is called.
+   */
+  function pullUnderWay(): () => Promise<void> {
+    mail.syncState = 'syncing'
+    const request = ++mail.requests
+    return async () => {
+      mail.syncState = 'idle'
+      mail.chatChanges++
+      mail.pulledAsOf = Math.max(mail.pulledAsOf, request)
+      mail.pulls++
+      await pass()
+    }
   }
 
   function batches(): RelayMessagesRequest[] {
@@ -239,12 +263,14 @@ describe('the WhatsApp relay store in "All my devices"', () => {
 
     // The account arrives during a pull: the relay waits for that pull to end.
     mail.syncState = 'syncing'
+    const pulling = ++mail.requests
     server.delivering = true
     await server.deliver(store)
     mail.chatChanges++
     await pass(10_000)
     expect(wa.relayRunning).toBe(false)
     mail.syncState = 'idle'
+    mail.pulledAsOf = pulling
     mail.pulls++
     await pass()
     expect(wa.relayRunning).toBe(true)
@@ -936,6 +962,35 @@ describe('the WhatsApp relay store in "All my devices"', () => {
     expect(marksOf(direct)).toHaveLength(5)
   })
 
+  it('keeps the re-read mark until a pull sent after it reached where it began, so the last chat to come is marked too', async () => {
+    const LATE = '31611111119@s.whatsapp.net'
+    await relinkedAfterImport()
+    shell.emit(LINKED)
+    await pass(3_000)
+    await mail.syncNow()
+    await pass()
+    // A pull goes out before the history of one more chat reaches the server.
+    const answered = pullUnderWay()
+    const sent = mail.deltaRequestsSent()
+    shell.add('L1', LATE, 50)
+    await pass(3_000)
+    // Quiet for a minute: the new store's first import ends, and with it the re-read; no other pull went out meanwhile.
+    await pass(70_000)
+    expect(mail.deltaRequestsSent()).toBe(sent)
+
+    await answered()
+    expect(await store.chatMeta(serverHistoryKey(ACCOUNT_ID))).not.toBeNull()
+
+    // A pull sent after that brings the chat: its history is marked read, and then the mark goes.
+    await mail.syncNow()
+    await pass()
+    await mail.syncNow()
+    await pass()
+    const late = server.chats.get(LATE)!
+    expect(Date.parse(late.readThrough!)).toBeGreaterThanOrEqual(Date.parse(late.lastMessageAt))
+    expect(await store.chatMeta(serverHistoryKey(ACCOUNT_ID))).toBeNull()
+  })
+
   it('stops marking at Disconnect', async () => {
     const wa = await relinkedAfterImport()
     const direct = `chat-${DIRECT}`
@@ -1229,6 +1284,47 @@ describe('the WhatsApp relay store in "All my devices"', () => {
         expect(await wa.cancelCarried()).toBe(true)
         expect(wa.carried).toEqual([])
         expect(await store.chatMeta(CARRIED_REPLIES)).toBeNull()
+      })
+
+      it('is not given up for a pull that was under way when the first import ended, only for one sent after it', async () => {
+        const wa = await carriedAfterSwitch()
+        // A pull goes out before the relay brings the reply's chat to the server.
+        const answered = pullUnderWay()
+        const sent = mail.deltaRequestsSent()
+        shell.emit(LINKED)
+        await pass(3_000)
+        // Quiet for a minute: the first import ends, the chat on the server; no other pull went out meanwhile.
+        await pass(70_000)
+        expect(wa.importState).toBe('done')
+        expect(mail.deltaRequestsSent()).toBe(sent)
+
+        await answered()
+        expect(wa.carried).toHaveLength(1)
+        expect(wa.carryCounts).toMatchObject({ lost: 0 })
+
+        // A pull sent after the import ended brings the chat, and the reply goes out.
+        await mail.syncNow()
+        await pass()
+        expect(server.callsOf('queueReply')).toHaveLength(1)
+        expect(wa.carried).toEqual([])
+        expect(wa.carryCounts).toMatchObject({ lost: 0 })
+      })
+
+      it('is given up as lost once a pull sent after the first import ended did not bring its chat', async () => {
+        const wa = await carriedAfterSwitch()
+        // The reply's chat is not in the bridge here, so it never reaches the server.
+        shell.rows = []
+        shell.emit(LINKED)
+        await pass(3_000)
+        await pass(70_000)
+        expect(wa.importState).toBe('done')
+        expect(wa.carried).toHaveLength(1)
+
+        await mail.syncNow()
+        await pass()
+        expect(wa.carried).toEqual([])
+        expect(wa.carryCounts).toMatchObject({ lost: 1 })
+        expect(server.callsOf('queueReply')).toEqual([])
       })
     })
 

@@ -296,6 +296,99 @@ describe('ReadingPane actions', () => {
     await vi.waitFor(() => expect(wrapper.text()).toContain('Budget review'))
   })
 
+  it('does not take a read that looked before a pull brought the conversation, and answered after it, for proof it is gone', async () => {
+    const mail = useMailStore()
+    const thread = mail.thread
+    // Each read of the copy looks at once; its answer waits for the test.
+    let holding = true
+    const answers: ReturnType<typeof gate>[] = []
+    vi.spyOn(mail, 'thread').mockImplementation(async (threadId) => {
+      const found = await thread(threadId)
+      if (holding) {
+        const answer = gate()
+        answers.push(answer)
+        await answer.passed
+      }
+      return found
+    })
+    const wrapper = mount(ReadingPane, { props: { threadId: 't2', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    await vi.waitFor(() => expect(answers).toHaveLength(1))
+    // A pull brings the conversation and ends while the first read's answer, that it is not there, is on its way.
+    later = page(2, budgetReview)
+    await mail.syncNow()
+    answers[0]!.open()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('no longer exists')
+    holding = false
+    answers.forEach((answer) => answer.open())
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Budget review'))
+  })
+
+  it('reads again when a pull sent after the opening ended while its first reads were on their way', async () => {
+    const mail = useMailStore()
+    const syncNow = mail.syncNow
+    // The pane's own pull stays on its way; its reads of the copy wait for the test.
+    vi.spyOn(mail, 'syncNow').mockImplementation(() => new Promise<void>(() => {}))
+    let holding = true
+    const reads = gate()
+    const thread = mail.thread
+    vi.spyOn(mail, 'thread').mockImplementation(async (threadId) => {
+      if (holding) {
+        await reads.passed
+      }
+      return thread(threadId)
+    })
+    const wrapper = mount(ReadingPane, { props: { threadId: 't9', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    // Meanwhile a pull fails, and its retry works once the network is back: no read of the list follows a retry.
+    offline = true
+    await syncNow()
+    const pulls = mail.pulls
+    offline = false
+    window.dispatchEvent(new Event('online'))
+    await vi.waitFor(() => expect(mail.pulls).toBeGreaterThan(pulls))
+
+    holding = false
+    reads.open()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('This conversation no longer exists.'))
+  })
+
+  it('says a conversation is gone once a retry pull works, which no read of the list follows', async () => {
+    offline = true
+    const wrapper = mount(ReadingPane, { props: { threadId: 't9', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toContain('could not be loaded: Failed to fetch'))
+
+    // Back online: the engine tries the failed pull again at once; nothing new comes.
+    offline = false
+    window.dispatchEvent(new Event('online'))
+    await vi.waitFor(() => expect(wrapper.text()).toContain('This conversation no longer exists.'))
+  })
+
+  it('says a conversation is gone when its pull came while another pull noted the copy as synced', async () => {
+    const mail = useMailStore()
+    const copy = mail.currentStore()!
+    // A pull has its pages and is noting that the copy is synced (a write to the copy) when the conversation opens.
+    const noting = gate()
+    const noted = vi.fn<() => void>()
+    const markSynced = copy.markSynced.bind(copy)
+    vi.spyOn(copy, 'markSynced').mockImplementationOnce(async (at) => {
+      noted()
+      await noting.passed
+      return markSynced(at)
+    })
+    const pulling = mail.syncNow()
+    await vi.waitFor(() => expect(noted).toHaveBeenCalled())
+    const asked = changeRequests.length
+    const wrapper = mount(ReadingPane, { props: { threadId: 't9', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Loading the conversation'))
+
+    noting.open()
+    await pulling
+    // The pull the pane asked for joined that one, and still goes out after it.
+    await vi.waitFor(() => expect(wrapper.text()).toContain('This conversation no longer exists.'))
+    expect(changeRequests.length).toBeGreaterThan(asked)
+  })
+
   it('reads the conversation when it opens', async () => {
     mountPane()
     await vi.waitFor(() => expect(actions).toHaveLength(1))
