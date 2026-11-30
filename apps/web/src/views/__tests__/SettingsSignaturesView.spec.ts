@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { Signature, SyncedMailAccount, SyncedSignature } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
@@ -28,17 +28,29 @@ describe('SettingsSignaturesView', () => {
   let mail: ReturnType<typeof useMailStore>
   /** What the next pull brings into the synced copy. */
   let afterSync: () => void
+  /** Set to make the next write fail without an answer, as fetch does when the connection is gone. */
+  let offline: boolean
+  let wrapper: VueWrapper | null = null
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     requests.length = 0
     afterSync = () => {}
+    offline = false
     mail = useMailStore()
     mail.ready = true
     mail.signatures = [signature('sig-support', 'Support', '<p>Support team</p>'), signature('sig-work', 'Work', '<p>Kim</p>')]
     mail.accounts = [account('work', 'Work', 'sig-work'), account('support', 'Support', 'sig-support'), account('home', 'Personal', null)]
     vi.spyOn(mail, 'syncNow').mockImplementation(async () => afterSync())
+    // On the document (for the focus checks) the preview frames load, and measure their height with this.
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {}
+        disconnect(): void {}
+      },
+    )
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -46,6 +58,9 @@ describe('SettingsSignaturesView', () => {
         const method = init?.method ?? 'GET'
         const body = init?.body ? (JSON.parse(String(init.body)) as Partial<Signature>) : undefined
         requests.push({ method, path: url.pathname, body })
+        if (offline) {
+          throw new TypeError('Failed to fetch')
+        }
         if (method === 'DELETE') {
           return new Response(null, { status: 204 })
         }
@@ -59,29 +74,62 @@ describe('SettingsSignaturesView', () => {
   })
 
   afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
     sessionStorage.clear()
+    document.body.innerHTML = ''
   })
 
-  function mountView() {
-    return mount(SettingsSignaturesView)
+  function mountView(): VueWrapper {
+    wrapper = mount(SettingsSignaturesView, { attachTo: document.body })
+    return wrapper
   }
 
-  function textarea(wrapper: ReturnType<typeof mountView>): HTMLTextAreaElement {
-    return wrapper.get('textarea').element as HTMLTextAreaElement
+  function textarea(w: VueWrapper): HTMLTextAreaElement {
+    return w.get('textarea').element as HTMLTextAreaElement
+  }
+
+  function nameInput(w: VueWrapper): HTMLInputElement {
+    return w.get('input:not([type])').element as HTMLInputElement
+  }
+
+  function button(w: VueWrapper, label: string) {
+    const found = w.findAll('button').find((b) => b.text() === label)
+    expect(found, `button ${label}`).toBeDefined()
+    return found!
+  }
+
+  function status(w: VueWrapper): string {
+    return w.get('.header [role="status"]').text()
+  }
+
+  /** Opens the More menu (it sits on the body) and chooses Delete signature. */
+  async function chooseDelete(w: VueWrapper): Promise<void> {
+    await w.get('button[aria-haspopup="menu"]').trigger('click')
+    await flushPromises()
+    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+    expect(items.map((item) => item.textContent?.trim())).toEqual(['Delete signature'])
+    expect(items[0]!.classList.contains('danger')).toBe(true)
+    items[0]!.click()
+    await flushPromises()
   }
 
   it('lists signatures with their defaults and previews the first in locked-down frames', () => {
-    const wrapper = mountView()
+    const w = mountView()
 
-    const options = wrapper.findAll('[role="option"]')
+    expect(w.get('h2').text()).toBe('Signatures')
+    expect(w.text()).toContain('Signatures in HTML, the same on every device.')
+    const options = w.findAll('[role="option"]')
     expect(options.map((o) => o.text())).toEqual(['SupportDefault for 1 account', 'WorkDefault for 1 account'])
     expect(options[0]!.attributes('aria-selected')).toBe('true')
-    expect((wrapper.get('input:not([type])').element as HTMLInputElement).value).toBe('Support')
-    expect(textarea(wrapper).value).toBe('<p>Support team</p>')
+    expect(nameInput(w).value).toBe('Support')
+    expect(textarea(w).value).toBe('<p>Support team</p>')
+    expect(w.text()).toContain('Inline styles only. Scripts and external CSS are removed on save.')
+    expect(w.text()).toContain('19 bytes')
 
-    const frames = wrapper.findAll('iframe')
+    const frames = w.findAll('iframe')
     expect(frames).toHaveLength(2)
     for (const frame of frames) {
       expect(frame.attributes('sandbox')).toBe('allow-same-origin')
@@ -89,111 +137,282 @@ describe('SettingsSignaturesView', () => {
     }
   })
 
-  it('updates the preview and size while typing, and saves only what changed', async () => {
-    const wrapper = mountView()
-    await wrapper.findAll('[role="option"]')[1]!.trigger('click')
+  it('has one ink button: Save signature, idle until something changes; New signature is quiet and the shortcut is not drawn', async () => {
+    const w = mountView()
 
-    await wrapper.get('textarea').setValue('<p onclick="x()">Kim Visser</p>')
-    expect(wrapper.get('iframe').attributes('srcdoc')).toContain('<p onclick="x()">Kim Visser</p>')
-    expect(wrapper.text()).toContain('31 bytes')
+    expect(w.findAll('.button-primary').map((b) => b.text())).toEqual(['Save signature'])
+    const save = button(w, 'Save signature')
+    expect(save.classes()).toContain('idle')
+    expect(save.attributes('disabled')).toBeUndefined()
+    expect(save.attributes('form')).toBe('signature-form')
+    expect(save.find('kbd').exists()).toBe(false)
+    expect(button(w, 'New signature').classes()).toContain('button-quiet')
+    expect(w.findAll('button').some((b) => b.text() === 'Discard changes')).toBe(false)
+
+    await w.get('textarea').setValue('<p>Support</p>')
+    expect(button(w, 'Save signature').classes()).not.toContain('idle')
+    expect(button(w, 'Discard changes').classes()).toContain('button-quiet')
+  })
+
+  it('says nothing changed when saved without changes', async () => {
+    const w = mountView()
+
+    await w.get('form').trigger('submit')
+    await settle()
+
+    expect(requests).toEqual([])
+    expect(status(w)).toBe('Nothing changed.')
+  })
+
+  it('updates the preview and size while typing, and saves only what changed', async () => {
+    const w = mountView()
+    await w.findAll('[role="option"]')[1]!.trigger('click')
+
+    await w.get('textarea').setValue('<p onclick="x()">Kim Visser</p>')
+    expect(w.get('iframe').attributes('srcdoc')).toContain('<p onclick="x()">Kim Visser</p>')
+    expect(w.text()).toContain('31 bytes')
 
     afterSync = () => {
       mail.signatures = [mail.signatures[0]!, signature('sig-work', 'Work', '<p>Kim Visser</p>')]
     }
-    await wrapper.get('form').trigger('submit')
+    const save = button(w, 'Save signature')
+    ;(save.element as HTMLButtonElement).focus()
+    await w.get('form').trigger('submit')
     await settle()
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-work', body: { html: '<p onclick="x()">Kim Visser</p>' } }])
-    expect(textarea(wrapper).value).toBe('<p>Kim Visser</p>')
-    expect(wrapper.get('[role="status"]').text()).toContain('Saved.')
+    expect(textarea(w).value).toBe('<p>Kim Visser</p>')
+    expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+    // Save signature stays enabled through the save, so the focus stays on it.
+    expect(document.activeElement).toBe(save.element)
+    expect(save.classes()).toContain('idle')
   })
 
-  it('says which signature a default replaces and saves the complete list', async () => {
-    const wrapper = mountView()
-    await wrapper.findAll('[role="option"]')[1]!.trigger('click')
+  it('says which signature a default replaces and saves the complete list with Ctrl S or Cmd S', async () => {
+    const w = mountView()
+    await w.findAll('[role="option"]')[1]!.trigger('click')
 
-    const labels = wrapper.findAll('.check')
+    const labels = w.findAll('.check')
     expect(labels.map((l) => l.text())).toEqual(['Work', 'Support(now Support)', 'Personal(now no signature)'])
 
     await labels[1]!.get('input').setValue(true)
-    expect(wrapper.findAll('.check')[1]!.text()).toBe('Support')
+    expect(w.findAll('.check')[1]!.text()).toBe('Support')
     await labels[0]!.get('input').setValue(false)
-    expect(wrapper.findAll('.check')[0]!.text()).toBe('Work(now no signature)')
+    expect(w.findAll('.check')[0]!.text()).toBe('Work(now no signature)')
 
-    await wrapper.get('form').trigger('keydown', { key: 's', ctrlKey: true })
+    await w.get('form').trigger('keydown', { key: 's', ctrlKey: true })
     await settle()
 
     expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-work', body: { defaultFor: ['support'] } }])
+
+    requests.length = 0
+    await w.get('.field input').setValue('Work mail')
+    await w.get('form').trigger('keydown', { key: 'S', metaKey: true })
+    await settle()
+
+    expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-work', body: { name: 'Work mail' } }])
+  })
+
+  it('discards changes and puts the focus on the name', async () => {
+    const w = mountView()
+    await w.get('.field input').setValue('Help desk')
+    await w.get('textarea').setValue('<p>Help</p>')
+
+    await button(w, 'Discard changes').trigger('click')
+    await flushPromises()
+
+    expect(nameInput(w).value).toBe('Support')
+    expect(textarea(w).value).toBe('<p>Support team</p>')
+    expect(w.findAll('button').some((b) => b.text() === 'Discard changes')).toBe(false)
+    expect(document.activeElement).toBe(nameInput(w))
+  })
+
+  it('keeps a draft with changes when another device changes the signature, and follows it otherwise', async () => {
+    const w = mountView()
+    await w.get('textarea').setValue('<p>Draft</p>')
+
+    mail.signatures = [signature('sig-support', 'Support', '<p>From the phone</p>'), mail.signatures[1]!]
+    await flushPromises()
+    expect(textarea(w).value).toBe('<p>Draft</p>')
+
+    await button(w, 'Discard changes').trigger('click')
+    mail.signatures = [signature('sig-support', 'Support', '<p>From the laptop</p>'), mail.signatures[1]!]
+    await flushPromises()
+    expect(textarea(w).value).toBe('<p>From the laptop</p>')
   })
 
   it('creates a new signature and opens it once synced', async () => {
-    const wrapper = mountView()
-    await wrapper.get('button.new').trigger('click')
-    expect(textarea(wrapper).value).toBe('')
+    const w = mountView()
+    await w.get('button.new').trigger('click')
+    await flushPromises()
+    expect(textarea(w).value).toBe('')
+    expect(document.activeElement).toBe(nameInput(w))
+    expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('New signatureNot saved yet')
+    // A signature that is not saved yet has nothing to delete.
+    expect(w.find('button[aria-haspopup="menu"]').exists()).toBe(false)
 
-    await wrapper.get('input:not([type])').setValue('Short reply')
-    await wrapper.get('textarea').setValue('<p>K.</p>')
-    await wrapper.findAll('.check')[2]!.get('input').setValue(true)
+    await w.get('input:not([type])').setValue('Short reply')
+    await w.get('textarea').setValue('<p>K.</p>')
+    await w.findAll('.check')[2]!.get('input').setValue(true)
     afterSync = () => {
       mail.signatures = [...mail.signatures, signature('sig-new', 'Short reply', '<p>K.</p>')]
       mail.accounts = mail.accounts.map((a) => (a.id === 'home' ? { ...a, defaultSignatureId: 'sig-new', calendarStatus: 'unknown' as const, calendarStatusDetail: null } : a))
     }
-    await wrapper.get('form').trigger('submit')
+    await w.get('form').trigger('submit')
     await settle()
 
     expect(requests).toEqual([{ method: 'POST', path: '/api/v1/signatures', body: { name: 'Short reply', html: '<p>K.</p>', defaultFor: ['home'] } }])
-    const selected = wrapper.get('[role="option"][aria-selected="true"]')
+    const selected = w.get('[role="option"][aria-selected="true"]')
     expect(selected.text()).toBe('Short replyDefault for 1 account')
+    expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
   })
 
   it('asks for a name before saving', async () => {
-    const wrapper = mountView()
-    await wrapper.get('button.new').trigger('click')
+    const w = mountView()
+    await w.get('button.new').trigger('click')
 
-    await wrapper.get('form').trigger('submit')
+    await w.get('form').trigger('submit')
     await settle()
 
-    expect(wrapper.find('.field .error').text()).toBe('Give the signature a name.')
+    const error = w.get('#signature-name-error')
+    expect(error.text()).toBe('Give the signature a name.')
+    expect(error.attributes('role')).toBe('alert')
+    expect(w.get('.field input').attributes('aria-invalid')).toBe('true')
+    expect(w.get('.field input').attributes('aria-describedby')).toBe('signature-name-error')
     expect(requests.filter((r) => r.method !== 'GET')).toEqual([])
   })
 
   it('shows what the API rejected', async () => {
-    const wrapper = mountView()
-    await wrapper.get('button.new').trigger('click')
-    await wrapper.get('.field input').setValue('Rejected')
+    const w = mountView()
+    await w.get('button.new').trigger('click')
+    await w.get('.field input').setValue('Rejected')
 
-    await wrapper.get('form').trigger('submit')
+    await w.get('form').trigger('submit')
     await settle()
 
-    expect(wrapper.get('[role="alert"]').text()).toBe('name: This name is not allowed.')
-    expect(wrapper.find('.field .error').text()).toBe('This name is not allowed.')
+    const attention = w.findAll('.attention')
+    expect(attention).toHaveLength(1)
+    expect(attention[0]!.classes()).toContain('danger')
+    expect(attention[0]!.attributes('role')).toBe('status')
+    expect(attention[0]!.text()).toBe('The signature was not saved. name: This name is not allowed.')
+    expect(w.get('#signature-name-error').text()).toBe('This name is not allowed.')
     expect(mail.syncNow).not.toHaveBeenCalled()
   })
 
+  it('asks to check the connection when a save gets no answer, and keeps the changes', async () => {
+    const w = mountView()
+    await w.get('textarea').setValue('<p>Support desk</p>')
+    offline = true
 
-  it('deletes after confirmation and opens the next signature', async () => {
-    const wrapper = mountView()
+    await w.get('form').trigger('submit')
+    await settle()
 
-    await wrapper.get('button.button-danger').trigger('click')
-    expect(wrapper.get('[role="alertdialog"]').text()).toContain('Delete Support?')
+    expect(w.get('.attention').text()).toBe('The signature was not saved. Check your connection and save again.')
+    expect(textarea(w).value).toBe('<p>Support desk</p>')
+    expect(button(w, 'Save signature').classes()).not.toContain('idle')
+    expect(status(w)).toBe('')
+  })
+
+  it('deletes from the More menu after the question, and moves the focus to the next signature', async () => {
+    const w = mountView()
+
+    const more = w.get('button[aria-haspopup="menu"]')
+    expect(more.attributes('aria-label')).toBe('More for Support')
+    await chooseDelete(w)
+
+    const ask = w.get('[role="alertdialog"]')
+    expect(ask.get('#signature-delete-title').text()).toBe('Delete Support?')
+    expect(ask.get('#signature-delete-text').text()).toBe('It disappears on every device, and accounts that use it get no signature.')
+    expect(ask.findAll('button').map((b) => b.text())).toEqual(['Delete signature', 'Keep it'])
+    expect(document.activeElement?.textContent?.trim()).toBe('Keep it')
+
     afterSync = () => {
       mail.signatures = mail.signatures.filter((s) => s.id !== 'sig-support')
       mail.accounts = mail.accounts.map((a) => (a.defaultSignatureId === 'sig-support' ? { ...a, defaultSignatureId: null, calendarStatus: 'unknown' as const, calendarStatusDetail: null } : a))
     }
-    await wrapper.get('[role="alertdialog"] button.button-danger').trigger('click')
+    await ask.get('button.delete').trigger('click')
     await settle()
 
     expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/signatures/sig-support', body: undefined }])
-    expect(wrapper.findAll('[role="option"]').map((o) => o.text())).toEqual(['WorkDefault for 1 account'])
-    expect(textarea(wrapper).value).toBe('<p>Kim</p>')
+    expect(w.findAll('[role="option"]').map((o) => o.text())).toEqual(['WorkDefault for 1 account'])
+    expect(textarea(w).value).toBe('<p>Kim</p>')
+    expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(status(w)).toBe('Signature deleted.')
+    expect(document.activeElement).toBe(w.get('button[aria-haspopup="menu"]').element)
+    expect(w.get('button[aria-haspopup="menu"]').attributes('aria-label')).toBe('More for Work')
   })
 
-  it('invites to create the first signature', () => {
+  it('keeps the signature when the user says so, with the focus back on the More button', async () => {
+    const w = mountView()
+    await chooseDelete(w)
+
+    await button(w, 'Keep it').trigger('click')
+    await flushPromises()
+
+    expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(requests).toEqual([])
+    expect(document.activeElement).toBe(w.get('button[aria-haspopup="menu"]').element)
+  })
+
+  it('keeps the question open when deleting gets no answer', async () => {
+    const w = mountView()
+    await chooseDelete(w)
+    offline = true
+
+    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await settle()
+
+    expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
+    expect(w.find('[role="alertdialog"]').exists()).toBe(true)
+    expect(w.findAll('[role="option"]')).toHaveLength(2)
+  })
+
+  it('moves the focus to New signature, now the ink button, after deleting the last signature', async () => {
+    mail.signatures = [signature('sig-work', 'Work', '<p>Kim</p>')]
+    const w = mountView()
+    await chooseDelete(w)
+    afterSync = () => {
+      mail.signatures = []
+    }
+
+    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await settle()
+
+    expect(w.find('form').exists()).toBe(false)
+    expect(w.text()).toContain('No signatures yet')
+    const create = button(w, 'New signature')
+    expect(create.classes()).toContain('button-primary')
+    expect(document.activeElement).toBe(create.element)
+    expect(status(w)).toBe('Signature deleted.')
+  })
+
+  it('invites to create the first signature, with New signature as the one ink button', () => {
     mail.signatures = []
 
-    const wrapper = mountView()
+    const w = mountView()
 
-    expect(wrapper.text()).toContain('No signatures yet.')
-    expect(wrapper.find('form').exists()).toBe(false)
+    expect(w.get('.empty').text()).toBe('No signatures yetCreate one to add it to new messages automatically.')
+    expect(w.find('form').exists()).toBe(false)
+    expect(w.findAll('.button-primary').map((b) => b.text())).toEqual(['New signature'])
+    expect(w.findAll('button').some((b) => b.text() === 'Save signature')).toBe(false)
+  })
+
+  it('says how to get a default when there is no mail account', () => {
+    mail.accounts = []
+
+    const w = mountView()
+
+    expect(w.get('.defaults').text()).toContain('Add a mail account to use this signature by default.')
+    expect(w.findAll('.check')).toHaveLength(0)
+  })
+
+  it('shows the loading state until the synced copy is open', () => {
+    mail.ready = false
+
+    const w = mountView()
+
+    expect(w.get('.state').text()).toContain('Loading signatures…')
+    expect(w.get('.state').attributes('role')).toBe('status')
+    expect(w.find('form').exists()).toBe(false)
   })
 })
