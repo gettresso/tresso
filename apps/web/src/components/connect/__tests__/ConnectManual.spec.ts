@@ -28,7 +28,6 @@ async function mountStep(props: Partial<Props> = {}) {
       errors: {},
       check: null,
       formError: null,
-      formDetail: null,
       allowUnencrypted: false,
       busy: false,
       imap: IMAP,
@@ -322,14 +321,6 @@ describe('ConnectManual', () => {
     expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
     expect(wrapper.get('.cf-danger-row').text()).toBe('Tresso could not reach the server. Check your connection and try again.')
     expect(wrapper.find('.cf-technical').exists()).toBe(false)
-  })
-
-  it("puts the mail server's own words under the sentence", async () => {
-    const wrapper = await mountStep({ formError: 'Tresso could not reach the server. Try again in a moment.', formDetail: 'Connection timed out' })
-
-    expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
-    expect(wrapper.get('.cf-danger-row .banner-text').text()).toBe('Tresso could not reach the server. Try again in a moment.')
-    expect(wrapper.get('.cf-danger-row .cf-technical').text()).toBe('Connection timed out')
   })
 
   it('moves focus to the banner when a failure has no field to fix', async () => {

@@ -22,8 +22,6 @@ const props = defineProps<{
   errors: Record<string, string>
   check: MailAccountCheck | null
   formError: string | null
-  /** The mail server's own words from a failed check, when it gave some: shown under the sentence, in small type. */
-  formDetail: string | null
   allowUnencrypted: boolean
   busy: boolean
 }>()
@@ -131,7 +129,6 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
         </template>
         <span v-if="addressError" class="banner-text">{{ addressError }}</span>
         <span v-if="formError" class="banner-text">{{ formError }}</span>
-        <span v-if="formError && formDetail" class="cf-technical">{{ formDetail }}</span>
       </span>
     </div>
     <div v-if="askAddress" class="cf-field">

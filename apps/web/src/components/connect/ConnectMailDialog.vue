@@ -157,6 +157,8 @@ function connectWhatsApp(): void {
 
 const email = ref('')
 const emailError = ref<string | null>(null)
+/** The provider could not be looked up: a failure of the request, not of the address, so a row on the first step. */
+const lookupError = ref<string | null>(null)
 /** A line above the address field, such as an organization's approval that came back. */
 const notice = ref<string | null>(null)
 const addressValid = computed(() => emailSchema.safeParse(email.value).success)
@@ -172,6 +174,7 @@ function alreadyConnected(value: string): boolean {
 
 async function submitEmail(): Promise<void> {
   emailError.value = null
+  lookupError.value = null
   notice.value = null
   const parsed = emailSchema.safeParse(email.value)
   if (!parsed.success) {
@@ -211,7 +214,8 @@ async function detect(): Promise<void> {
   } catch (e) {
     if (id !== run) return
     step.value = 'email'
-    emailError.value = e instanceof ApiError && e.violations.emailAddress ? EMAIL_MESSAGE : failure('Tresso could not look up how to connect this address.', e)
+    if (e instanceof ApiError && e.violations.emailAddress) emailError.value = EMAIL_MESSAGE
+    else lookupError.value = failure('Tresso could not look up how to connect this address.', e)
     return
   }
   if (id !== run) return
@@ -267,6 +271,7 @@ function toPicker(): void {
   if (step.value === 'oauth-waiting') forgetSignIn()
   if (step.value === 'email') {
     emailError.value = null
+    lookupError.value = null
     addressGiven.value = addressValid.value
   }
   go('picker')
@@ -282,6 +287,7 @@ function startOver(): void {
   forgetSignIn()
   email.value = ''
   emailError.value = null
+  lookupError.value = null
   addressGiven.value = false
   password.value = ''
   suggestion.value = null
@@ -909,6 +915,10 @@ watch(step, async () => {
   if (!heading) return
   if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
   heading.focus()
+  // A step that comes back with something wrong hands focus on: to the first field to fix, else to the failure row,
+  // so a screen reader reads it in full instead of the heading cutting the alert short.
+  const wrong = dialog.value?.querySelector<HTMLElement>('input[aria-invalid="true"], select[aria-invalid="true"]') ?? dialog.value?.querySelector<HTMLElement>('.cf-danger-row')
+  wrong?.focus()
 })
 
 // The provider's page is prepared as soon as the explanation shows, so "Continue in browser" opens it at once (a
@@ -958,6 +968,10 @@ onBeforeUnmount(() => {
         <p class="cf-lead">Enter your email address and Tresso finds the easiest way to connect it.</p>
       </div>
       <p v-if="notice" class="cf-info" role="status">{{ notice }}</p>
+      <div v-if="lookupError" class="cf-danger-row" role="alert" tabindex="-1">
+        <AppIcon name="error" :size="16" />
+        <span>{{ lookupError }}</span>
+      </div>
       <div class="cf-field">
         <label for="connect-email" class="cf-label">Email address</label>
         <input
@@ -1010,7 +1024,7 @@ onBeforeUnmount(() => {
           <ToggleSwitch v-model="calendars" labelledby="connect-calendars-title" describedby="connect-calendars-note" />
         </div>
       </div>
-      <div v-if="oauthError" class="cf-danger-row" role="alert">
+      <div v-if="oauthError" class="cf-danger-row" role="alert" tabindex="-1">
         <AppIcon name="error" :size="16" />
         <span>{{ oauthError }}</span>
       </div>
@@ -1040,7 +1054,7 @@ onBeforeUnmount(() => {
         <span>Waiting for {{ description.company }}…</span>
       </p>
       <p class="cf-hint">No page? It may be behind this window, or your browser blocked it.</p>
-      <div v-if="oauthError" class="cf-danger-row" role="alert">
+      <div v-if="oauthError" class="cf-danger-row" role="alert" tabindex="-1">
         <AppIcon name="error" :size="16" />
         <span>{{ oauthError }}</span>
       </div>
@@ -1068,7 +1082,7 @@ onBeforeUnmount(() => {
         <span class="cf-offer-text">Calendar access refused by your organization?</span>
         <button type="button" class="button cf-small" :disabled="busy" @click="mailOnly">Connect mail only</button>
       </div>
-      <div v-if="oauthError" class="cf-danger-row" role="alert">
+      <div v-if="oauthError" class="cf-danger-row" role="alert" tabindex="-1">
         <AppIcon name="error" :size="16" />
         <span>{{ oauthError }}</span>
       </div>
@@ -1119,7 +1133,6 @@ onBeforeUnmount(() => {
       :errors="manualErrors"
       :check="check"
       :form-error="formError"
-      :form-detail="formDetail"
       :allow-unencrypted="accounts.allowUnencrypted"
       :busy="busy"
       @back="back"
