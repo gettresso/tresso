@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, toValue, watch, type ComputedRef, type MaybeRefOrGetter, type Ref } from 'vue'
-import { isNavigationFailure, NavigationFailureType, onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, onBeforeRouteLeave, onBeforeRouteUpdate, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { isDesktop } from '@/platform/desktop'
 
 /** What DiscardQuestion says: `v-bind="question"` passes it on as its props. */
@@ -51,7 +51,8 @@ export interface DiscardGuard {
  * changed until it is filled again, and this does not depend on the page resetting it first.
  *
  * After "Discard changes" for a navigation, that navigation is not asked about again when a later guard sends it
- * elsewhere (such as the sign-in redirect); the pass ends with the navigation, also when it fails or is stopped.
+ * elsewhere (such as the sign-in redirect); the pass ends with the navigation, also when it fails, is stopped, or was
+ * replaced by one that already ended on this page.
  *
  * Notes for a page that adopts it:
  * - Call it in the routed page itself or a component inside it, never in a layout around several pages: the router
@@ -71,8 +72,8 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
   let pending: Promise<boolean> | null = null
   let answer: ((value: boolean) => void) | null = null
   let navigatingOnPurpose = 0
-  /** The question was asked for a navigation (not only for a switch inside the page). */
-  let forNavigation = false
+  /** The navigations that wait on the open question (none when it was asked only for a switch inside the page). */
+  let waiting = new Set<RouteLocationNormalized>()
   /** Ends the pass after "Discard changes" for a navigation, once that navigation is over; null while none is on. */
   let endPass: (() => void) | null = null
 
@@ -81,11 +82,18 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
     title: toValue(options.title)?.trim() || null,
   }))
 
-  function passUntilNavigationEnds(): void {
+  /**
+   * Lets the navigations the user discarded for, and the ones a later guard redirects them to, through until they are
+   * over. Every navigation ends in afterEach or onError (a redirect starts a new one that does), so the pass ends with
+   * the first navigation that ends, with one exception: one of `discardedFor` that the router cancelled for another
+   * of them that is still going. Once none of them is left, the pass ends too, also when what replaced them had ended
+   * on this page before the answer (a change of only the query, a switch to another item without asking).
+   */
+  function passUntilNavigationEnds(discardedFor: Set<RouteLocationNormalized>): void {
     if (endPass !== null) return
-    const stopAfter = router.afterEach((_to, _from, failure) => {
-      // A navigation that a newer one replaced: the newer one is the one the user discarded for, and it ends later.
-      if (!isNavigationFailure(failure, NavigationFailureType.cancelled)) endPass?.()
+    const stopAfter = router.afterEach((to, _from, failure) => {
+      if (isNavigationFailure(failure, NavigationFailureType.cancelled) && discardedFor.delete(to) && discardedFor.size > 0) return
+      endPass?.()
     })
     const stopError = router.onError(() => endPass?.())
     endPass = () => {
@@ -97,10 +105,10 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
 
   function settle(value: boolean): void {
     const resolve = answer
-    if (value && forNavigation && resolve !== null) passUntilNavigationEnds()
+    if (value && waiting.size > 0 && resolve !== null) passUntilNavigationEnds(waiting)
     answer = null
     pending = null
-    forNavigation = false
+    waiting = new Set()
     asking.value = false
     resolve?.(value)
   }
@@ -126,15 +134,15 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
 
   // A navigation waits for the answer; a second one while the question is open gets the same answer, and the router
   // goes on with the latest of them only.
-  function guard(): true | Promise<boolean> {
+  function guard(to: RouteLocationNormalized): true | Promise<boolean> {
     if (navigatingOnPurpose > 0 || endPass !== null) return true
     const leaving = confirmLeave()
-    if (pending !== null) forNavigation = true
+    if (pending !== null) waiting.add(to)
     return leaving
   }
-  onBeforeRouteLeave(guard)
+  onBeforeRouteLeave((to) => guard(to))
   // The same page for another item (another id in the address) keeps this component: that is a leave too.
-  onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : guard()))
+  onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : guard(to)))
 
   function holdUnload(event: BeforeUnloadEvent): void {
     event.preventDefault()

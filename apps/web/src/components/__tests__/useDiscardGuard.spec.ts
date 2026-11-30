@@ -230,6 +230,37 @@ describe('useDiscardGuard', () => {
     expect(router.currentRoute.value.path).toBe('/settings/page/1')
   })
 
+  it('ends the pass when what replaced the discarded navigation ended on this page first (only the query changed)', async () => {
+    const { leaving } = await leaveAsking('/elsewhere')
+    await router.push('/settings/page/1?tab=more')
+    expect(router.currentRoute.value.fullPath).toBe('/settings/page/1?tab=more')
+    await question().find('.button-danger').trigger('click')
+    await leaving
+    await flushPromises()
+    // The router dropped the navigation the user discarded for: still here, and the next leave asks.
+    expect(router.currentRoute.value.fullPath).toBe('/settings/page/1?tab=more')
+
+    const { leaving: again } = await leaveAsking('/other')
+    guard.keep()
+    await again
+    expect(router.currentRoute.value.fullPath).toBe('/settings/page/1?tab=more')
+  })
+
+  it('ends the pass when a switch to another item without asking replaced the discarded navigation', async () => {
+    const { leaving } = await leaveAsking('/elsewhere')
+    await guard.withoutAsking(() => router.push('/settings/page/2'))
+    expect(router.currentRoute.value.path).toBe('/settings/page/2')
+    await question().find('.button-danger').trigger('click')
+    await leaving
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/settings/page/2')
+
+    const { leaving: again } = await leaveAsking('/other')
+    guard.keep()
+    await again
+    expect(router.currentRoute.value.path).toBe('/settings/page/2')
+  })
+
   it('closes the question and goes ahead once the form holds no changes any more (the user saved)', async () => {
     const { leaving } = await leaveAsking('/elsewhere')
     dirty.value = false
