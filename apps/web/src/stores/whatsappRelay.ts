@@ -390,10 +390,14 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
   let serverAgain = false
   /** The next try of a server step that failed for a passing reason. */
   let serverRetry: (() => void) | null = null
-  /** The pull count once the first import against the server ended; replies to carry give up after a later pull. */
-  let importDoneAtPull: number | null = null
-  /** The pull count once the live re-read reached where it began; its mark goes after a later pull. */
-  let historyDoneAtPull: number | null = null
+  /**
+   * The requests for the delta sent once the first import against the server ended (mail.deltaRequestsSent): replies
+   * to carry give up once a pull sent after that worked (mail.pulledAsOf). A pull already under way then may have been
+   * answered before the import's last chats reached the server.
+   */
+  let importDoneMark: number | null = null
+  /** The same once the live re-read reached where it began; its mark goes once a pull sent after that worked. */
+  let historyDoneMark: number | null = null
   /**
    * Chats whose history mark failed for a passing reason (markHistory): not tried again before `until` (epoch ms), and
    * marked through `at` even after the re-read ended, until it works or the chat is gone.
@@ -642,8 +646,8 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
     lastMessageAt.value = null
     relayFailing.value = null
     serverRefused.value = 0
-    importDoneAtPull = null
-    historyDoneAtPull = null
+    importDoneMark = null
+    historyDoneMark = null
   }
 
   // ---- The bridge -------------------------------------------------------------------------------------------------
@@ -1232,8 +1236,8 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
       liveFrom.value = null
     }
     if (ended && relayAccountId !== null) {
-      // The history is on the server: replies whose chat did not come by the next pull will not come.
-      importDoneAtPull = mail.pulls
+      // The history is on the server: replies whose chat a pull sent from now on does not bring will not come.
+      importDoneMark = mail.deltaRequestsSent()
     }
     readChats(store, ended).catch((cause: unknown) => logRelayError(cause, 'read'))
     if (relayAccountId !== null && (serverHistory.value !== null || carried.value.length > 0)) {
@@ -1958,7 +1962,8 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
    * Queues the replies carried over from "Only this Mac" once their chat is in the copy, oldest first, each with a UUIDv7
    * kept before it is sent: a repeat with the same id gets the same reply back; an id the server finds too old (422 on
    * `id`) was never queued and gets a new one. A reply whose chat is left out, or that the server refuses for good, is
-   * given up and counted; one whose chat never came is given up once the first import ended and a pull after it.
+   * given up and counted; one whose chat never came is given up once the first import ended and a pull sent after that
+   * worked.
    */
   async function carryReplies(store: MailStore): Promise<void> {
     const account = serverAccount.value
@@ -2015,7 +2020,7 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
         return
       }
     }
-    if (list.length > 0 && importDoneAtPull !== null && mail.pulls > importDoneAtPull) {
+    if (list.length > 0 && importDoneMark !== null && mail.pulledAsOf > importDoneMark) {
       for (const reply of list) {
         if ((await store.chatByJid(account.id, reply.jid)) === null) {
           await drop(reply, 'lost')
@@ -2083,7 +2088,7 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
   /**
    * A live re-read against the server (a chat taken back in, groups on again): marks the history of its chats read
    * through the moment it began, by a chat state change, as their rows come in. The mark goes once the relay read
-   * past where it began and a pull after that found nothing more to mark.
+   * past where it began and a pull sent after that found nothing more to mark.
    */
   async function markHistory(store: MailStore): Promise<void> {
     const account = serverAccount.value
@@ -2174,17 +2179,17 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
     const change = storeChange(history)
     const reading = change !== null ? cursor === null || cursor.storeId !== change.storeId || cursor.firstImport !== null : cursor === null || cursor.rowid < history.throughRowid
     if (reading) {
-      historyDoneAtPull = null
+      historyDoneMark = null
       return
     }
-    if (historyDoneAtPull === null) {
-      historyDoneAtPull = mail.pulls
+    if (historyDoneMark === null) {
+      historyDoneMark = mail.deltaRequestsSent()
       return
     }
-    if (mail.pulls > historyDoneAtPull && marked === 0) {
+    if (mail.pulledAsOf > historyDoneMark && marked === 0) {
       await store.setChatMeta(serverHistoryKey(account.id), null)
       serverHistory.value = null
-      historyDoneAtPull = null
+      historyDoneMark = null
       // Marks a passing failure kept stay in markBackoff and go on after the re-read; the refused ones are forgotten.
       droppedMarks.clear()
       if (relayAccountId !== null) {
