@@ -108,18 +108,24 @@ final class NotificationTest extends DatabaseTestCase
         $delta = $this->getJson('/api/v1/sync/changes?since=0', $this->kim);
         self::assertIsArray($delta['notifications']);
         self::assertSame([$id], array_column($delta['notifications'], 'id'), 'The desktop app finds the delivered notification in the delta.');
+        self::assertSame([$id => ['phone', 'desktop', 'email']], array_column($delta['notifications'], 'channels', 'id'), 'It shows it, as it went to the desktop.');
+        self::assertSame([$id => 'Standup'], array_column($delta['notifications'], 'title', 'id'), 'With the title the pushes have.');
     }
 
     public function testAReminderForThePhoneReachesOnlyThePhone(): void
     {
         $this->registerDevices();
         $this->createEvent($this->inMinutes(6), ['useDefaultReminders' => false, 'reminders' => [['minutesBefore' => 5, 'channels' => ['phone']]]]);
+        $id = $this->onlyNotificationId();
 
-        $this->fire($this->onlyNotificationId());
+        $this->fire($id);
 
         self::assertCount(1, array_filter($this->http()->calls(), static fn (array $call): bool => str_starts_with($call['url'], 'https://exp.host/')));
         self::assertCount(0, array_filter($this->http()->calls(), static fn (array $call): bool => self::PUSH_ENDPOINT === $call['url']));
         self::assertEmailCount(0);
+        $delta = $this->getJson('/api/v1/sync/changes?since=0', $this->kim);
+        self::assertIsArray($delta['notifications']);
+        self::assertSame([$id => ['phone']], array_column($delta['notifications'], 'channels', 'id'), 'The desktop app leaves a reminder for the phone alone.');
     }
 
     public function testTheUserChoosesTheChannelsPerKindOfNotification(): void
@@ -294,6 +300,14 @@ final class NotificationTest extends DatabaseTestCase
         $this->fire($brief);
         $delivered = array_values(array_filter($this->notifications(), static fn (array $n): bool => $n['id'] === $brief));
         self::assertSame('With Anna de Vries.', $delivered[0]['body']);
+
+        // The desktop app shows the brief from the delta as it was delivered: on the desktop, the kind's default.
+        $delta = $this->getJson('/api/v1/sync/changes?since=0', $this->kim);
+        self::assertIsArray($delta['notifications']);
+        self::assertSame([$brief], array_column($delta['notifications'], 'id'));
+        self::assertSame([$brief => ['desktop']], array_column($delta['notifications'], 'channels', 'id'));
+        self::assertSame([$brief => 'Brief: Budget review'], array_column($delta['notifications'], 'title', 'id'));
+        self::assertSame([$brief => 'With Anna de Vries.'], array_column($delta['notifications'], 'body', 'id'));
     }
 
     public function testTheFollowUpOfAnEventWithADurationComesAtItsEnd(): void
