@@ -185,9 +185,16 @@ function currentDefault(accountId: string): string | null {
   return other?.name ?? 'no signature'
 }
 
+/**
+ * Ticks or unticks one account, keeping the accounts' own order (the order the saved list has): unticking and
+ * ticking again leaves the form as it was, so it does not count as a change.
+ */
 function toggleDefault(accountId: string): void {
   const ids = draftDefaults.value
-  setFieldValue('defaultFor', ids.includes(accountId) ? ids.filter((id) => id !== accountId) : [...ids, accountId])
+  setFieldValue(
+    'defaultFor',
+    store.accounts.map((a) => a.id).filter((id) => (id === accountId ? !ids.includes(id) : ids.includes(id))),
+  )
 }
 
 function changes(current: SignatureValues): SignatureUpdate {
@@ -241,13 +248,11 @@ const save = handleSubmit((current) => {
   }
 
   const id = selectedId.value
-  const changed = changes(current)
-  // Still reachable: the form counts the default accounts ticked off and on again (another order) as a change.
-  if (id === null || Object.keys(changed).length === 0) {
-    error.value = null
-    message.value = 'Nothing changed.'
+  // Save is pressable for a saved signature only while the form differs from it, so there is always a change here.
+  if (id === null) {
     return
   }
+  const changed = changes(current)
 
   return run(async () => {
     await store.update(id, changed)
@@ -264,6 +269,13 @@ function submit(): void {
     void save()
   }
 }
+
+// One question at a time, the other way round too: asking about changes closes an open Delete question.
+watch(asking, (open) => {
+  if (open) {
+    confirmingRemoval.value = false
+  }
+})
 
 async function askRemoval(): Promise<void> {
   // One question at a time: an open "Discard your changes?" closes, and what waited on it does not happen.
@@ -400,12 +412,14 @@ function saveShortcut(event: KeyboardEvent): void {
         <small v-if="errors.name" id="signature-name-error" class="error" role="alert">{{ errors.name }}</small>
 
         <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="signature-delete-title" aria-describedby="signature-delete-text">
-          <span class="confirm-text">
-            <span id="signature-delete-title" class="confirm-title" dir="auto">Delete {{ selected?.name }}?</span>
-            <span id="signature-delete-text" class="confirm-line">It disappears on every device, and accounts that use it get no signature.</span>
-          </span>
-          <button type="button" class="button delete" @click="remove">Delete signature</button>
-          <button ref="keepButton" type="button" class="button button-quiet keep" @click="keep">Keep it</button>
+          <p id="signature-delete-title">
+            <strong>Delete <span dir="auto">{{ selected?.name }}</span>?</strong>
+          </p>
+          <p id="signature-delete-text">It disappears on every device, and accounts that use it get no signature.</p>
+          <div class="confirm-actions">
+            <button type="button" class="button button-danger" @click="remove">Delete signature</button>
+            <button ref="keepButton" type="button" class="button button-quiet" @click="keep">Keep it</button>
+          </div>
         </div>
 
         <DiscardQuestion v-if="asking" v-bind="question" @discard="discardAndGo" @keep="keepEditing" />
@@ -629,46 +643,21 @@ h2 {
   color: var(--danger);
 }
 .confirm {
+  padding: 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-card);
+  font-size: 14px;
+  line-height: 20px;
+}
+.confirm p {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.confirm-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-card);
-  box-shadow: inset 0 0 0 1px var(--line-strong);
-}
-.confirm-text {
-  display: flex;
-  flex: 1 1 260px;
-  flex-direction: column;
-  min-width: 0;
-}
-.confirm-title {
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.confirm-line {
-  font-size: 13px;
-  line-height: 19px;
-  color: var(--ink-2);
-}
-/* The outlined red button of the question, 32 high, and the quiet Keep it beside it. */
-.confirm .button {
-  height: 32px;
-}
-.delete {
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--paper);
-  color: var(--danger);
-}
-.delete:hover {
-  background: color-mix(in srgb, var(--ink) 4.5%, var(--paper));
-}
-.keep {
-  padding: 0 10px;
 }
 .code {
   overflow: hidden;

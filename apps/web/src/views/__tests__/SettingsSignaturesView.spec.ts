@@ -190,18 +190,21 @@ describe('SettingsSignaturesView', () => {
     expect(w.find('#signature-name-error').exists()).toBe(false)
   })
 
-  it('says nothing changed when the defaults were only ticked off and on again', async () => {
+  it('leaves the page clean when a default account is ticked off and on again', async () => {
     mail.accounts = [account('work', 'Work', 'sig-support'), account('support', 'Support', 'sig-support'), account('home', 'Personal', null)]
     const w = await mountView()
 
     await w.findAll('.check')[0]!.get('input').setValue(false)
-    await w.findAll('.check')[0]!.get('input').setValue(true)
     expect(button(w, 'Save signature').attributes('aria-disabled')).toBeUndefined()
-    await w.get('form').trigger('submit')
-    await settle()
+    await w.findAll('.check')[0]!.get('input').setValue(true)
 
+    expect(button(w, 'Save signature').attributes('aria-disabled')).toBe('true')
+    expect(w.findAll('button').some((b) => b.text() === 'Discard changes')).toBe(false)
+    await w.findAll('[role="option"]')[1]!.trigger('click')
+    await settle()
+    expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(nameInput(w).value).toBe('Work')
     expect(requests).toEqual([])
-    expect(status(w)).toBe('Nothing changed.')
   })
 
   it('keeps Save aria-disabled while a save is in flight, and a second press starts nothing', async () => {
@@ -386,14 +389,14 @@ describe('SettingsSignaturesView', () => {
     const w = await mountView()
 
     await chooseDelete(w)
-    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await w.get('[role="alertdialog"] button.button-danger').trigger('click')
     await settle()
     expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
 
     await w.findAll('[role="option"]')[1]!.trigger('click')
     await settle()
     await chooseDelete(w)
-    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await w.get('[role="alertdialog"] button.button-danger').trigger('click')
     await settle()
     expect(w.get('.attention').text()).toBe('The signature was not deleted. This signature is in use by an automation.')
   })
@@ -423,13 +426,20 @@ describe('SettingsSignaturesView', () => {
     expect(ask.get('#signature-delete-title').text()).toBe('Delete Support?')
     expect(ask.get('#signature-delete-text').text()).toBe('It disappears on every device, and accounts that use it get no signature.')
     expect(ask.findAll('button').map((b) => b.text())).toEqual(['Delete signature', 'Keep it'])
+    // Drawn as every in-page question: a strong title, the line, then the danger and the quiet button at full height.
+    expect(ask.get('#signature-delete-title').element.tagName).toBe('P')
+    expect(ask.get('#signature-delete-title strong').text()).toBe('Delete Support?')
+    expect(ask.findAll('button').map((b) => b.classes())).toEqual([
+      ['button', 'button-danger'],
+      ['button', 'button-quiet'],
+    ])
     expect(document.activeElement?.textContent?.trim()).toBe('Keep it')
 
     afterSync = () => {
       mail.signatures = mail.signatures.filter((s) => s.id !== 'sig-support')
       mail.accounts = mail.accounts.map((a) => (a.defaultSignatureId === 'sig-support' ? { ...a, defaultSignatureId: null, calendarStatus: 'unknown' as const, calendarStatusDetail: null } : a))
     }
-    await ask.get('button.delete').trigger('click')
+    await ask.get('button.button-danger').trigger('click')
     await settle()
 
     expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/signatures/sig-support', body: undefined }])
@@ -458,7 +468,7 @@ describe('SettingsSignaturesView', () => {
     await chooseDelete(w)
     offline = true
 
-    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await w.get('[role="alertdialog"] button.button-danger').trigger('click')
     await settle()
 
     expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
@@ -474,7 +484,7 @@ describe('SettingsSignaturesView', () => {
       mail.signatures = []
     }
 
-    await w.get('[role="alertdialog"] button.delete').trigger('click')
+    await w.get('[role="alertdialog"] button.button-danger').trigger('click')
     await settle()
 
     expect(w.find('form').exists()).toBe(false)
@@ -670,6 +680,21 @@ describe('SettingsSignaturesView', () => {
       await settle()
       expect(question(w).exists()).toBe(false)
       expect(nameInput(w).value).toBe('Work')
+    })
+
+    it('closes an open Delete question when it asks about changes', async () => {
+      const w = await mountView()
+      await w.get('textarea').setValue('<p>Draft</p>')
+      await chooseDelete(w)
+      expect(w.findAll('[role="alertdialog"]')).toHaveLength(1)
+
+      await option(w, 1).trigger('click')
+      await settle()
+
+      const open = w.findAll('[role="alertdialog"]')
+      expect(open).toHaveLength(1)
+      expect(open[0]!.text()).toContain('Discard your changes to Support?')
+      expect(w.text()).not.toContain('Delete Support?')
     })
 
     it('keeps the question and the draft when another device changes the signature meanwhile', async () => {
