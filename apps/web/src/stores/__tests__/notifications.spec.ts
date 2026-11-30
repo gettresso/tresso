@@ -51,12 +51,15 @@ function calendarNotice(id: string, extra: Partial<SyncedNotification> = {}): Sy
 describe('notifications for new mail', () => {
   let pages: ChangePage[]
   let focused: boolean
+  /** How far the server's clock, which its answers' Date header tells, is behind this device's; 0 sends no header. */
+  let serverBehindMs: number
 
   beforeEach(async () => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     shown.length = 0
     focused = false
+    serverBehindMs = 0
     vi.spyOn(document, 'hasFocus').mockImplementation(() => focused)
     // Delivered before the app started (the delta brings the last week): no notification for them.
     pages = [page(1, { mailAccounts: [account], folders: [inbox], mailNotifications: [delivered('waiting')], notifications: [calendarNotice('waiting')] })]
@@ -64,11 +67,12 @@ describe('notifications for new mail', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = new URL(String(input))
+        const headers = serverBehindMs === 0 ? undefined : { Date: new Date(Date.now() - serverBehindMs).toUTCString() }
         if (url.pathname === '/api/v1/sync/changes') {
           const since = Number(url.searchParams.get('since'))
-          return new Response(JSON.stringify(pages.find((p) => p.cursor > since) ?? page(since)))
+          return new Response(JSON.stringify(pages.find((p) => p.cursor > since) ?? page(since)), { headers })
         }
-        return new Response(JSON.stringify({ detail: 'unavailable' }), { status: 503 })
+        return new Response(JSON.stringify({ detail: 'unavailable' }), { status: 503, headers })
       }),
     )
     await useMailStore().start('notify-user')
@@ -240,5 +244,44 @@ describe('notifications for new mail', () => {
 
       await vi.waitFor(() => expect(shown.flat().map((notification) => notification.title)).toEqual(['Event standup']))
     })
+
+    it('leaves out a reminder that comes when its meeting is well under way, but not a follow-up', async () => {
+      // A computer that slept: 50 minutes after notifications started, a pull brings what was delivered meanwhile.
+      const started = Date.now()
+      const at = (minutes: number) => new Date(started + minutes * 60_000).toISOString()
+      pages.push(
+        page(2, {
+          notifications: [
+            // Delivered at 20 for a meeting that started at 30: late from 45 on.
+            calendarNotice('reminder', { occurrenceStartsAt: at(30), deliveredAt: at(20) }),
+            calendarNotice('follow', { kind: 'follow_up', title: 'After: Standup', occurrenceStartsAt: at(0), deliveredAt: at(20) }),
+          ],
+        }),
+      )
+      vi.useFakeTimers({ now: started + 50 * 60_000, toFake: ['Date'] })
+      try {
+        await useMailStore().syncNow()
+        await vi.waitFor(() => expect(shown.flat().map((notification) => notification.title)).toEqual(['After: Standup']))
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('reads delivery times on the server clock, also when this device clock is hours ahead of it', async () => {
+    serverBehindMs = 3 * 60 * 60_000
+    // Notifications start again, now that the answers tell how far the server's clock is behind.
+    await useMailStore().stop()
+    await useMailStore().start('notify-user')
+    const serverNow = Date.now() - serverBehindMs
+    pages.push(
+      page(2, {
+        mailNotifications: [delivered('new', { deliveredAt: new Date(serverNow).toISOString() })],
+        notifications: [calendarNotice('standup', { deliveredAt: new Date(serverNow).toISOString(), occurrenceStartsAt: new Date(serverNow + 10 * 60_000).toISOString() })],
+      }),
+    )
+    await useMailStore().syncNow()
+
+    await vi.waitFor(() => expect(shown.flat().map((notification) => notification.title)).toEqual(['Sender new', 'Event standup']))
   })
 })

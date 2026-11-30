@@ -33,7 +33,7 @@ describe('calendar store', () => {
     answer = () => JSON.stringify(weekly)
     const mail = useMailStore()
     mail.calendars = [calendarRow('work', 'work', { name: 'Work' }), calendarRow('personal', 'home', { name: 'Personal', visible: false })]
-    vi.spyOn(mail, 'currentStore').mockReturnValue({ calendarEvents: async () => events } as unknown as MailStore)
+    vi.spyOn(mail, 'currentStore').mockReturnValue({ calendarEvents: async () => events, calendarEvent: async (id: string) => events.find((event) => event.id === id) ?? null } as unknown as MailStore)
     vi.spyOn(mail, 'syncNow').mockResolvedValue()
     vi.stubGlobal(
       'fetch',
@@ -116,6 +116,38 @@ describe('calendar store', () => {
     const store = await shown()
     await store.setVisible('personal', true)
     expect(requests[0]).toEqual({ method: 'PATCH', path: '/api/v1/calendars/personal', body: { visible: true } })
+  })
+
+  // Where a calendar notification leads names the row and the recurrence id (calendarNotificationTarget).
+  describe('the occurrence a link names', () => {
+    it('finds it in the copy: an event, one of a timed series, of an all-day series and of a floating one', async () => {
+      events = [
+        weekly,
+        invited,
+        calendarEvent('trip', 'work', { uid: 'trip@tresso.test', allDay: true, start: { date: '2026-10-24' }, end: { date: '2026-10-26' }, recurrence: 'FREQ=YEARLY' }),
+        // Floating: the same clock time in every zone, its recurrence ids that clock time read as UTC.
+        calendarEvent('swim', 'work', { uid: 'swim@tresso.test', start: { dateTime: '2026-10-05T07:30:00', timeZone: null }, end: { dateTime: '2026-10-05T08:15:00', timeZone: null }, recurrence: 'FREQ=DAILY' }),
+      ]
+      const store = useCalendarStore()
+      store.zone = AMS
+
+      expect((await store.named('invited', null))?.key).toBe('invited:')
+      expect(await store.named('weekly', '20261022T070000Z')).toMatchObject({ key: 'weekly:20261022T070000Z', start: Date.UTC(2026, 9, 22, 7) })
+      expect(await store.named('trip', '20261024')).toMatchObject({ key: 'trip:20261024', startDate: '2026-10-24', start: Date.UTC(2026, 9, 23, 22) })
+      expect(await store.named('swim', '20261021T073000Z')).toMatchObject({ key: 'swim:20261021T073000Z', start: Date.UTC(2026, 9, 21, 5, 30) })
+    })
+
+    it('finds nothing the views do not show: on a hidden calendar, cancelled or declined, nor an event the copy lacks', async () => {
+      events = [weekly, declined, hidden, calendarEvent('cancelled', 'work', { status: 'cancelled' })]
+      const store = useCalendarStore()
+      store.zone = AMS
+
+      expect(await store.named('hidden', null)).toBeNull()
+      expect(await store.named('cancelled', null)).toBeNull()
+      expect(await store.named('declined', null)).toBeNull()
+      expect(await store.named('gone', null)).toBeNull()
+      expect(await store.named('weekly', '20261019T070000Z')).not.toBeNull()
+    })
   })
 })
 
