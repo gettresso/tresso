@@ -1006,7 +1006,7 @@ impl Exit {
     Ok(Exit { exited: Arc::new(AtomicBool::new(false)), watch: Arc::new(watch), wake })
   }
 
-  fn output(&self, stdout: ChildStdout) -> Output {
+  fn output<S>(&self, stdout: S) -> Output<S> {
     Output { stdout, exited: Arc::clone(&self.exited), watch: Arc::clone(&self.watch), left: MAX_OUTPUT_AFTER_EXIT }
   }
 
@@ -3151,11 +3151,13 @@ mod tests {
   fn a_child_of_the_bridge_holding_its_output_does_not_hold_up_the_end() {
     let data = temp();
     let (bridge, seen) = watched(quick(), &data);
-    // The child ends by itself, also when this test fails.
-    let fake = fake_bridge(&data, &format!("{STARTED}\n( sleep 3 ) &\nsay '{{\"v\":1,\"event\":\"fatal\",\"code\":\"bad_store\"}}'\nexit 1"));
+    // The child ends by itself, also when this test fails, and notes when it did.
+    let fake = fake_bridge(&data, &format!("{STARTED}\n( sleep 3; : > child-done ) &\nsay '{{\"v\":1,\"event\":\"fatal\",\"code\":\"bad_store\"}}'\nexit 1"));
     bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
     bridge.start("u1");
     assert_eq!(bridge.wait_until(|snapshot| snapshot.process == Process::Stopped), Snapshot::stopped(Some(Failure::Store)));
+    // Decided while the child still held the pipe: the end did not wait for it.
+    assert!(!store_of(&data, "u1").join("child-done").exists(), "the end waited for the bridge's child");
     ended_for_good(&bridge, &data, 1, "held output");
     never_restarting(&seen, "held output");
   }
@@ -3165,19 +3167,22 @@ mod tests {
   #[cfg(unix)]
   #[test]
   fn reads_at_most_the_limit_once_the_bridge_exited() {
-    let exited = Arc::new(AtomicBool::new(false));
-    let (watch, _wake) = UnixStream::pair().unwrap();
-    let mut output = Output { stdout: File::open("/dev/zero").unwrap(), exited: Arc::clone(&exited), watch: Arc::new(watch), left: MAX_OUTPUT_AFTER_EXIT };
-    let mut buffer = vec![0u8; 64 * 1024];
+    let exit = Exit::new().unwrap();
+    let mut output = exit.output(File::open("/dev/zero").unwrap());
+    // Not a divisor of the limit, so the last read before it must be cut short.
+    let mut buffer = vec![0u8; 100_000];
     let mut before = 0;
     while before < 4 * MAX_OUTPUT_AFTER_EXIT {
       let read = output.read(&mut buffer).unwrap();
       assert!(read > 0);
       before += read;
     }
-    exited.store(true, Ordering::SeqCst);
+    // The watcher's own step: the flag, the wake, and the reader already done.
+    let (finished, read_to_end) = std::sync::mpsc::channel();
+    finished.send(()).unwrap();
+    exit.wait(&read_to_end);
     let mut after = 0;
-    loop {
+    while after <= MAX_OUTPUT_AFTER_EXIT {
       match output.read(&mut buffer).unwrap() {
         0 => break,
         read => after += read,
@@ -3231,7 +3236,9 @@ mod tests {
   }
 
   /// A shell script that stands in for the bridge, in a folder of its own next to the data folder. The helpers: `say`
-  /// prints a line on stdout, `qr` a qr event, `wait_for` waits for a file in the store (the test's go-ahead).
+  /// prints a line on stdout, `qr` a qr event, `wait_for` waits for a file in the store (the test's go-ahead), `idle`
+  /// stays put. Both wait in at most 1000 rounds of 20 ms (about 30 seconds with the shell's own time) and stop as soon
+  /// as the test process is gone, so a fake never lingers long after a failed test.
   fn fake_bridge(data: &Path, body: &str) -> PathBuf {
     let dir = data.join("app");
     fs::create_dir_all(&dir).unwrap();
@@ -3239,8 +3246,8 @@ mod tests {
     let script = format!(
       "#!/bin/sh\nsay() {{ printf '%s\\n' \"$1\"; }}\nqr() {{ say \"{{\\\"v\\\":1,\\\"event\\\":\\\"qr\\\",\\\"qr\\\":\\\"$1\\\"}}\"; }}\n\
        parent=$PPID\nalive() {{ kill -0 \"$parent\" 2>/dev/null; }}\n\
-       wait_for() {{ n=0; while [ ! -e \"$1\" ]; do alive && [ $n -lt 1500 ] || exit 1; n=$((n + 1)); sleep 0.02; done; }}\n\
-       idle() {{ n=0; while alive && [ $n -lt 1500 ]; do n=$((n + 1)); sleep 0.02; done; }}\n{body}\n"
+       wait_for() {{ n=0; while [ ! -e \"$1\" ]; do alive && [ $n -lt 1000 ] || exit 1; n=$((n + 1)); sleep 0.02; done; }}\n\
+       idle() {{ n=0; while alive && [ $n -lt 1000 ]; do n=$((n + 1)); sleep 0.02; done; }}\n{body}\n"
     );
     // Written by a shell of its own, never through a descriptor of this process: a test on another thread that starts
     // a process while this one writes would hand that descriptor to its child until the child's exec, and Linux refuses
@@ -3260,7 +3267,15 @@ mod tests {
   #[cfg(unix)]
   #[test]
   fn a_fake_bridge_can_start_while_other_threads_start_processes() {
+    /// Stops the starters also when a round fails.
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+      fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+      }
+    }
     let stop = Arc::new(AtomicBool::new(false));
+    let guard = Stop(Arc::clone(&stop));
     let starters: Vec<_> = (0..4)
       .map(|_| {
         let stop = Arc::clone(&stop);
@@ -3277,7 +3292,7 @@ mod tests {
       let status = Command::new(&fake).stdin(Stdio::null()).stdout(Stdio::null()).status();
       assert!(status.as_ref().is_ok_and(|status| status.success()), "{status:?}");
     }
-    stop.store(true, Ordering::SeqCst);
+    drop(guard);
     for starter in starters {
       starter.join().unwrap();
     }
