@@ -9,6 +9,7 @@ import ConnectChecks from './ConnectChecks.vue'
 import ImportPasswordForm from './ImportPasswordForm.vue'
 import {
   ALREADY_HINT,
+  appName,
   approveHint,
   assistantNotice,
   BLOCKED_HINT,
@@ -67,6 +68,24 @@ onMounted(async () => {
     // Without it "None" is not offered as connection security, which only local test servers need.
   }
 })
+
+/** Stands in for a sentence's free text while the sentence is cut around it: a private use character, in no name or address. */
+const FREE = '\uE000'
+
+/**
+ * The words of an importTexts sentence before and after its one free text (an app's name, an address). The template
+ * sets that text between them in a <bdi>, so a right-to-left name or address keeps its own direction and the brackets,
+ * colon and full stop around it stay in their places. The words stay importTexts' own: the sentence is made with a mark
+ * in place of the free text, and cut there.
+ */
+function around(sentence: (free: string) => string): { before: string; after: string } {
+  const [before = '', after = ''] = sentence(FREE).split(FREE)
+  return { before, after }
+}
+const NEXT = around(nextLabel)
+const STOPPED_AT = around(stoppedTitle)
+/** Who made the list: "made by" an app, "made with" a personal access token. */
+const madeBy = computed(() => around((app) => assistantNotice(app, page.list.value?.createdWithToken ?? false)))
 
 const percent = computed(() => (page.total.value === 0 ? 0 : Math.round((page.connectedCount.value / page.total.value) * 100)))
 const currentRow = computed(() => page.rows.value.find((row) => row.id === page.current.value) ?? null)
@@ -325,7 +344,7 @@ const lookStage = computed(() => page.lookStage.value)
       <template v-else>
         <div v-if="page.createdBy.value && (page.showAssistantNotice.value || !page.confirmed.value)" role="status" class="assistant">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9.5 17h-19z" /><path d="M12 10v4M12 17.5v.01" /></svg>
-          <span class="assistant-text" :title="page.createdBy.value">{{ assistantNotice(page.createdBy.value, page.list.value.createdWithToken) }}</span>
+          <span class="assistant-text" :title="page.createdBy.value">{{ madeBy.before }}<bdi>{{ appName(page.createdBy.value) }}</bdi>{{ madeBy.after }}</span>
           <button v-if="!page.confirmed.value" type="button" class="small primary" @click="useAddresses">{{ USE_ADDRESSES }}</button>
           <button type="button" class="small secondary" @click="deleteList">{{ LIST.deleteList }}</button>
         </div>
@@ -338,7 +357,10 @@ const lookStage = computed(() => page.lookStage.value)
             </div>
             <button v-if="page.mode.value !== null" type="button" class="button-40 secondary stop-button" @click="page.stopAll()">{{ LIST.stop }}</button>
             <template v-else-if="page.nextRow.value && !page.looking.value">
-              <button type="button" class="button-40 secondary next-button" @click="start('next')">{{ nextLabel(page.nextRow.value.address) }}</button>
+              <!-- One span: the button lays out its children as flex items, which would drop the space after "Next:". -->
+              <button type="button" class="button-40 secondary next-button" @click="start('next')">
+                <span>{{ NEXT.before }}<bdi>{{ page.nextRow.value.address }}</bdi>{{ NEXT.after }}</span>
+              </button>
               <button type="button" class="button-40 primary" @click="start('all')">{{ LIST.all }}</button>
             </template>
           </div>
@@ -349,7 +371,7 @@ const lookStage = computed(() => page.lookStage.value)
             <div class="stopped-head">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v6M12 16.5v.01" /></svg>
               <span class="stopped-texts">
-                <span class="stopped-title">{{ stoppedTitle(stoppedRow.address) }}</span>
+                <span class="stopped-title">{{ STOPPED_AT.before }}<bdi>{{ stoppedRow.address }}</bdi>{{ STOPPED_AT.after }}</span>
                 <span class="stopped-text">{{ stoppedText }}</span>
               </span>
             </div>

@@ -116,6 +116,87 @@ describe('SettingsAccountsView', () => {
     expect(lists[0]!.find('#account-0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c').exists()).toBe(true)
   })
 
+  describe('the one ink button while Server settings are open', () => {
+    type View = Awaited<ReturnType<typeof mountView>>
+    const HOME = { ...KIM, id: '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c', emailAddress: 'kim@home.example' }
+
+    /** Chooses Server settings in an account's More menu (the menu is on the body). */
+    async function openServerSettings(wrapper: View, accountId: string): Promise<void> {
+      await wrapper.get(`#account-${accountId} button[aria-haspopup="menu"]`).trigger('click')
+      await flushPromises()
+      const item = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.trim() === 'Server settings')
+      expect(item, 'the menu item Server settings').toBeDefined()
+      item!.click()
+      await settle()
+    }
+
+    async function closeServerSettings(wrapper: View, accountId: string): Promise<void> {
+      await wrapper.get(`#account-${accountId} .server`).findAll('button').find((button) => button.text() === 'Close')!.trigger('click')
+      await settle()
+    }
+
+    /** The words of every ink button on the page. */
+    function inkButtons(wrapper: View): string[] {
+      return wrapper.findAll('.button-primary').map((button) => button.text())
+    }
+
+    function addAccount(wrapper: View) {
+      return wrapper.findAll('header a').find((link) => link.text() === 'Add account')!
+    }
+
+    function saveChanges(wrapper: View, accountId: string) {
+      return wrapper.get(`#account-${accountId} .server button[type="submit"]`)
+    }
+
+    it('gives it to Save changes while the settings are open, with Add account quiet until they close', async () => {
+      accounts = [KIM]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+      expect(inkButtons(wrapper)).toEqual(['Add account'])
+
+      await openServerSettings(wrapper, KIM.id)
+
+      expect(inkButtons(wrapper)).toEqual(['Save changes'])
+      expect(addAccount(wrapper).classes()).toContain('button-quiet')
+      expect(addAccount(wrapper).classes()).not.toContain('button-primary')
+
+      await closeServerSettings(wrapper, KIM.id)
+
+      expect(inkButtons(wrapper)).toEqual(['Add account'])
+      expect(addAccount(wrapper).classes()).not.toContain('button-quiet')
+      wrapper.unmount()
+    })
+
+    it('gives it to the Save changes of the settings used last when two accounts have theirs open', async () => {
+      accounts = [KIM, HOME]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+
+      await openServerSettings(wrapper, KIM.id)
+      await openServerSettings(wrapper, HOME.id)
+
+      // Opened last: the home account's Save changes is the one ink button; the work account's is quiet, and there.
+      expect(inkButtons(wrapper)).toEqual(['Save changes'])
+      expect(saveChanges(wrapper, HOME.id).classes()).toContain('button-primary')
+      expect(saveChanges(wrapper, KIM.id).classes()).toContain('button-quiet')
+
+      // Back in the work account's settings: its Save changes takes the ink.
+      wrapper.get<HTMLInputElement>(`#account-${KIM.id} .server input[type="password"]`).element.focus()
+      await settle()
+      expect(inkButtons(wrapper)).toEqual(['Save changes'])
+      expect(saveChanges(wrapper, KIM.id).classes()).toContain('button-primary')
+      expect(saveChanges(wrapper, HOME.id).classes()).toContain('button-quiet')
+
+      // Closed, the ink goes to the settings still open, and with none open back to Add account.
+      await closeServerSettings(wrapper, KIM.id)
+      expect(inkButtons(wrapper)).toEqual(['Save changes'])
+      expect(saveChanges(wrapper, HOME.id).classes()).toContain('button-primary')
+      await closeServerSettings(wrapper, HOME.id)
+      expect(inkButtons(wrapper)).toEqual(['Add account'])
+      wrapper.unmount()
+    })
+  })
+
   it('shows no WhatsApp row where WhatsApp is not turned on and no Mac relays it', async () => {
     const wrapper = await mountView('/settings/accounts')
     await settle()

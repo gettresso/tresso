@@ -15,7 +15,18 @@ import ServerFields from '@/components/ServerFields.vue'
  * field and is no alert of its own: after a save that failed, the first field to fix takes focus, so it is read there.
  * A failure no field can show is the red line, the form's one alert.
  */
-const props = defineProps<{ account: MailAccount; servers: { username: string; imap: ServerSettings; smtp: ServerSettings } }>()
+const props = withDefaults(
+  defineProps<{
+    account: MailAccount
+    servers: { username: string; imap: ServerSettings; smtp: ServerSettings }
+    /**
+     * Whether Save changes is the page's one ink button (one per view, Building blocks). False while the page gives the
+     * ink to another form it has open: Save changes is quiet then, and saves all the same.
+     */
+    primary?: boolean
+  }>(),
+  { primary: true },
+)
 
 provideRequiredFields(accountSchema)
 
@@ -90,6 +101,17 @@ function reset(): void {
   resetForm({ values: initialValues() })
 }
 watch(() => props.account, reset)
+
+/**
+ * A press on Undo changes. It is never `disabled` either: a click on Save changes does not move the focus in Safari and
+ * the macOS app, so an Undo changes that had the focus would drop it to the page as the save starts. While a save runs
+ * it is aria-disabled and a press does nothing; the account the page hands in once the save worked still resets the
+ * form (the watch above), and after a save that failed what was typed stays until Undo changes is pressed again.
+ */
+function undo(): void {
+  if (saving.value) return
+  reset()
+}
 
 function changes(values: AccountValues): MailAccountUpdate {
   const changed: MailAccountUpdate = {}
@@ -246,8 +268,8 @@ function submit(): void {
     <p v-if="message" class="done" role="status">{{ message }}</p>
 
     <div class="actions">
-      <button type="submit" class="button button-primary save" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined">Save changes</button>
-      <button type="button" class="button button-quiet" :disabled="saving" @click="reset">Undo changes</button>
+      <button type="submit" class="button save" :class="primary ? 'button-primary' : 'button-quiet'" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined">Save changes</button>
+      <button type="button" class="button button-quiet undo" :aria-disabled="saving ? 'true' : undefined" @click="undo">Undo changes</button>
     </div>
   </form>
 </template>
@@ -305,15 +327,29 @@ small.error {
   align-items: center;
   gap: 8px;
 }
-/* Save changes while a save runs: aria-disabled (never disabled, so it keeps the focus), dimmed, and a press does nothing. */
-.save[aria-disabled='true'] {
+/* Quiet while another form on the page holds the ink: a text button in the ink, as the board's quiet second action. */
+.save.button-quiet {
+  padding: 0 12px;
+  color: var(--ink);
+}
+/*
+ * Save changes and Undo changes while a save runs: aria-disabled (never disabled, so they keep the focus), at the one
+ * dim value, and a press does nothing, so neither shows a hover or a press.
+ */
+.save[aria-disabled='true'],
+.undo[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
 }
-.save[aria-disabled='true']:hover {
+.save.button-primary[aria-disabled='true']:hover {
   background: var(--ink);
 }
-.save[aria-disabled='true']:active {
+.save.button-quiet[aria-disabled='true']:hover,
+.undo[aria-disabled='true']:hover {
+  background: transparent;
+}
+.save[aria-disabled='true']:active,
+.undo[aria-disabled='true']:active {
   transform: none;
 }
 .done {
