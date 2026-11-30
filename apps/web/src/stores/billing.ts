@@ -2,12 +2,15 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { BillingPage, BillingPlan, BillingStatus } from '@tresso/core'
 import { ApiError, errorMessage } from '@/api/errors'
-import { reloadWithoutAsking } from '@/components/useDiscardGuard'
+import { assignWithoutAsking, reloadWithoutAsking } from '@/components/useDiscardGuard'
 import { isDesktop, openInBrowser } from '@/platform/desktop'
 import { useAuthStore } from '@/stores/auth'
 
 /** What a server that predates billing (no /api/v1/billing) amounts to: nothing is billed. */
 const NOT_BILLED: BillingStatus = { enabled: false, entitled: true, plans: [], organizations: [] }
+
+/** How long a web page that left for Stripe may still be here before its buttons work again (the leave did not go). */
+const LEAVE_WAIT_MS = 10_000
 
 /**
  * The signed-in user's billing (docs/BILLING.md). The server alone decides access: this store only shows what it says
@@ -19,6 +22,15 @@ export const useBillingStore = defineStore('billing', () => {
   const error = ref<string | null>(null)
   /** A Stripe page is being made or opened, so its buttons wait. */
   const opening = ref(false)
+  /** Turns the buttons on again when a web page that left for Stripe is still here after a while. */
+  let stillHere: ReturnType<typeof setTimeout> | null = null
+
+  function stopWaitingForLeave(): void {
+    if (stillHere !== null) {
+      clearTimeout(stillHere)
+      stillHere = null
+    }
+  }
 
   async function load(): Promise<BillingStatus> {
     const session = auth.generation
@@ -39,7 +51,9 @@ export const useBillingStore = defineStore('billing', () => {
     error.value = null
     if (next.entitled && auth.paymentRequired) {
       // Everything stopped where the server blocked it (the mail copy, sync); a reload starts it all again cleanly. Without
-      // the unload question of a page with unsaved changes: the server refused every save until now, so none were kept.
+      // the unload question of a page with unsaved changes: while payment is required the app behind the payment screen
+      // ignores input and only a reload clears that state, so the question could only offer to stay on an outdated
+      // payment screen.
       reloadWithoutAsking()
     }
     return next
@@ -63,11 +77,25 @@ export const useBillingStore = defineStore('billing', () => {
       } else {
         // This page goes away; its buttons stay disabled until it does, so a second click makes no second checkout.
         // Coming back from Stripe with Back may restore this very page from the browser's cache: enable them again.
-        leaving = true
+        // Should the page not go (the browser asked before leaving and the user stayed), they work again after a while.
         window.addEventListener('pageshow', () => (opening.value = false), { once: true })
-        window.location.assign(url)
+        window.addEventListener('pagehide', stopWaitingForLeave, { once: true })
+        stopWaitingForLeave()
+        stillHere = setTimeout(() => {
+          stillHere = null
+          opening.value = false
+        }, LEAVE_WAIT_MS)
+        // On the payment screen the app behind it ignores input, as in load(): leave without the unload question of a
+        // page with unsaved changes, which could only offer to stay on that screen.
+        if (auth.paymentRequired) {
+          assignWithoutAsking(url)
+        } else {
+          window.location.assign(url)
+        }
+        leaving = true
       }
     } catch (cause) {
+      stopWaitingForLeave()
       error.value = errorMessage(cause)
     } finally {
       opening.value = leaving
@@ -75,6 +103,7 @@ export const useBillingStore = defineStore('billing', () => {
   }
 
   function reset(): void {
+    stopWaitingForLeave()
     status.value = null
     error.value = null
     opening.value = false

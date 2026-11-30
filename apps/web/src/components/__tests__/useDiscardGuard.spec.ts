@@ -392,6 +392,40 @@ describe('useDiscardGuard', () => {
       expect(guard.asking.value).toBe(false)
     })
 
+    it('closes an open question when the user saves instead of answering, and goes ahead once it is saved', async () => {
+      dirty.value = true
+      const leaving = router.push('/elsewhere')
+      await flushPromises()
+      expect(question().exists()).toBe(true)
+
+      saving.value = true
+      await flushPromises()
+      expect(question().exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/page/1')
+
+      dirty.value = false
+      saving.value = false
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(question().exists()).toBe(false)
+    })
+
+    it('asks again when the save started from an open question failed', async () => {
+      dirty.value = true
+      const leaving = router.push('/elsewhere')
+      await flushPromises()
+      saving.value = true
+      await flushPromises()
+      expect(question().exists()).toBe(false)
+
+      saving.value = false
+      await flushPromises()
+      expect(question().exists()).toBe(true)
+      await question().find('.button-danger').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
     it('answers "Keep editing" when the page goes away during the wait', async () => {
       dirty.value = true
       saving.value = true

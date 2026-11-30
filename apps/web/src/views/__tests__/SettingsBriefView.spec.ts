@@ -7,6 +7,7 @@ import type { DailyBriefSettings } from '@tresso/core'
 import ListRow from '@/components/ListRow.vue'
 import { useBriefStore } from '@/stores/brief'
 import SettingsBriefView from '../SettingsBriefView.vue'
+import source from '../SettingsBriefView.vue?raw'
 
 /** Form validation runs asynchronously; let it and the requests it starts finish. */
 async function settle(): Promise<void> {
@@ -461,6 +462,13 @@ describe('SettingsBriefView', () => {
       expect(router.currentRoute.value.path).toBe('/elsewhere')
     })
   })
+  it('dims the read-only time while a save runs, as Save while it waits', () => {
+    const css = source.slice(source.indexOf('<style'))
+
+    expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
+    expect(css).toMatch(/\.time\[readonly\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+  })
+
   it('locks the form while a save runs, so no edit is lost when the save fills it', async () => {
     const view = await mountView()
     await view.get('#brief-channel-phone').trigger('click')
