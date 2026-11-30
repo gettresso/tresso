@@ -277,7 +277,11 @@ function save(): void {
         </ListRow>
       </div>
 
-      <section class="section" :class="{ dim: !enabled }" aria-labelledby="brief-channels-title">
+      <!--
+        Not dimmed as a whole while the brief is off: the locked switches dim themselves, and the rows keep their text at
+        full strength so what each channel is stays readable.
+      -->
+      <section class="section" aria-labelledby="brief-channels-title">
         <h3 id="brief-channels-title" class="label">Also send it to</h3>
         <div role="list" aria-labelledby="brief-channels-title" class="card">
           <ListRow v-for="channel in CHANNELS" :key="channel.value" wrap>
@@ -391,7 +395,7 @@ h2 {
   font-weight: 600;
   color: var(--ink-2);
 }
-/* While the brief is off, its time and channels are drawn dimmed and do nothing. */
+/* While the brief is off, its time is drawn dimmed and does nothing. (The channels' locked switches dim themselves.) */
 .dim {
   opacity: 0.5;
 }
