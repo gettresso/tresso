@@ -133,11 +133,15 @@ export class SyncEngine {
     }
     this.running = (async () => {
       try {
-        while (this.again) {
-          this.again = false
-          await this.pullAll()
-        }
-        await this.options.store.markSynced?.((this.options.now ?? Date.now)())
+        // A request while the copy is noted as synced also makes the pull go round once more: it is still running then,
+        // so the request joined it, and the round it holds may have been answered before the request was made.
+        do {
+          while (this.again) {
+            this.again = false
+            await this.pullAll()
+          }
+          await this.options.store.markSynced?.((this.options.now ?? Date.now)())
+        } while (this.again)
         this.failures = 0
         this.lastFailed = false
         this.cancelRetry()
