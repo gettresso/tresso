@@ -61,7 +61,7 @@ export const PICKER_ORDER: ProviderChoice[] = ['google', 'outlook', 'm365', 'icl
 export const APP_PASSWORD_GUIDES: Record<'icloud' | 'yahoo', AppPasswordGuide> = {
   icloud: {
     full: 'iCloud Mail',
-    why: 'Apple does not let other apps use your Apple Account password. Instead you make a separate password just for Tresso. It takes about a minute, and you can remove it at any time.',
+    why: 'Apple does not let other apps use your Apple Account password, so you make one just for Tresso.',
     steps: [
       'Go to account.apple.com and sign in with your Apple Account.',
       'Open Sign-In and Security, then choose App-Specific Passwords.',
@@ -71,11 +71,11 @@ export const APP_PASSWORD_GUIDES: Record<'icloud' | 'yahoo', AppPasswordGuide> =
     site: 'account.apple.com',
     url: 'https://account.apple.com/account/manage',
     format: 'abcd-efgh-ijkl-mnop',
-    needs: 'This only works when two-factor authentication is on for your Apple Account. For most accounts it already is.',
+    needs: 'This works when two-factor authentication is on for your Apple Account.',
   },
   yahoo: {
     full: 'Yahoo Mail',
-    why: 'Yahoo does not let other apps use your normal Yahoo password. Instead you make a separate password just for Tresso. It takes about a minute, and you can remove it at any time.',
+    why: 'Yahoo does not let other apps use your normal Yahoo password, so you make one just for Tresso.',
     steps: [
       'Go to login.yahoo.com and sign in. Open Account info, then Account security.',
       'Click Generate app password. On some accounts it is under App passwords.',
@@ -85,7 +85,7 @@ export const APP_PASSWORD_GUIDES: Record<'icloud' | 'yahoo', AppPasswordGuide> =
     site: 'login.yahoo.com',
     url: 'https://login.yahoo.com/account/security',
     format: '16 letters',
-    needs: 'You can make an app password once two-step verification is on for your Yahoo account. Yahoo shows you how if it is off.',
+    needs: 'This works when two-step verification is on for your Yahoo account.',
   },
 }
 

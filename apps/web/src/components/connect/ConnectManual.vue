@@ -22,6 +22,8 @@ const props = defineProps<{
   errors: Record<string, string>
   check: MailAccountCheck | null
   formError: string | null
+  /** The server's own words about the failure in `formError`, when it gave some. */
+  formDetail: string | null
   allowUnencrypted: boolean
   busy: boolean
 }>()
@@ -125,6 +127,7 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
         </template>
         <span v-if="addressError" class="banner-text">{{ addressError }}</span>
         <span v-if="formError" class="banner-text">{{ formError }}</span>
+        <span v-if="formError && formDetail" class="cf-technical">{{ formDetail }}</span>
       </span>
     </div>
     <div v-if="askAddress" class="cf-field">
@@ -167,6 +170,8 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
             autocomplete="off"
             data-1p-ignore
             data-lpignore="true"
+            data-bwignore
+            data-form-type="other"
             maxlength="1024"
             :aria-invalid="passwordError ? 'true' : undefined"
             :aria-describedby="passwordError ? `${id}-password-error` : undefined"

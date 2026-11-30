@@ -28,6 +28,7 @@ async function mountStep(props: Partial<Props> = {}) {
       errors: {},
       check: null,
       formError: null,
+      formDetail: null,
       allowUnencrypted: false,
       busy: false,
       imap: IMAP,
@@ -321,6 +322,24 @@ describe('ConnectManual', () => {
     expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
     expect(wrapper.get('.cf-danger-row').text()).toBe('Tresso could not reach the server. Check your connection and try again.')
     expect(wrapper.find('.cf-technical').exists()).toBe(false)
+  })
+
+  it("puts the server's own words about a failed request under its sentence", async () => {
+    const wrapper = await mountStep({ formError: 'Tresso could not connect this account. Try again in a moment.', formDetail: 'Mail accounts are limited to 10.' })
+
+    expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
+    expect(wrapper.get('.cf-danger-row .banner-text').text()).toBe('Tresso could not connect this account. Try again in a moment.')
+    expect(wrapper.get('.cf-danger-row .cf-technical').text()).toBe('Mail accounts are limited to 10.')
+  })
+
+  it('keeps the password from being filled or saved by password managers', async () => {
+    const input = (await mountStep()).get('input[type="password"]')
+
+    expect(input.attributes('autocomplete')).toBe('off')
+    expect(input.attributes('data-1p-ignore')).toBeDefined()
+    expect(input.attributes('data-lpignore')).toBe('true')
+    expect(input.attributes('data-bwignore')).toBeDefined()
+    expect(input.attributes('data-form-type')).toBe('other')
   })
 
   it('asks the dialog to connect on submit and sends nothing itself', async () => {
