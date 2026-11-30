@@ -31,16 +31,16 @@ describe('WhatsApp while it is not turned on', () => {
     expect(wa.available).toBe(false)
   })
 
-  it('leaves the WhatsApp card out of the provider list', async () => {
+  it('leaves the WhatsApp row out of the provider list', async () => {
     const off = mount(ConnectPicker, { props: { address: null, signInProviders: ['google', 'microsoft'] } })
     expect(off.text()).not.toContain('WhatsApp')
 
     const on = mount(ConnectPicker, { props: { address: null, signInProviders: ['google', 'microsoft'], whatsapp: true } })
-    const card = on.findAll('button').find((button) => button.text().includes('WhatsApp'))!
-    expect(card.text()).toBe('WhatsAppChats next to your mail, in Tresso for Mac. Desktop app only.')
+    const row = on.findAll('button.choice').find((button) => button.text().includes('WhatsApp'))!
+    expect(row.text()).toBe('WhatsAppChats next to your mail, in Tresso for Mac. Desktop app only.')
     // The real WhatsApp mark, not letters.
-    expect(card.get('.provider-mark').classes()).toContain('whatsapp')
-    await card.trigger('click')
+    expect(row.get('.provider-mark').classes()).toContain('whatsapp')
+    await row.trigger('click')
     expect(on.emitted('whatsapp')).toHaveLength(1)
   })
 
