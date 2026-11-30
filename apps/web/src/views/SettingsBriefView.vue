@@ -71,6 +71,7 @@ function channelDescribedBy(channel: NotificationChannel): string | undefined {
   const ids = [
     ...(channel !== 'email' || emailAddress.value !== '' ? [`brief-channel-${channel}-line`] : []),
     ...(enabled.value ? [] : ['brief-channels-locked']),
+    ...(saving.value ? ['brief-saving'] : []),
     ...(errors.value.channels ? ['brief-channels-error'] : []),
   ]
   return ids.length > 0 ? ids.join(' ') : undefined
@@ -78,8 +79,8 @@ function channelDescribedBy(channel: NotificationChannel): string | undefined {
 
 /** Save is on once something differs from what is stored, and off while a save is on its way. */
 const canSave = computed(() => !loading.value && !loadFailed.value && !saving.value && meta.value.dirty)
-/** Leaving asks while the form differs from what is stored, also while a save is on its way. */
-const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty })
+/** Leaving asks while the form differs from what is stored; while a save is on its way it waits for that save first. */
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty, saving })
 
 /** Channels in the order of the page, so the same choice never reads as a change. */
 function ordered(list: readonly NotificationChannel[]): NotificationChannel[] {
@@ -219,13 +220,17 @@ function save(): void {
 
     <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
 
-    <!-- Busy while Try again reads; a second failure changes the words, so it is announced again. -->
+    <!--
+      Busy while Try again reads, the row too, so its first words meanwhile are not read out as a failure; every failure
+      after it ends turns them into "still", so each one is announced.
+    -->
     <AttentionRow
       v-if="loadFailed"
       tone="danger"
-      :text="retryFailed ? 'Your daily brief settings still could not be loaded.' : 'Your daily brief settings could not be loaded.'"
+      :text="retryFailed && !retrying ? 'Your daily brief settings still could not be loaded.' : 'Your daily brief settings could not be loaded.'"
       action="Try again"
       :busy="retrying"
+      :aria-busy="retrying ? 'true' : undefined"
       @act="retry"
     />
     <p v-else-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
@@ -233,12 +238,20 @@ function save(): void {
     <template v-else>
       <AttentionRow v-if="saveFailure !== null" tone="danger" :text="saveFailure" />
 
+      <!-- Why the fields do not change while a save runs: read with each locked one. -->
+      <span id="brief-saving" hidden>Your changes are being saved.</span>
       <div role="list" aria-label="The brief" class="card">
         <ListRow wrap>
           <template #title><span id="brief-enabled-title">Make a daily brief</span></template>
           <template #line><span id="brief-enabled-line">Without it, mail to know stays in its smart inbox until you get to it.</span></template>
           <template #action>
-            <ToggleSwitch id="brief-enabled" v-model="enabled" labelledby="brief-enabled-title" describedby="brief-enabled-line" />
+            <ToggleSwitch
+              id="brief-enabled"
+              v-model="enabled"
+              labelledby="brief-enabled-title"
+              :describedby="saving ? 'brief-enabled-line brief-saving' : 'brief-enabled-line'"
+              :locked="saving"
+            />
           </template>
         </ListRow>
         <ListRow wrap :class="{ dim: !enabled }">
@@ -256,8 +269,9 @@ function save(): void {
               step="60"
               required
               :disabled="!enabled"
+              :readonly="saving"
               :aria-invalid="timeError ? 'true' : undefined"
-              aria-describedby="brief-time-note"
+              :aria-describedby="saving ? 'brief-time-note brief-saving' : 'brief-time-note'"
             />
           </template>
         </ListRow>
@@ -281,7 +295,7 @@ function save(): void {
                 :model-value="channels.includes(channel.value)"
                 :labelledby="`brief-channel-${channel.value}-title`"
                 :describedby="channelDescribedBy(channel.value)"
-                :locked="!enabled"
+                :locked="!enabled || saving"
                 @update:model-value="setChannel(channel.value, $event)"
               />
             </template>

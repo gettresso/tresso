@@ -16,6 +16,7 @@ import {
   type TokenSet,
 } from '@tresso/core'
 import { ApiError } from '@/api/errors'
+import { reloadWithoutAsking } from '@/components/useDiscardGuard'
 import { config } from '@/config'
 import { isDesktop, openInBrowser } from '@/platform/desktop'
 import { initialTokens, tokenStorage, watchTokens, withRefreshLock, type StoredTokens } from '@/platform/tokenStorage'
@@ -358,7 +359,9 @@ export const useAuthStore = defineStore('auth', () => {
       const asked = tokens.value
       const current = await api<Me>('/api/v1/me')
       if (current.id !== shown) {
-        window.location.reload()
+        // Without the unload question of a page with unsaved changes: staying would let its Save write the previous
+        // user's form into the new user's settings.
+        reloadWithoutAsking()
         return
       }
       // The other tab's set came without the id (a new sign-in of the same user): this tab confirmed it.

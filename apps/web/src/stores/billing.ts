@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { BillingPage, BillingPlan, BillingStatus } from '@tresso/core'
 import { ApiError, errorMessage } from '@/api/errors'
+import { reloadWithoutAsking } from '@/components/useDiscardGuard'
 import { isDesktop, openInBrowser } from '@/platform/desktop'
 import { useAuthStore } from '@/stores/auth'
 
@@ -37,8 +38,9 @@ export const useBillingStore = defineStore('billing', () => {
     status.value = next
     error.value = null
     if (next.entitled && auth.paymentRequired) {
-      // Everything stopped where the server blocked it (the mail copy, sync); a reload starts it all again cleanly.
-      window.location.reload()
+      // Everything stopped where the server blocked it (the mail copy, sync); a reload starts it all again cleanly. Without
+      // the unload question of a page with unsaved changes: the server refused every save until now, so none were kept.
+      reloadWithoutAsking()
     }
     return next
   }

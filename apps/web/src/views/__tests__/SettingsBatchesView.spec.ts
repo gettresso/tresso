@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { h } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import { batchTimeLabel, type BatchSchedule, type SyncedMailAccount } from '@tresso/core'
+import { useBatchesStore } from '@/stores/batches'
 import { useMailStore } from '@/stores/mail'
 import SettingsBatchesView from '../SettingsBatchesView.vue'
 
@@ -29,6 +30,8 @@ describe('SettingsBatchesView', () => {
   let failLoad: boolean
   /** A load that waits until the test lets it answer. */
   let holdLoad: Promise<void> | null
+  /** A save that waits until the test lets it answer. */
+  let holdSave: Promise<void> | null
   let wrapper: VueWrapper | null = null
   let router: Router
 
@@ -39,6 +42,7 @@ describe('SettingsBatchesView', () => {
     failSave = null
     failLoad = false
     holdLoad = null
+    holdSave = null
     schedule = { times: ['09:00', '16:00'], timeZone: SAVED_ZONE, configured: true, nextBatchAt: FIRST_NEXT }
     vi.stubGlobal(
       'fetch',
@@ -53,6 +57,7 @@ describe('SettingsBatchesView', () => {
         }
         const body = JSON.parse(String(init?.body)) as { times: string[]; timeZone: string }
         writes.push({ method: init?.method ?? 'GET', body })
+        await holdSave
         if (failSave === 'network') {
           throw new TypeError('Failed to fetch')
         }
@@ -304,6 +309,7 @@ describe('SettingsBatchesView', () => {
     expect(view.text()).not.toContain('could not be loaded')
     expect(document.activeElement).toBe(timeInputs(view)[0]!.element)
   })
+
   describe('leaving the page', () => {
     it('asks while a time is changed, and Keep editing stays with the change', async () => {
       const view = await mountView()
@@ -386,32 +392,151 @@ describe('SettingsBatchesView', () => {
       await leaving
       expect(router.currentRoute.value.path).toBe('/settings/batches')
     })
-  })
 
-  it('keeps Try again busy while it reads, ignores a second press, and says when it failed again', async () => {
-    failLoad = true
-    const view = await mountView()
-    let answer!: () => void
-    holdLoad = new Promise((resolve) => {
-      answer = resolve
+    it('waits for a save on its way without asking, and leaves once it is saved', async () => {
+      const view = await mountView()
+      await timeInputs(view)[1]!.setValue('17:00')
+      await settle()
+      let answer!: () => void
+      holdSave = new Promise((resolve) => {
+        answer = resolve
+      })
+      await clickSave(view)
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/batches')
+
+      answer()
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(writes).toHaveLength(1)
     })
 
-    button(view, 'Try again').element.focus()
-    await button(view, 'Try again').trigger('click')
+    it('asks when a save on its way failed, as the changes are still not saved', async () => {
+      const view = await mountView()
+      await timeInputs(view)[1]!.setValue('17:00')
+      await settle()
+      failSave = 'network'
+      let answer!: () => void
+      holdSave = new Promise((resolve) => {
+        answer = resolve
+      })
+      await clickSave(view)
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      answer()
+      await settle()
+
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/batches')
+      expect(timeInputs(view)[1]!.element.value).toBe('17:00')
+    })
+
+    it('asks after a save that failed', async () => {
+      const view = await mountView()
+      failSave = 'network'
+      await timeInputs(view)[1]!.setValue('17:00')
+      await clickSave(view)
+      expect(view.text()).toContain('Your changes were not saved.')
+
+      const leaving = (await leave()).done
+
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(view, 'Discard changes').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
+    it('does not ask after the schedule was read again in the background while nothing changed', async () => {
+      const view = await mountView()
+      schedule = { ...schedule, times: ['08:00', '16:00'], nextBatchAt: NEXT }
+      await useBatchesStore().reload()
+      await settle()
+      expect(timeInputs(view).map((input) => input.element.value)).toEqual(['08:00', '16:00'])
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+    })
+  })
+
+  it('keeps Try again busy while it reads, ignores a second press, and says each time it failed again', async () => {
+    failLoad = true
+    const view = await mountView()
+    const row = () => view.get('.attention')
+    expect(row().text()).toContain('Your batch times could not be loaded.')
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let answer!: () => void
+      holdLoad = new Promise((resolve) => {
+        answer = resolve
+      })
+      button(view, 'Try again').element.focus()
+      await button(view, 'Try again').trigger('click')
+      await settle()
+
+      // While it reads, the row is busy and holds its first words, so they are not read out as a failure.
+      expect(row().attributes('aria-busy')).toBe('true')
+      expect(button(view, 'Try again').attributes('aria-busy')).toBe('true')
+      expect(button(view, 'Try again').attributes('aria-disabled')).toBe('true')
+      expect(row().text()).toContain('Your batch times could not be loaded.')
+      const reads = vi.mocked(fetch).mock.calls.length
+      await button(view, 'Try again').trigger('click')
+      await settle()
+      expect(vi.mocked(fetch).mock.calls.length).toBe(reads)
+
+      answer()
+      await settle()
+
+      expect(row().attributes('aria-busy')).toBeUndefined()
+      expect(button(view, 'Try again').attributes('aria-busy')).toBeUndefined()
+      expect(row().text()).toContain('Your batch times still could not be loaded.')
+      expect(document.activeElement).toBe(button(view, 'Try again').element)
+    }
+  })
+
+  it('locks the form while a save runs, so no edit is lost when the save fills it', async () => {
+    const view = await mountView()
+    await timeInputs(view)[1]!.setValue('17:00')
+    await settle()
+    let answer!: () => void
+    holdSave = new Promise((resolve) => {
+      answer = resolve
+    })
+    await clickSave(view)
+
+    expect(timeInputs(view).every((input) => input.attributes('readonly') !== undefined)).toBe(true)
+    expect(timeInputs(view)[0]!.attributes('aria-describedby')).toBe('batches-saving')
+    expect(view.get('#batches-saving').text()).toBe('Your changes are being saved.')
+    expect(addButton(view).attributes('aria-disabled')).toBe('true')
+    expect(view.get('button[aria-label="Remove batch time 1"]').attributes('aria-disabled')).toBe('true')
+    expect(view.get('#batch-time-zone').attributes('aria-disabled')).toBe('true')
+
+    await addButton(view).trigger('click')
+    await view.get('button[aria-label="Remove batch time 1"]').trigger('click')
+    const zone = view.get<HTMLSelectElement>('#batch-time-zone')
+    const other = [...zone.element.options].map((option) => option.value).find((value) => value !== SAVED_ZONE)!
+    await zone.setValue(other)
     await settle()
 
-    expect(button(view, 'Try again').attributes('aria-busy')).toBe('true')
-    expect(button(view, 'Try again').attributes('aria-disabled')).toBe('true')
-    const reads = vi.mocked(fetch).mock.calls.length
-    await button(view, 'Try again').trigger('click')
-    await settle()
-    expect(vi.mocked(fetch).mock.calls.length).toBe(reads)
+    expect(timeInputs(view).map((input) => input.element.value)).toEqual(['09:00', '17:00'])
+    expect(zone.element.value).toBe(SAVED_ZONE)
 
     answer()
     await settle()
 
-    expect(button(view, 'Try again').attributes('aria-busy')).toBeUndefined()
-    expect(view.get('.attention').text()).toContain('Your batch times still could not be loaded.')
-    expect(document.activeElement).toBe(button(view, 'Try again').element)
+    expect(writes).toEqual([{ method: 'PUT', body: { times: ['09:00', '17:00'], timeZone: SAVED_ZONE } }])
+    expect(timeInputs(view).map((input) => input.element.value)).toEqual(['09:00', '17:00'])
+    expect(zone.element.value).toBe(SAVED_ZONE)
+    expect(timeInputs(view)[0]!.attributes('readonly')).toBeUndefined()
+    expect(addButton(view).attributes('aria-disabled')).toBeUndefined()
+    expect(saveButton(view).attributes('aria-disabled')).toBe('true')
   })
 })

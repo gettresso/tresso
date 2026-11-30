@@ -13,6 +13,8 @@ export interface DiscardQuestionText {
 export interface DiscardGuardOptions {
   /** Whether the form holds changes that are not saved, right now. */
   dirty: MaybeRefOrGetter<boolean>
+  /** Whether a save of the form is on its way: a leave meanwhile waits for it instead of asking. */
+  saving?: MaybeRefOrGetter<boolean>
   /** What is being edited, for the question's title. */
   name?: MaybeRefOrGetter<string | null | undefined>
   /** A whole title instead of "Discard your changes to <name>?". */
@@ -25,7 +27,9 @@ export interface DiscardGuard {
   question: ComputedRef<DiscardQuestionText>
   /**
    * Asks before the form's changes go: true at once when there are none, otherwise once the user answered (true for
-   * "Discard changes", false for "Keep editing"). While the question is open, asking again gets the same answer.
+   * "Discard changes", false for "Keep editing"). While a save is on its way it first waits for that save: true once
+   * it saved the form, the question only when the form still holds changes. While the question is open or the save
+   * is awaited, asking again gets the same answer.
    */
   confirmLeave: () => Promise<boolean>
   /** "Discard changes": whatever waited on the question goes ahead. */
@@ -47,6 +51,10 @@ export interface DiscardGuard {
  * holding changes while the question is open (the user pressed Save, which the question does not cover), the question
  * closes and whatever waited on it goes ahead.
  *
+ * While a save is on its way (`saving`), a leave or a switch waits for it without a question, and a second one joins
+ * the same wait. Once the save ends it goes ahead when the form holds no changes any more, and asks only when it still
+ * does (the save failed). A page that locks its form while saving can pass its own flag.
+ *
  * After a save or delete the page leaves with `withoutAsking(() => router.push(...))`: the form may still count as
  * changed until it is filled again, and this does not depend on the page resetting it first.
  *
@@ -61,11 +69,27 @@ export interface DiscardGuard {
  * - When the edited item disappears (deleted on another device) while the page stays, call `keep()` so an open question
  *   closes and nothing goes ahead on it; when the page leaves for that reason, leave with `withoutAsking`.
  *
- * Closing the tab or reloading in a browser asks the browser's own question while the form holds changes (a
- * `beforeunload` handler, present only then, so the back-forward cache keeps working otherwise). The desktop app gets
+ * Closing the tab or reloading in a browser asks the browser's own question while the form holds changes or a save is
+ * on its way, which an unload would cut off (a `beforeunload` handler, present only then, so the back-forward cache
+ * keeps working otherwise). A reload the app forces itself goes through `reloadWithoutAsking`. The desktop app gets
  * none: closing its window only hides it, and a web view's unload question is not reliable. Quitting the desktop app,
  * or the restart of an update, still loses unsaved settings.
  */
+/** The browser's unload question of every page that holds changes now, so a forced reload can switch them all off. */
+const unloadQuestions = new Set<(event: BeforeUnloadEvent) => void>()
+
+/**
+ * Reloads the page without the browser's unload question of any form with unsaved changes. Only for a reload the app
+ * forces because staying would leave the page in a wrong or unsafe state (another user signed in in another tab): the
+ * user could otherwise stay, and a Save would then write the previous user's form into the new user's settings. A
+ * reload the user asked for keeps the question and calls `window.location.reload()` itself.
+ */
+export function reloadWithoutAsking(): void {
+  for (const question of unloadQuestions) window.removeEventListener('beforeunload', question)
+  unloadQuestions.clear()
+  window.location.reload()
+}
+
 export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
   const router = useRouter()
   const asking = ref(false)
@@ -115,11 +139,13 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
 
   function confirmLeave(): Promise<boolean> {
     if (pending !== null) return pending
-    if (!toValue(options.dirty)) return Promise.resolve(true)
+    const saving = Boolean(toValue(options.saving))
+    if (!saving && !toValue(options.dirty)) return Promise.resolve(true)
     pending = new Promise<boolean>((resolve) => {
       answer = resolve
     })
-    asking.value = true
+    // While a save is on its way the leave waits for it silently; the question opens only if the save leaves changes.
+    asking.value = !saving
     return pending
   }
 
@@ -150,22 +176,41 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
     event.returnValue = ''
   }
 
+  function setUnloadQuestion(on: boolean): void {
+    if (on && !isDesktop) {
+      window.addEventListener('beforeunload', holdUnload)
+      unloadQuestions.add(holdUnload)
+    } else {
+      window.removeEventListener('beforeunload', holdUnload)
+      unloadQuestions.delete(holdUnload)
+    }
+  }
+
   watch(
     () => Boolean(toValue(options.dirty)),
     (dirty) => {
       if (!dirty && pending !== null) settle(true)
-      if (isDesktop) return
-      if (dirty) window.addEventListener('beforeunload', holdUnload)
-      else window.removeEventListener('beforeunload', holdUnload)
     },
     { immediate: true },
   )
+
+  // The save a leave waited for ended: with the form saved it goes ahead, with changes left (it failed) it asks.
+  watch(
+    () => Boolean(toValue(options.saving)),
+    (saving) => {
+      if (saving || pending === null || asking.value) return
+      if (toValue(options.dirty)) asking.value = true
+      else settle(true)
+    },
+  )
+
+  watch(() => Boolean(toValue(options.dirty)) || Boolean(toValue(options.saving)), setUnloadQuestion, { immediate: true })
 
   // The page went away while asking (signed out): nothing waits on the question any more.
   onScopeDispose(() => {
     settle(false)
     endPass?.()
-    window.removeEventListener('beforeunload', holdUnload)
+    setUnloadQuestion(false)
   })
 
   return { asking, question, confirmLeave, discard: () => settle(true), keep: () => settle(false), withoutAsking }

@@ -44,10 +44,21 @@ const suggestingZone = computed(() => batches.schedule !== null && !batches.sche
 /** Save is on once something changed, and on the first visit, where saving makes the proposed zone the user's. */
 const canSave = computed(() => !saving.value && (meta.value.dirty || suggestingZone.value))
 /**
- * Leaving asks while the form differs from what is saved, also while a save is on its way. The device's zone on a first
- * visit is a proposal, not a change of the user's: it alone does not ask.
+ * Leaving asks while the form differs from what is saved; while a save is on its way it waits for that save first. The
+ * device's zone on a first visit is a proposal, not a change of the user's: it alone does not ask.
  */
-const { asking, question, discard, keep: keepEditing } = useDiscardGuard({ dirty: () => meta.value.dirty })
+const { asking, question, discard, keep: keepEditing } = useDiscardGuard({ dirty: () => meta.value.dirty, saving })
+/**
+ * While a save runs nothing in the form changes (the save fills it with what the server stored, so an edit meanwhile
+ * would be lost): the times are read only, and Add, Remove and the zone ignore input. This element says why.
+ */
+const SAVING_ID = 'batches-saving'
+
+/** A control's description while a save runs: its own ids, and why it does not act. */
+function describedWhileSaving(...ids: (string | null | undefined)[]): string | undefined {
+  const all = [...ids.filter((id): id is string => typeof id === 'string' && id !== ''), ...(saving.value ? [SAVING_ID] : [])]
+  return all.length > 0 ? all.join(' ') : undefined
+}
 /** The next batch as saved; hidden while the form holds changes that would move it. */
 const nextLabel = computed(() => (savedNext.value === null && !saving.value && !meta.value.dirty && !suggestingZone.value ? batches.nextBatchLabel : null))
 const full = computed(() => times.value.length >= MAX_BATCH_TIMES)
@@ -111,7 +122,7 @@ function freeTime(): string {
 
 /** Adds a time and puts the cursor in it. */
 async function add(): Promise<void> {
-  if (full.value) {
+  if (full.value || saving.value) {
     return
   }
   push(freeTime())
@@ -124,6 +135,9 @@ async function add(): Promise<void> {
 
 /** Removes a time; focus goes to the remove button of the row that took its place, or to Add when it was the last. */
 async function removeAt(index: number): Promise<void> {
+  if (saving.value) {
+    return
+  }
   remove(index)
   // With no time left the list says so at once, as the board draws it.
   if (times.value.length === 0) {
@@ -176,6 +190,16 @@ const submit = handleSubmit(
   () => void focusFirstInvalid(),
 )
 
+/** The zone picked in the list; while a save runs the list shows the zone of the form again. */
+function pickZone(event: Event): void {
+  const select = event.target as HTMLSelectElement
+  if (saving.value) {
+    select.value = timeZone.value ?? ''
+    return
+  }
+  timeZone.value = select.value
+}
+
 function save(): void {
   if (canSave.value) {
     void submit()
@@ -223,12 +247,17 @@ async function retry(): Promise<void> {
 
     <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keepEditing" />
 
+    <!--
+      Busy while Try again reads, the row too, so its first words meanwhile are not read out as a failure; every failure
+      after it ends turns them into "still", so each one is announced.
+    -->
     <AttentionRow
       v-if="batches.schedule === null && batches.error"
       tone="danger"
-      :text="retryFailed ? 'Your batch times still could not be loaded.' : 'Your batch times could not be loaded.'"
+      :text="retryFailed && !retrying ? 'Your batch times still could not be loaded.' : 'Your batch times could not be loaded.'"
       action="Try again"
       :busy="retrying"
+      :aria-busy="retrying ? 'true' : undefined"
       @act="retry"
     />
     <p v-else-if="batches.schedule === null" class="state" role="status"><LogoLoader /> Loading…</p>
@@ -236,6 +265,8 @@ async function retry(): Promise<void> {
     <template v-else>
       <AttentionRow v-if="saveFailed" tone="danger" text="Your changes were not saved. Check your connection and save again." />
 
+      <!-- Why the times, the buttons and the zone do not change while a save runs: read with each of them. -->
+      <span :id="SAVING_ID" hidden>Your changes are being saved.</span>
       <section class="section" aria-labelledby="batch-times-title">
         <h3 id="batch-times-title" class="label">Batch times</h3>
         <div class="card">
@@ -246,9 +277,10 @@ async function retry(): Promise<void> {
                 v-model="field.value"
                 type="time"
                 class="time-input"
+                :readonly="saving"
                 :aria-label="`Batch time ${index + 1}`"
                 :aria-invalid="fieldErrors[`times[${index}]`] ? 'true' : undefined"
-                :aria-describedby="fieldErrors[`times[${index}]`] ? `batch-time-error-${index}` : undefined"
+                :aria-describedby="describedWhileSaving(fieldErrors[`times[${index}]`] ? `batch-time-error-${index}` : null)"
               />
               <span v-if="fieldErrors[`times[${index}]`]" :id="`batch-time-error-${index}`" class="error">{{ fieldErrors[`times[${index}]`] }}</span>
               <button
@@ -256,6 +288,8 @@ async function retry(): Promise<void> {
                 type="button"
                 class="remove"
                 :aria-label="`Remove batch time ${index + 1}`"
+                :aria-disabled="saving ? 'true' : undefined"
+                :aria-describedby="describedWhileSaving()"
                 @click="removeAt(index)"
               >
                 <AppIcon name="close" :size="16" />
@@ -267,8 +301,8 @@ async function retry(): Promise<void> {
               ref="addButton"
               type="button"
               class="button add"
-              :aria-disabled="full ? 'true' : undefined"
-              :aria-describedby="listError ? 'batch-times-error' : 'batch-times-hint'"
+              :aria-disabled="full || saving ? 'true' : undefined"
+              :aria-describedby="describedWhileSaving(listError ? 'batch-times-error' : 'batch-times-hint')"
               @click="add"
             >
               <AppIcon name="plus" :size="16" />Add a batch time
@@ -291,10 +325,12 @@ async function retry(): Promise<void> {
             <select
               id="batch-time-zone"
               ref="zoneSelect"
-              v-model="timeZone"
+              :value="timeZone"
               class="zone"
+              :aria-disabled="saving ? 'true' : undefined"
               :aria-invalid="errors.timeZone ? 'true' : undefined"
-              :aria-describedby="errors.timeZone ? 'batch-time-zone-hint batch-time-zone-error' : 'batch-time-zone-hint'"
+              :aria-describedby="describedWhileSaving('batch-time-zone-hint', errors.timeZone ? 'batch-time-zone-error' : null)"
+              @change="pickZone"
             >
               <option v-for="zone in zones" :key="zone" :value="zone">{{ zone }}</option>
             </select>
@@ -452,7 +488,11 @@ h2 {
   color: var(--ink-2);
   cursor: pointer;
 }
-.remove:hover,
+.remove[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.remove:hover:not([aria-disabled='true']),
 .add:hover:not([aria-disabled='true']) {
   background: var(--ground);
 }
