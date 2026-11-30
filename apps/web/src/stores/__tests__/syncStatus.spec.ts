@@ -22,11 +22,33 @@ function gate() {
   return { passed, open }
 }
 
-/** The hub's event stream, which the test writes to. */
+/**
+ * The hub's event stream, which the test writes to. It keeps nothing in store (high-water mark 0), so it is asked for
+ * more only when the client reads again with nothing left, which it does once it handled all it was sent.
+ */
 function hubStream() {
   let controller!: ReadableStreamDefaultController<Uint8Array>
-  const body = new ReadableStream<Uint8Array>({ start: (c) => (controller = c) })
-  return { response: new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), send: (text: string) => controller.enqueue(new TextEncoder().encode(text)) }
+  let handled: (() => void)[] = []
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start: (c) => (controller = c),
+      pull: () => {
+        const waiting = handled
+        handled = []
+        waiting.forEach((resolve) => resolve())
+      },
+    },
+    { highWaterMark: 0 },
+  )
+  return {
+    response: new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    /** Sends events; resolves once the client handled them and reads on. */
+    send: (text: string) =>
+      new Promise<void>((resolve) => {
+        handled.push(resolve)
+        controller.enqueue(new TextEncoder().encode(text))
+      }),
+  }
 }
 
 interface Server {
@@ -106,10 +128,10 @@ describe('the sync status of the mail store', () => {
     const mail = useMailStore()
 
     const starting = mail.start(USER)
-    await vi.waitFor(() => expect(server.log).toContain('hub'))
 
-    // The stream is being made while the first page is still on its way.
-    expect(server.log.slice(0, 3).sort()).toEqual(['changes 0', 'hub', 'token'])
+    // The stream is being made while the first page is still on its way. Both start together, in no set order (the
+    // pull reads the copy's cursor first), so this waits for all three requests.
+    await vi.waitFor(() => expect([...server.log].sort()).toEqual(['changes 0', 'hub', 'token']))
     expect(mail.syncStatus).toMatchObject({ kind: 'firstSync', text: 'Getting your mail…' })
 
     first.open()
@@ -132,9 +154,10 @@ describe('the sync status of the mail store', () => {
 
     const starting = mail.start(USER)
     await vi.waitFor(() => expect(server.hub).not.toBeNull())
-    // The hub says the user's changes reached 700 while the first pull still waits for its page.
-    server.hub!.send('event: changes\ndata: {"cursor":700}\n\n')
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await vi.waitFor(() => expect(server.pulls).toEqual([0]))
+    // The hub says the user's changes reached 700 while the first pull still waits for its page. The client handles it
+    // before the page comes, and asks for nothing more meanwhile.
+    await server.hub!.send('event: changes\ndata: {"cursor":700}\n\n')
     expect(server.pulls).toEqual([0])
 
     first.open()
@@ -197,17 +220,21 @@ describe('the sync status of the mail store', () => {
     const synced = mail.syncStatus.text
     const pullsBefore = mail.pulls
     const requests = server.pulls.length
+    const asOf = mail.pulledAsOf
 
-    // Nothing beyond the copy: no request, no pull counted, the copy not noted as synced again.
-    server.hub!.send('event: changes\ndata: {"cursor":0}\n\n')
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    // Nothing beyond the copy: no request, no pull counted, the copy not noted as synced again. Checked once the client
+    // handled the notification and is done with it (a pull would hold the store's sync state until it ends).
+    await server.hub!.send('event: changes\ndata: {"cursor":0}\n\n')
+    await vi.waitFor(() => expect(mail.syncState).toBe('idle'))
     expect(server.pulls.length).toBe(requests)
     expect(mail.pulls).toBe(pullsBefore)
     expect(mail.syncStatus.text).toBe(synced)
+    expect(mail.pulledAsOf).toBe(asOf)
 
     server.failChanges = true
     await mail.syncNow()
     expect(mail.syncStatus.problem).toBe('Sync stopped: Bad gateway')
+    expect(mail.pulledAsOf).toBe(asOf)
 
     // The same notification now pulls: the copy is not known to be current. Failing again, the failure stays.
     const failed = server.pulls.length
@@ -219,6 +246,31 @@ describe('the sync status of the mail store', () => {
     server.hub!.send('event: changes\ndata: {"cursor":0}\n\n')
     await vi.waitFor(() => expect(mail.syncStatus.problem).toBeNull())
     expect(mail.syncStatus.kind).toBe('live')
+    // The copy holds what the server had when the request that worked went out, the last one sent.
+    expect(mail.pulledAsOf).toBe(mail.deltaRequestsSent())
+    expect(mail.pulledAsOf).toBeGreaterThan(asOf)
+  })
+
+  it('notes how current a pull left the copy as of its last request, not of when it ended', async () => {
+    const mail = useMailStore()
+    await mail.start(USER)
+    // The stream is live and its pull on connecting is over, so the next pull is the only one.
+    await vi.waitFor(() => expect(mail.live).toBe(true))
+    await vi.waitFor(() => expect(mail.syncState).toBe('idle'))
+    const answer = gate()
+    server.hold.set(0, answer.passed)
+    const asked = server.pulls.length
+    const underWay = mail.syncNow()
+    await vi.waitFor(() => expect(server.pulls).toHaveLength(asked + 1))
+
+    // Taken while that pull waits for its answer, which the server may have made before this moment.
+    const mark = mail.deltaRequestsSent()
+    answer.open()
+    await underWay
+    expect(mail.pulledAsOf).toBe(mark)
+
+    await mail.syncNow()
+    expect(mail.pulledAsOf).toBeGreaterThan(mark)
   })
 
   it('stops the stream, applies no page and leaves no copy when the user signs out during the first pull', async () => {
@@ -229,6 +281,8 @@ describe('the sync status of the mail store', () => {
     const starting = mail.start(USER)
     await vi.waitFor(() => expect(server.hub).not.toBeNull())
     await vi.waitFor(() => expect(mail.live).toBe(true))
+    // The first page is on its way: the pull reads the copy's cursor before it asks, so it may go out after the stream.
+    await vi.waitFor(() => expect(server.pulls).toEqual([0]))
 
     await mail.forget()
 

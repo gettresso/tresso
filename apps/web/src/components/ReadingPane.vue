@@ -33,11 +33,14 @@ const folders = computed(() => mail.allFolders)
 const expanded = ref(new Set<string>())
 const notFound = ref(false)
 /**
- * The pulls done when this conversation opened. Until one more is done, a conversation that is not in the copy may
- * just not have arrived yet (a clicked notification can be quicker than the delta), so it shows as loading.
+ * The requests for the delta sent when this conversation opened (see mail.pulledAsOf). A conversation that is not in
+ * the copy may just not have arrived yet: a clicked notification can be quicker than the delta, and a pull under way
+ * then may have been answered before the conversation reached the server. So it shows as loading until a pull sent
+ * after that worked and a read of the copy begun after it still does not find the conversation.
  */
-const pullsAtOpen = ref(mail.pulls)
-const missing = computed(() => notFound.value && mail.pulls > pullsAtOpen.value)
+let sentAtOpen = mail.deltaRequestsSent()
+/** A read of the copy begun after such a pull did not find the conversation: it is gone. */
+const missing = ref(false)
 /** Not here, and the pull that would bring it failed (offline, the server unreachable). */
 const unreachable = computed(() => notFound.value && !missing.value && mail.syncState === 'error')
 /** The conversation a pull was asked for because it was not in the copy, so it is asked once. */
@@ -73,8 +76,19 @@ const unsubscribe = computed(() => (inSpam.value ? null : unsubscribeOffer(messa
 
 async function load(): Promise<void> {
   const threadId = props.threadId
+  // Taken before the read: a pull that ends while it runs may have stored the conversation after the read looked.
+  const afterPull = mail.pulledAsOf > sentAtOpen
   const [result, threadTodos] = await Promise.all([mail.thread(threadId), mail.todosOfThread(threadId)])
   notFound.value = result === null
+  // A read begun before such a pull says nothing of whether the conversation is gone, also when it ends after a later
+  // read: it leaves that as it is, and reads again when such a pull ended meanwhile.
+  if (result !== null) {
+    missing.value = false
+  } else if (afterPull) {
+    missing.value = true
+  } else if (mail.pulledAsOf > sentAtOpen) {
+    void load()
+  }
   if (result === null && pulledFor !== threadId) {
     // Not here (yet): pull now, so it either arrives or is known to be gone.
     pulledFor = threadId
@@ -107,7 +121,8 @@ async function makeTodo(): Promise<void> {
 watch(
   () => props.threadId,
   async (threadId) => {
-    pullsAtOpen.value = mail.pulls
+    sentAtOpen = mail.deltaRequestsSent()
+    missing.value = false
     await load()
     if (unmounted || threadId !== props.threadId) {
       return
@@ -131,6 +146,16 @@ watch(
 
 // New mail in this thread arrives through sync, and todos made or changed elsewhere; reload so they show up.
 watch(() => [mail.conversations, mail.todos], load)
+
+// A pull that worked may tell that a conversation not in the copy is gone, which only a read begun after it can say.
+watch(
+  () => mail.pulledAsOf,
+  () => {
+    if (notFound.value) {
+      void load()
+    }
+  },
+)
 
 function toggle(messageId: string): void {
   const next = new Set(expanded.value)
@@ -456,7 +481,7 @@ onBeforeUnmount(() => {
   outline-offset: 1px;
 }
 .tool:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .move {
@@ -516,7 +541,7 @@ onBeforeUnmount(() => {
   outline-offset: 1px;
 }
 .verdict:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .divider {

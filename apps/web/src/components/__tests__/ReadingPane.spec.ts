@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
-import type { ChangePage, SyncedMessage, SyncedUnsubscription, SyncedHandOver } from '@tresso/core'
+import type { ChangePage, SyncedMessage, SyncedSmartInbox, SyncedUnsubscription, SyncedHandOver } from '@tresso/core'
 import { todo } from '@tresso/core/testing'
 import { deleteMailDatabase } from '@/mail/db'
 import { openConversation } from '@/mail/openConversation'
@@ -56,6 +56,24 @@ function page(cursor: number, extra: Partial<ChangePage> = {}): ChangePage {
   return { cursor, hasMore: false, mailAccounts: [], folders: [], threads: [], messages: [], outgoingMessages: [], signatures: [], drafts: [], smartInboxes: [], calendars: [], calendarEvents: [], notifications: [], eventNotes: [], todos: [], mailNotifications: [], handOvers: [], deleted: [], ...extra }
 }
 
+/** A conversation the copy does not have at first: a notification can open it before the delta brings it. */
+const budgetReview: Partial<ChangePage> = {
+  threads: [{ id: 't2', mailAccountId: 'work', subject: 'Budget review', messageCount: 1, lastMessageAt: '2026-10-19T10:00:00Z', smartInboxId: null, verdict: 'do', classificationReason: null }],
+  messages: [{ ...message('m3', ['inbox'], '2026-10-19T10:00:00Z', false), threadId: 't2', subject: 'Budget review' }],
+}
+
+/** The built-in To do smart inbox, where Do puts a conversation. */
+const toDo: SyncedSmartInbox = { id: 'todo', builtin: 'todo', name: 'To do', instructions: '', includeSenders: [], excludeSenders: [], verdict: 'do', autoCreateTodo: false, position: 0 }
+
+/** Lets a test hold something until it says so. */
+function gate() {
+  let open!: () => void
+  const passed = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { passed, open }
+}
+
 async function settle(): Promise<void> {
   for (let i = 0; i < 6; i++) {
     await flushPromises()
@@ -77,6 +95,10 @@ describe('ReadingPane actions', () => {
   let holdMarkRead: Promise<void> | null
   /** Hand-overs in the first page. */
   let handOvers: SyncedHandOver[]
+  /** The `since` of every request for the delta, in order. */
+  const changeRequests: number[] = []
+  /** Requests for the delta wait for these before they are answered, one each, in order. */
+  const heldChanges: Promise<void>[] = []
   let router: Router
 
   beforeEach(async () => {
@@ -91,12 +113,19 @@ describe('ReadingPane actions', () => {
     holdMarkRead = null
     offline = false
     handOvers = []
+    changeRequests.length = 0
+    heldChanges.length = 0
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(String(input))
         if (url.pathname === '/api/v1/sync/changes') {
           const since = Number(url.searchParams.get('since'))
+          changeRequests.push(since)
+          const held = heldChanges.shift()
+          if (held !== undefined) {
+            await held
+          }
           if (offline && since > 0) {
             throw new TypeError('Failed to fetch')
           }
@@ -154,9 +183,14 @@ describe('ReadingPane actions', () => {
     return mount(ReadingPane, { props: { threadId: 't1', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
   }
 
-  /** Waits until the pane has read the conversation and its buttons take actions again. */
+  /**
+   * Waits until the pane has read the conversation, the pull that follows the read is done, and its buttons take
+   * actions. That pull belongs to the opening: still under way, it would land in the middle of the test.
+   */
   async function opened(wrapper: ReturnType<typeof mountPane>): Promise<void> {
+    const pulls = useMailStore().pulls
     await vi.waitFor(() => expect(actions).toHaveLength(1))
+    await vi.waitFor(() => expect(useMailStore().pulls).toBeGreaterThan(pulls))
     await vi.waitFor(() => expect(wrapper.get('button[aria-keyshortcuts="E"]').attributes('disabled')).toBeUndefined())
   }
 
@@ -166,10 +200,7 @@ describe('ReadingPane actions', () => {
   }
 
   it('shows a conversation a notification opened before the delta brought it as loading, then the conversation', async () => {
-    later = page(2, {
-      threads: [{ id: 't2', mailAccountId: 'work', subject: 'Budget review', messageCount: 1, lastMessageAt: '2026-10-19T10:00:00Z', smartInboxId: null, verdict: 'do', classificationReason: null }],
-      messages: [{ ...message('m3', ['inbox'], '2026-10-19T10:00:00Z', false), threadId: 't2', subject: 'Budget review' }],
-    })
+    later = page(2, budgetReview)
     let release!: () => void
     const held = new Promise<void>((resolve) => (release = resolve))
     const syncNow = useMailStore().syncNow
@@ -179,8 +210,7 @@ describe('ReadingPane actions', () => {
     })
 
     const wrapper = mount(ReadingPane, { props: { threadId: 't2', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
-    await settle()
-    expect(wrapper.text()).toContain('Loading the conversation')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Loading the conversation'))
     expect(wrapper.text()).not.toContain('no longer exists')
 
     release()
@@ -190,10 +220,7 @@ describe('ReadingPane actions', () => {
 
   it('says a conversation could not be loaded when the pull fails, and opens it once a pull works again', async () => {
     offline = true
-    later = page(2, {
-      threads: [{ id: 't2', mailAccountId: 'work', subject: 'Budget review', messageCount: 1, lastMessageAt: '2026-10-19T10:00:00Z', smartInboxId: null, verdict: 'do', classificationReason: null }],
-      messages: [{ ...message('m3', ['inbox'], '2026-10-19T10:00:00Z', false), threadId: 't2', subject: 'Budget review' }],
-    })
+    later = page(2, budgetReview)
     const wrapper = mount(ReadingPane, { props: { threadId: 't2', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
 
     await vi.waitFor(() => expect(wrapper.get('[role="alert"]').text()).toContain('could not be loaded: Failed to fetch'))
@@ -209,6 +236,64 @@ describe('ReadingPane actions', () => {
     const wrapper = mount(ReadingPane, { props: { threadId: 't9', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
 
     await vi.waitFor(() => expect(wrapper.text()).toContain('This conversation no longer exists.'))
+  })
+
+  it('does not take a pull that was under way when the conversation opened for one after it', async () => {
+    const mail = useMailStore()
+    const asked = changeRequests.length
+    // A pull is on its way when a notification opens a conversation the delta has not brought: its answer may have been
+    // made before the conversation reached the server.
+    const underWay = gate()
+    heldChanges.push(underWay.passed)
+    const pulling = mail.syncNow()
+    await vi.waitFor(() => expect(changeRequests).toHaveLength(asked + 1))
+    // The pane's first read of the copy is slow, so that pull ends before the pane asks for its own.
+    const read = gate()
+    const thread = mail.thread
+    vi.spyOn(mail, 'thread').mockImplementation(async (threadId) => {
+      await read.passed
+      return thread(threadId)
+    })
+    const wrapper = mount(ReadingPane, { props: { threadId: 't2', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    underWay.open()
+    await pulling
+    // The pane's own pull brings the conversation, and is still on its way.
+    later = page(2, budgetReview)
+    const own = gate()
+    heldChanges.push(own.passed)
+    read.open()
+    await vi.waitFor(() => expect(changeRequests).toHaveLength(asked + 2))
+
+    expect(wrapper.text()).toContain('Loading the conversation')
+    expect(wrapper.text()).not.toContain('no longer exists')
+    own.open()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Budget review'))
+  })
+
+  it('goes from loading to the conversation the pull brought, without saying it is gone in between', async () => {
+    const mail = useMailStore()
+    const asked = changeRequests.length
+    later = page(2, budgetReview)
+    const answer = gate()
+    heldChanges.push(answer.passed)
+    const wrapper = mount(ReadingPane, { props: { threadId: 't2', backTo: '/' }, global: { plugins: [router] }, attachTo: document.body })
+    await vi.waitFor(() => expect(changeRequests).toHaveLength(asked + 1))
+    expect(wrapper.text()).toContain('Loading the conversation')
+    // The pull stores the conversation; the pane's next read of the copy, the one that finds it, is slow.
+    const read = gate()
+    const thread = mail.thread
+    vi.spyOn(mail, 'thread').mockImplementation(async (threadId) => {
+      await read.passed
+      return thread(threadId)
+    })
+    const pulls = mail.pulls
+    answer.open()
+    await vi.waitFor(() => expect(mail.pulls).toBeGreaterThan(pulls))
+
+    expect(wrapper.text()).toContain('Loading the conversation')
+    expect(wrapper.text()).not.toContain('no longer exists')
+    read.open()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Budget review'))
   })
 
   it('reads the conversation when it opens', async () => {
@@ -266,9 +351,11 @@ describe('ReadingPane actions', () => {
   })
 
   it('settles as Do with D: the conversation gets the do verdict and becomes a todo', async () => {
+    // Through the copy, as the app gets it: the store reads its smart inboxes back from the copy after every pull.
+    later = page(2, { smartInboxes: [toDo] })
+    await useMailStore().syncNow()
     const wrapper = mountPane()
     await opened(wrapper)
-    useMailStore().smartInboxes = [{ id: 'todo', builtin: 'todo', name: 'To do', instructions: '', includeSenders: [], excludeSenders: [], verdict: 'do', autoCreateTodo: false, position: 0 }]
     const classify = vi.spyOn(useMailStore(), 'classifyThread').mockResolvedValue({ threadId: 't1', smartInboxId: 'todo', verdict: 'do', reason: 'user', senderRule: null, placementId: 'p1' })
     const make = vi.spyOn(useTodosStore(), 'makeFromMessage').mockResolvedValue({ ...todo('td1'), made: true })
 
@@ -280,9 +367,10 @@ describe('ReadingPane actions', () => {
   })
 
   it('makes no todo when the do verdict is refused', async () => {
+    later = page(2, { smartInboxes: [toDo] })
+    await useMailStore().syncNow()
     const wrapper = mountPane()
     await opened(wrapper)
-    useMailStore().smartInboxes = [{ id: 'todo', builtin: 'todo', name: 'To do', instructions: '', includeSenders: [], excludeSenders: [], verdict: 'do', autoCreateTodo: false, position: 0 }]
     vi.spyOn(useMailStore(), 'classifyThread').mockRejectedValue(new Error('The server is unavailable.'))
     const make = vi.spyOn(useTodosStore(), 'makeFromMessage').mockResolvedValue({ ...todo('td1'), made: true })
 
@@ -342,6 +430,8 @@ describe('ReadingPane actions', () => {
     await vi.waitFor(() => expect(wrapper.get('button[aria-keyshortcuts="S"]').attributes('aria-pressed')).toBe('true'))
     expect(actions).toEqual([{ messageIds: ['m2'], action: 'flag' }])
     expect(wrapper.get('button[aria-keyshortcuts="S"]').attributes('aria-pressed')).toBe('true')
+    // One action at a time, and a key during one is dropped: the next keys come once the flag is done.
+    await vi.waitFor(() => expect(wrapper.get('button[aria-keyshortcuts="E"]').attributes('disabled')).toBeUndefined())
 
     const input = document.createElement('input')
     document.body.appendChild(input)
@@ -652,6 +742,8 @@ describe('ReadingPane actions', () => {
       expect(openConversation()).not.toBeNull()
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 's' }))
       await vi.waitFor(() => expect(actions).toEqual([{ messageIds: ['m2'], action: 'flag' }]))
+      // One action at a time, and one asked meanwhile is dropped: the archive comes once the flag is done.
+      await vi.waitFor(() => expect(wrapper.get('button[aria-keyshortcuts="E"]').attributes('disabled')).toBeUndefined())
       await menu('archive')
       expect(actions[1]).toEqual({ messageIds: ['m1', 'm2'], action: 'archive' })
       composeWindow.remove()
@@ -729,9 +821,10 @@ describe('ReadingPane actions', () => {
     })
 
     it('settles as Noted, hands over, settles as Do and makes a to-do as K, H, D and T do', async () => {
+      later = page(2, { smartInboxes: [toDo] })
+      await useMailStore().syncNow()
       const wrapper = mountPane()
       await opened(wrapper)
-      useMailStore().smartInboxes = [{ id: 'todo', builtin: 'todo', name: 'To do', instructions: '', includeSenders: [], excludeSenders: [], verdict: 'do', autoCreateTodo: false, position: 0 }]
       const classify = vi.spyOn(useMailStore(), 'classifyThread').mockResolvedValue({ threadId: 't1', smartInboxId: 'todo', verdict: 'do', reason: 'user', senderRule: null, placementId: 'p1' })
       const make = vi.spyOn(useTodosStore(), 'makeFromMessage').mockResolvedValue({ ...todo('td1'), made: true })
       expect(openConversation()?.hasTodo()).toBe(false)
