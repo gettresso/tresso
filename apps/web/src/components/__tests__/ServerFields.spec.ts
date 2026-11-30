@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
 import type { ServerSettings } from '@tresso/core'
 import ServerFields from '../ServerFields.vue'
 import source from '../ServerFields.vue?raw'
@@ -105,14 +106,26 @@ describe('ServerFields', () => {
         })
 
         const labels = wrapper.findAll('label')
-        expect(labels.map((label) => label.find('.field-label').text())).toEqual(['Server', 'Port', 'Security'])
-        // Each label wraps exactly its own control, so the control takes the label's text as its name.
-        expect(labels.map((label) => label.findAll('input, select').map((control) => control.element.tagName))).toEqual([['INPUT'], ['INPUT'], ['SELECT']])
+        expect(labels.map((label) => label.text())).toEqual(['Server', 'Port', 'Security'])
+        // Each label points at its own control, so the control takes the label's text (and only that) as its name.
+        const controls = labels.map((label) => wrapper.get(`[id="${label.attributes('for')}"]`))
+        expect(controls.map((control) => control.element.tagName)).toEqual(['INPUT', 'INPUT', 'SELECT'])
+        expect(labels.map((label) => label.element.parentElement)).toEqual(controls.map((control) => control.element.parentElement))
+      })
+
+      it(`keeps every message out of its label, so the label is the name and the message the description${compact ? ' in the compact row' : ''}`, () => {
+        const wrapper = mount(ServerFields, {
+          props: { protocol: 'smtp', title: 'Outgoing mail', modelValue: { host: '', port: 0, security: 'tls' }, errors, compact },
+        })
+
+        expect(wrapper.findAll('label').map((label) => label.text())).toEqual(['Server', 'Port', 'Security'])
+        expect(wrapper.find('label .error').exists()).toBe(false)
+        expect(wrapper.findAll('label input, label select')).toHaveLength(0)
       })
     }
   })
 
-  it('keeps the messages inside their labels by default', () => {
+  it('puts each message under its own field by default', () => {
     const wrapper = mount(ServerFields, {
       props: { protocol: 'smtp', title: 'Outgoing mail', modelValue: { host: '', port: 0, security: 'tls' }, errors: { host: 'Enter the server name.', port: 'Use a number from 1 to 65535.' } },
     })
@@ -121,6 +134,36 @@ describe('ServerFields', () => {
     expect(wrapper.find('.messages').exists()).toBe(false)
     expect(wrapper.get('.host .error').text()).toBe('Enter the server name.')
     expect(wrapper.get('.port .error').text()).toBe('Use a number from 1 to 65535.')
+    // In the field's column, right after its control, as before.
+    expect(wrapper.get('.host input').element.nextElementSibling).toBe(wrapper.get('.host .error').element)
+    expect(wrapper.get('.port input').element.nextElementSibling).toBe(wrapper.get('.port .error').element)
+  })
+
+  it('repeats no id when the incoming and the outgoing server sit in one form', () => {
+    const errors = { host: 'Enter the server name.', port: 'Use a number from 1 to 65535.', security: 'Choose how to connect.' }
+    for (const compact of [false, true]) {
+      const empty: ServerSettings = { host: '', port: 0, security: 'tls' }
+      const form = mount(
+        defineComponent({
+          setup: () => () =>
+            h('form', [
+              h(ServerFields, { protocol: 'imap', title: 'Incoming mail', modelValue: empty, errors, compact }),
+              h(ServerFields, { protocol: 'smtp', title: 'Outgoing mail', modelValue: empty, errors, compact }),
+            ]),
+        }),
+        { attachTo: document.body },
+      )
+
+      const ids = form.findAll('[id]').map((element) => element.attributes('id'))
+      expect(ids).toHaveLength(12)
+      expect(new Set(ids).size).toBe(ids.length)
+      // Each field is described by its own server's message.
+      for (const control of form.findAll('[aria-describedby]')) {
+        const message = document.getElementById(control.attributes('aria-describedby') ?? '')
+        expect(message?.closest('fieldset')).toBe(control.element.closest('fieldset'))
+      }
+      form.unmount()
+    }
   })
 
   it('puts the messages under the whole compact row, in the order of the fields', () => {
@@ -135,8 +178,8 @@ describe('ServerFields', () => {
     })
 
     expect(wrapper.get('.server').classes()).toContain('compact')
-    expect(wrapper.find('label .error').exists()).toBe(false)
-    const messages = wrapper.get('.row + .messages')
+    expect(wrapper.find('.field .error').exists()).toBe(false)
+    const messages = wrapper.get('.body > .row + .messages')
     expect(messages.findAll('.error').map((message) => message.text())).toEqual(['Enter the server name.', 'Use a number from 1 to 65535.', 'Choose how to connect.'])
   })
 
@@ -161,7 +204,9 @@ describe('ServerFields', () => {
     // The default row as before.
     expect(css).toMatch(/\n\.row \{\s*display: grid;\s*grid-template-columns: minmax\(0, 1fr\) 96px 168px;\s*gap: 12px;/)
     // Compact: server flexible, port 84, security 128, as the ConnectFlow board draws the manual step.
-    expect(css).toMatch(/\.server\.compact \{\s*container: server-fields \/ inline-size;/)
+    // The container is the plain div around the row and its messages, never the fieldset.
+    expect(css).toMatch(/\.compact \.body \{\s*container: server-fields \/ inline-size;/)
+    expect(css).not.toMatch(/\.server[^{]*\{[^}]*container/)
     expect(css).toMatch(/\.compact \.row \{\s*grid-template-columns: minmax\(0, 1fr\) 84px 128px;\s*gap: 8px;/)
     // Stacked as today below a phone-width container.
     expect(css).toMatch(/@container server-fields \(max-width: 420px\) \{\s*\.compact \.row \{\s*grid-template-columns: minmax\(0, 1fr\) minmax\(0, 1fr\);\s*\}\s*\.compact \.host \{\s*grid-column: 1 \/ -1;/)
