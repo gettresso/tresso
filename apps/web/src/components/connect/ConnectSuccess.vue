@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { CalendarSyncStatus, MailAccountStatus } from '@tresso/core'
+import { providerLabel, type CalendarSyncStatus, type MailAccountStatus, type MailServiceProvider } from '@tresso/core'
+import AppIcon from '@/components/AppIcon.vue'
+import ProviderMark from '@/components/ProviderMark.vue'
+import type { MailProviderKind } from '@/components/providerMarks'
+import { markKind } from './providers'
 
-/** Step 3: connected. The name on sent mail, how far the mail is, and the account's calendars. */
+/**
+ * Step 3: connected (the success states of the ConnectFlow board). The name on sent mail, how far the mail is, and the
+ * account's calendars, with the one offer that fits them. The shared `cf-` classes come from ConnectMailDialog.vue.
+ */
 const props = defineProps<{
   address: string
   /** "Microsoft 365", "iCloud", "IMAP": what the account was connected with. */
@@ -32,9 +39,22 @@ const props = defineProps<{
 const name = defineModel<string>('name', { required: true })
 const emit = defineEmits<{ saveName: []; allowCalendars: []; addAnother: []; done: [] }>()
 
+const SERVICE_PROVIDERS: readonly MailServiceProvider[] = ['google', 'outlook', 'm365', 'icloud', 'yahoo']
+
+/**
+ * The account's mark. The step gets the provider only as `providerName`, which the dialog makes with core's
+ * `providerLabel` from the provider type of the connected account (and "IMAP" for a mail server account); it is never
+ * typed by a user. So the label is turned back into that provider, and its mark comes from `markKind`. The address is
+ * never looked at: a mail server account at a gmail.com address is "IMAP" and keeps the plain mail mark.
+ */
+const mark = computed<MailProviderKind>(() => {
+  const service = SERVICE_PROVIDERS.find((candidate) => providerLabel(candidate) === props.providerName)
+  return service === undefined ? 'mail' : markKind(service)
+})
+
 const mailProblem = computed(() => props.status === 'auth_failed' || props.status === 'error')
 
-/** What the calendars row says, and whether it offers to allow them. */
+/** What the calendars row says, and the one small button that answers it, if any. */
 const calendars = computed<{ text: string; button: string | null }>(() => {
   const count = props.calendarCount
   if (props.calendarStatus === 'active' || count > 0) {
@@ -42,6 +62,8 @@ const calendars = computed<{ text: string; button: string | null }>(() => {
       ? { text: `${count === 1 ? '1 calendar' : `${count} calendars`} found. They show up in Calendar in a minute.`, button: null }
       : { text: 'Looking for your calendars...', button: null }
   }
+  // The desktop app opened the provider's page: the accounts page shows how it went.
+  if (props.calendarsInBrowser) return { text: 'Continue in your browser. The result shows under Settings, Accounts.', button: null }
   // Switched off before signing in: the account has no calendar access, whatever the worker has said so far.
   if (props.canAllowCalendars && !props.calendarsRequested && (props.calendarStatus === 'unknown' || props.calendarStatus === 'not_granted')) {
     return { text: 'Not synced. You can turn this on now or later in Settings.', button: 'Turn on' }
@@ -56,119 +78,123 @@ const calendars = computed<{ text: string; button: string | null }>(() => {
 
   return { text: props.calendarStatusDetail ?? 'Not available for this account yet.', button: null }
 })
+
+// While a request of the dialog runs, the buttons stay where they are (and keep focus) but ignore a press.
+function allowCalendars(): void {
+  if (!props.busy) emit('allowCalendars')
+}
+
+function done(): void {
+  if (!props.busy) emit('done')
+}
 </script>
 
 <template>
-  <div class="connected">
-    <span class="check" aria-hidden="true"
-      ><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg
+  <div class="cf-intro">
+    <span class="cf-mark ok" aria-hidden="true"
+      ><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg
     ></span>
     <div class="cf-heading">
-      <h1 id="connect-title">{{ existing ? 'Already connected' : "You're connected" }}</h1>
+      <h1 id="connect-title" tabindex="-1">{{ existing ? 'Already connected' : "You're connected" }}</h1>
       <p class="cf-lead">
-        <template v-if="existing">{{ address }} was already connected. We signed it in again.</template>
+        <template v-if="existing">{{ address }} was already connected, so we signed it in again.</template>
         <template v-else>{{ address }}, {{ providerName }}</template>
       </p>
     </div>
   </div>
-  <label class="cf-field">
-    <span class="cf-label">Your name on sent mail</span>
-    <input v-model="name" maxlength="120" autocomplete="name" :aria-invalid="nameError ? 'true' : undefined" @blur="emit('saveName')" />
-    <span v-if="nameError" class="cf-error" role="alert">{{ nameError }}</span>
-    <span v-else class="cf-hint">People see this when you write from this account: <strong>{{ name.trim() }} &lt;{{ address }}&gt;</strong></span>
-  </label>
-  <div class="panel">
-    <div class="row">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg>
-      <span class="row-text">
-        <span class="row-title">Getting your mail</span>
-        <template v-if="mailProblem">
-          <span class="problem" role="alert">{{ status === 'auth_failed' ? 'Tresso could not sign in to this account.' : 'Syncing this account failed.' }} {{ statusDetail ?? '' }}</span>
-        </template>
-        <template v-else>
-          <span class="bar" role="progressbar" aria-label="Getting your mail" :aria-valuenow="lastSyncedAt ? 100 : undefined" aria-valuemin="0" aria-valuemax="100"
-            ><span class="fill" :class="{ full: lastSyncedAt !== null }"
-          /></span>
-          <span class="row-note">Newest mail first. You can start reading right away; the rest follows in the background.</span>
-        </template>
+
+  <div class="cf-field">
+    <label for="connect-name" class="cf-label">Your name on sent mail</label>
+    <input
+      id="connect-name"
+      v-model="name"
+      maxlength="120"
+      autocomplete="name"
+      aria-describedby="connect-name-note"
+      :aria-invalid="nameError ? 'true' : undefined"
+      @blur="emit('saveName')"
+    />
+    <span v-if="nameError" id="connect-name-note" class="cf-error" role="alert">{{ nameError }}</span>
+    <span v-else id="connect-name-note" class="cf-hint">People see: {{ name.trim() }} &lt;{{ address }}&gt;</span>
+  </div>
+
+  <div class="cf-panel">
+    <div class="cf-panel-row">
+      <ProviderMark :kind="mark" tone="ink" :size="18" />
+      <span class="cf-panel-text">
+        <span class="cf-strong">Getting your mail</span>
+        <span
+          v-if="!mailProblem"
+          class="bar"
+          role="progressbar"
+          aria-label="Getting your mail"
+          :aria-valuenow="lastSyncedAt ? 100 : undefined"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          ><span class="fill" :class="{ full: lastSyncedAt !== null }"
+        /></span>
+        <span role="status" class="row-status">
+          <template v-if="mailProblem">
+            <span class="cf-error">{{ status === 'auth_failed' ? 'Tresso could not sign in to this account.' : 'Syncing this account failed.' }}</span>
+            <span v-if="statusDetail" class="cf-technical">{{ statusDetail }}</span>
+          </template>
+          <span v-else class="cf-hint">Newest mail first, so you can start reading right away.</span>
+        </span>
       </span>
     </div>
-    <div class="row">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /></svg>
-      <span class="row-text">
-        <span class="row-title">Calendars</span>
-        <span class="row-note" role="status">{{ calendars.text }}</span>
+    <div class="cf-panel-row">
+      <AppIcon name="calendar" class="row-icon" />
+      <span class="cf-panel-text">
+        <span class="cf-strong">Calendars</span>
+        <span class="cf-hint" role="status">{{ calendars.text }}</span>
       </span>
-      <button v-if="calendars.button" type="button" class="button cf-small" :disabled="busy" @click="emit('allowCalendars')">{{ calendars.button }}</button>
+      <button
+        v-if="calendars.button"
+        type="button"
+        class="button cf-small"
+        :aria-disabled="busy ? 'true' : undefined"
+        :aria-busy="busy ? 'true' : undefined"
+        @click="allowCalendars"
+      >
+        {{ calendars.button }}
+      </button>
     </div>
   </div>
-  <p v-if="calendarsInBrowser" class="cf-hint" role="status">Continue in your browser. Tresso shows the result under Settings, Accounts once you have allowed it.</p>
-  <p v-if="error" class="cf-error" role="alert">{{ error }}</p>
+
+  <div v-if="error" class="cf-danger-row" role="alert"><AppIcon name="error" /><span>{{ error }}</span></div>
+
   <div class="cf-footer">
     <button type="button" class="button button-quiet" @click="emit('addAnother')">Add another account</button>
-    <button type="button" class="button button-primary" :disabled="busy" @click="emit('done')">Done</button>
+    <button type="button" class="button button-primary" :aria-disabled="busy ? 'true' : undefined" :aria-busy="busy ? 'true' : undefined" @click="done">Done</button>
   </div>
 </template>
 
 <style scoped>
-.connected {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-.check {
-  display: flex;
+.row-icon {
   flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
-  border-radius: 999px;
-  background: var(--know-soft);
-  color: var(--know);
-}
-.cf-hint strong {
-  color: var(--ink);
-  font-weight: 600;
-}
-.panel {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-}
-.row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 16px;
   color: var(--ink-2);
 }
-.row + .row {
-  border-top: 1px solid var(--line);
-}
-.row-text {
+.row-status {
   display: flex;
-  flex: 1;
   flex-direction: column;
-  gap: 6px;
-  min-width: 0;
+  gap: 2px;
 }
-.row-title {
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 600;
+/* Dimmed like a disabled button while the dialog works, but still focusable, so focus stays where it was. */
+.button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
 }
-.row-note {
-  font-size: 12px;
+.button-primary[aria-disabled='true']:hover {
+  background: var(--ink);
 }
-.problem {
-  color: var(--danger);
-  font-size: 12px;
+.button[aria-disabled='true']:active {
+  transform: none;
 }
 .bar {
   position: relative;
-  height: 6px;
+  display: block;
+  height: 4px;
+  margin: 6px 0 4px;
   overflow: hidden;
   border-radius: 999px;
   background: var(--line);
@@ -176,9 +202,9 @@ const calendars = computed<{ text: string; button: string | null }>(() => {
 .fill {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 30%;
+  width: 38%;
   border-radius: 999px;
-  background: var(--focus);
+  background: var(--ink);
   animation: indeterminate 1.4s var(--ease-out) infinite;
 }
 .fill.full {
@@ -190,7 +216,7 @@ const calendars = computed<{ text: string; button: string | null }>(() => {
     transform: translateX(-100%);
   }
   to {
-    transform: translateX(340%);
+    transform: translateX(270%);
   }
 }
 @media (prefers-reduced-motion: reduce) {
