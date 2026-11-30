@@ -459,7 +459,7 @@ describe('connecting a mail account', () => {
         smtp: { host: 'smtp.mail.me.com', port: 587, security: 'starttls' },
       })
       expect(dialog(wrapper).get('h1').text()).toBe('Connect iCloud Mail with an app password')
-      expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Apple did not accept this password. Check that you copied all of it, or make a new one and paste that.')
+      expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Apple did not accept this password. Check that you copied all of it, or make a new one.')
       expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/mail-accounts')).toBe(false)
     })
   })
