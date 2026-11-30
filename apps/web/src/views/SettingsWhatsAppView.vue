@@ -439,26 +439,14 @@ function takeBackIn(jid: string): Promise<boolean | undefined> {
   return pressOn(`take-back:${jid}`, () => chats.takeBackIn(jid))
 }
 
-/**
- * The connect dialog leaves: its flow ends (the store's cancel), and with it the words of a question about an unknown
- * number it left open (the flow's error). That question is closed too: nothing was done again, and no question shows
- * without its title. A change of the place it stopped can be asked again from Messages.
- */
-async function leaveConnect(): Promise<void> {
-  await wa.cancel()
-  if (wa.askNumber !== null && wa.error === null) {
-    wa.askNumber = null
-  }
-}
-
 async function closeConnect(): Promise<void> {
-  await leaveConnect()
+  await wa.cancel()
   await router.push({ name: 'settings-whatsapp' })
 }
 
 /** Done after connecting: the chats are what the user came for. */
 async function connectDone(): Promise<void> {
-  await leaveConnect()
+  await wa.cancel()
   await router.push({ name: wa.connected ? 'whatsapp' : 'settings-whatsapp' })
 }
 

@@ -1382,6 +1382,37 @@ describe('the WhatsApp relay store in "All my devices"', () => {
         expect(server.callsOf('connect')).toHaveLength(1)
       })
 
+      it('closes the question about an unknown number with its words, so it never stays without them', async () => {
+        await server.connect({ deviceId: OTHER_DEVICE, deviceName: 'Office iMac', address: null, displayName: null, includeGroups: true, notify: false })
+        await server.deliver(store)
+        const wa = await signedIn(connectedConfig())
+        await mail.syncNow()
+        shell.emit(LINKED)
+        await pass()
+        expect(await wa.useThisMac()).toBe(false)
+        expect(wa.error).toBe(UNKNOWN_NUMBER)
+        expect(wa.askNumber).toBe('take-over')
+
+        // The connect dialog closes (Close, or Done) on this connected Mac: its flow ends, and the question goes with it.
+        const calls = shell.calls.length
+        expect(await wa.cancel()).toBe(true)
+        expect(shell.calls.slice(calls)).toEqual([])
+        expect(wa.error).toBeNull()
+        expect(wa.askNumber).toBeNull()
+        expect(wa.connected).toBe(true)
+
+        // Asked again, and the account goes on another device meanwhile: WhatsApp is disconnected here, nothing is asked.
+        expect(await wa.useThisMac()).toBe(false)
+        expect(wa.askNumber).toBe('take-over')
+        server.removeElsewhere()
+        await mail.syncNow()
+        await pass()
+        expect(wa.connected).toBe(false)
+        expect(wa.notice).toBe(REMOVED_ELSEWHERE)
+        expect(wa.error).toBeNull()
+        expect(wa.askNumber).toBeNull()
+      })
+
       it('says the server refusal of another number in plain words', async () => {
         await server.connect({ deviceId: OTHER_DEVICE, deviceName: 'Office iMac', address: NUMBER, displayName: null, includeGroups: true, notify: false })
         const wa = await localWith({})

@@ -1233,30 +1233,35 @@ describe('SettingsWhatsAppView', () => {
       expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
     })
 
-    it('closes a number question the connect dialog left when it closes, so no question shows without its title', async () => {
-      // The dialog's flow ends with the store's cancel, which clears the flow's error: the question's words.
-      const cancel = vi.spyOn(wa, 'cancel').mockImplementation(async () => {
-        wa.error = null
-        wa.riskAccepted = false
-        return true
-      })
-      await router.push('/settings/whatsapp/connect')
+    it('closes a number question the connect dialog left when it closes or is done, so no question shows without its title', async () => {
+      router.addRoute({ path: '/whatsapp', name: 'whatsapp', component: { template: '<p>Chats</p>' } })
+      // The dialog's flow ends with the store's own cancel, which clears the flow's error: the question's words. On this
+      // connected, linked Mac it stops and starts nothing.
+      const cancel = vi.spyOn(wa, 'cancel')
       const wrapper = open()
-      await flushPromises()
-      // A change of the place in the dialog stopped at the number question.
-      wa.error = NUMBER_QUESTION
-      wa.askNumber = 'mode'
-      await flushPromises()
-      expect(wrapper.get('dialog [aria-labelledby="wa-number-title"]').text()).toContain(NUMBER_QUESTION)
+      // Close leads back to Settings, Done (the linked step's button) to the chats.
+      for (const [leave, to] of [
+        ['button[aria-label="Close"]', 'settings-whatsapp'],
+        ['.footer button', 'whatsapp'],
+      ] as const) {
+        await router.push('/settings/whatsapp/connect')
+        await flushPromises()
+        // A change of the place in the dialog stopped at the number question.
+        wa.error = NUMBER_QUESTION
+        wa.askNumber = 'mode'
+        await flushPromises()
+        expect(wrapper.get('dialog [aria-labelledby="wa-number-title"]').text()).toContain(NUMBER_QUESTION)
 
-      await wrapper.get('dialog button[aria-label="Close"]').trigger('click')
-      await flushPromises()
-      expect(cancel).toHaveBeenCalled()
-      expect(router.currentRoute.value.name).toBe('settings-whatsapp')
-      expect(wrapper.find('dialog').exists()).toBe(false)
-      expect(wa.askNumber).toBeNull()
-      expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
-      expect(wrapper.findAll('[role="alertdialog"]').filter((question) => question.text().trim() === '')).toEqual([])
+        await wrapper.get(`dialog ${leave}`).trigger('click')
+        await flushPromises()
+        expect(router.currentRoute.value.name).toBe(to)
+        expect(wrapper.find('dialog').exists()).toBe(false)
+        expect(wa.askNumber).toBeNull()
+        expect(wa.error).toBeNull()
+        expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
+        expect(wrapper.findAll('[role="alertdialog"]').filter((question) => question.text().trim() === '')).toEqual([])
+      }
+      expect(cancel).toHaveBeenCalledTimes(2)
     })
 
     it('closes the question about group chats once Relay from this Mac took over, the focus on the relay row', async () => {

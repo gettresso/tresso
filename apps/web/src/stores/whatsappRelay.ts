@@ -625,12 +625,14 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
     }
   }
 
+  /** The connect flow starts over. A question about an unknown number goes with its words (`error`), never without. */
   function resetFlow(): void {
     identity.value = null
     riskAccepted.value = false
     linkedHere.value = null
     bridgeStarted.value = false
     error.value = null
+    askNumber.value = null
   }
 
   function resetImport(): void {
@@ -2585,9 +2587,11 @@ export const useWhatsAppRelayStore = defineStore('whatsappRelay', () => {
     })
   }
 
+  /** The connect flow ends, the connection stays. A question about an unknown number goes with its words (`error`). */
   function resetFlowKeepingConnection(): void {
     riskAccepted.value = false
     error.value = null
+    askNumber.value = null
   }
 
   /**
