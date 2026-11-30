@@ -213,7 +213,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcut))
 }
 .tool:disabled,
 .link:disabled {
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 .clear {

@@ -340,7 +340,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
   background: var(--do);
 }
 .switch:disabled {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 .knob {
@@ -423,11 +423,22 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
   background: var(--selected);
 }
 .item[aria-disabled='true'] {
-  color: var(--ink-3);
   cursor: default;
 }
-.item.danger:not([aria-disabled='true']) {
+/*
+ * An app that cannot make the link here, or every choice of a kept Teams meeting: its check and name take the one dim
+ * value. The line under them (why, and what to do first) and the focus tint stay at full strength.
+ */
+.item[aria-disabled='true'] .mark,
+.item[aria-disabled='true'] .label {
+  opacity: 0.4;
+}
+.item.danger {
   color: var(--danger);
+}
+/* Remove meeting link dims as a whole: its reason is the kept sentence above the choices. */
+.item.danger[aria-disabled='true'] {
+  opacity: 0.4;
 }
 .mark {
   flex: none;
@@ -456,9 +467,6 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
 .via {
   color: var(--ink-2);
   font-size: 12px;
-}
-.item[aria-disabled='true'] .via {
-  color: var(--ink-3);
 }
 hr {
   width: 100%;

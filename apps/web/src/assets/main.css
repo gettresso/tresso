@@ -366,8 +366,9 @@ button {
   color: var(--danger);
   border: 1px solid currentcolor;
 }
+/* Unavailable, disabled, busy or locked: every control is drawn at this one dim value (Building blocks rule 7). */
 .button:disabled {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 
