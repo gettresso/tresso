@@ -336,8 +336,8 @@ onUnmounted(() => {
         </svg>
         <span>{{ progressText }}</span>
       </p>
-      <div role="radiogroup" aria-labelledby="wa-place" class="places">
-        <span id="wa-place" class="strong">Where your WhatsApp messages live</span>
+      <div role="radiogroup" aria-labelledby="wa-place-title" class="places">
+        <span id="wa-place-title" class="strong">Where your WhatsApp messages live</span>
         <button
           v-for="option in PLACES"
           :key="option.id"

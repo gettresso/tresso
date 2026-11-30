@@ -150,7 +150,10 @@ async function submit(): Promise<void> {
         <span>{{ PASTE.nothingConnected }}</span>
       </span>
       <RouterLink :to="{ name: 'settings-accounts' }" class="cancel">{{ PASTE.cancel }}</RouterLink>
-      <button v-if="canContinue" type="button" class="primary" :disabled="busy" @click="submit">{{ continueLabel(read, made !== null && made.text === text ? made.leftOut.length : 0) }}</button>
+      <!-- While the list is made Continue keeps its focus: busy and locked, a second press does nothing. -->
+      <button v-if="canContinue" type="button" class="primary" :aria-disabled="busy ? 'true' : undefined" :aria-busy="busy ? 'true' : undefined" @click="submit">
+        {{ continueLabel(read, made !== null && made.text === text ? made.leftOut.length : 0) }}
+      </button>
       <button v-else type="button" class="primary" disabled aria-disabled="true">{{ PASTE.continue }}</button>
     </section>
   </div>
@@ -382,11 +385,11 @@ h3 {
   font: 600 14px var(--font-ui);
   cursor: pointer;
 }
-.primary:hover:not(:disabled) {
+.primary:hover:not([aria-disabled='true']) {
   background: color-mix(in srgb, var(--ink) 86%, var(--paper));
 }
 /* Nothing to add yet, or the list is being made: the button as it is, at the one dim value of an unavailable control. */
-.primary:disabled {
+.primary[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
 }

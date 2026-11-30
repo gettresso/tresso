@@ -127,7 +127,8 @@ const emit = defineEmits<{ retry: []; cancel: []; download: []; open: []; openUn
 }
 .meta {
   align-self: flex-end;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 16px;
   color: var(--bubble-meta);
 }
 .meta.waiting {
@@ -152,10 +153,11 @@ button.meta:focus-visible {
   outline-offset: 2px;
 }
 /*
- * While the chat is busy the failed reply's meta cannot retry, but it is not dimmed: its words are the reply's state
- * ("Not sent"), which must stay readable, and it has no icon to dim. Try again under the bubble is the dimmed control.
+ * While the chat is busy (a retry or a delete runs) the failed reply's meta cannot retry: dimmed to the one value of an
+ * unavailable control, as Try again under the bubble, so "click to retry" does not look clickable for that moment.
  */
 button.meta:disabled {
+  opacity: 0.4;
   cursor: default;
 }
 .under {

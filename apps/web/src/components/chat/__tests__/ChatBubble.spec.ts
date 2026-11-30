@@ -31,25 +31,31 @@ function rule(selector: string): string {
 }
 
 describe('ChatBubble', () => {
-  it('keeps the state of a failed reply readable while the chat is busy: its meta refuses a retry but does not dim', async () => {
+  it('dims the meta of a failed reply while the chat is busy, as Try again, and keeps the reason under it', async () => {
     const bubble = mount(ChatBubble, { props: { bubble: FAILED, busy: false } })
     expect(bubble.get('button.meta').attributes('disabled')).toBeUndefined()
     await bubble.get('button.meta').trigger('click')
     expect(bubble.emitted('retry')).toHaveLength(1)
 
+    // A retry or a delete runs: "click to retry" cannot retry now, and does not look as if it could.
     await bubble.setProps({ busy: true })
     const meta = bubble.get('button.meta')
     expect(meta.attributes('disabled')).toBeDefined()
     expect(meta.text()).toBe('Not sent, click to retry')
     await meta.trigger('click')
     expect(bubble.emitted('retry')).toHaveLength(1)
-    // Its words are the reply's state, so nothing about it dims; only the pointer stops saying it can be pressed.
-    expect(rule('button.meta:disabled')).toMatch(/^\s*cursor: default;\s*$/)
-    // Try again and Delete under the bubble are the controls that dim (the global .button:disabled), with the reason.
+    expect(rule('button.meta:disabled')).toMatch(/^\s*opacity: 0\.4;\s*cursor: default;\s*$/)
+    // Try again and Delete under the bubble dim too (the global .button:disabled); the reason beside them does not.
     expect(bubble.findAll('.under button').map((button) => [button.text(), button.classes('button'), button.attributes('disabled')])).toEqual([
       ['Try again', true, ''],
       ['Delete', true, ''],
     ])
     expect(bubble.get('.why').text()).toBe('WhatsApp refused the message.')
+    expect(rule('.why')).not.toMatch(/opacity/)
+  })
+
+  it('writes the meta at 12 px, the smallest size of meta text', () => {
+    expect(rule('.meta')).toMatch(/font-size: 12px;/)
+    expect(rule('.meta')).toMatch(/line-height: 16px;/)
   })
 })

@@ -62,6 +62,8 @@ class FakeApi {
   /** Holds back the next server check until the test settles it. */
   heldCheck: ReturnType<typeof later<void>> | null = null
   heldLookup: ReturnType<typeof later<void>> | null = null
+  /** Holds back the making of a list until the test settles it. */
+  heldCreate: ReturnType<typeof later<void>> | null = null
   leftOut: MailAccountImport['leftOut'] = []
   signIns = 0
   started: Record<string, string> = {}
@@ -146,6 +148,7 @@ class FakeApi {
       return Response.json(this.list())
     }
     if (path === '/api/v1/mail-account-imports' && method === 'POST') {
+      if (this.heldCreate !== null) await this.heldCreate.promise
       this.setList((body!.entries as { address: string }[]).map((entry, index) => ({ id: `n${index}`, address: entry.address })))
       return Response.json(this.list(), { status: 201 })
     }
@@ -428,6 +431,32 @@ describe('Add several accounts', () => {
 
       const calls = api.requests.filter((request) => request.path.startsWith('/api/v1/mail-account-imports') && request.method !== 'GET').map((request) => `${request.method} ${request.path}`)
       expect(calls).toEqual(['POST /api/v1/mail-account-imports', `DELETE /api/v1/mail-account-imports/${LIST_ID}`])
+    })
+
+    it('keeps the focus on Continue while the list is made: busy and locked, and a second press makes nothing', async () => {
+      const held = later<void>()
+      api.heldCreate = held
+      const wrapper = await mountAt('/settings/accounts/import')
+      await wrapper.get('textarea').setValue('info@company.example\nsales@company.example')
+      const go = button(wrapper, 'Continue with 2 addresses')
+      ;(go.element as HTMLButtonElement).focus()
+      await go.trigger('click')
+      await flushPromises()
+
+      // The ink button as it is, dimmed, never disabled: the focus stays on it.
+      expect(go.attributes('aria-disabled')).toBe('true')
+      expect(go.attributes('aria-busy')).toBe('true')
+      expect(go.attributes('disabled')).toBeUndefined()
+      expect(go.classes()).toEqual(['primary'])
+      expect(document.activeElement).toBe(go.element)
+      const made = () => api.requests.filter((request) => request.path === '/api/v1/mail-account-imports' && request.method === 'POST')
+      await go.trigger('click')
+      expect(made()).toHaveLength(1)
+
+      held.settle()
+      await settle()
+      expect(made()).toHaveLength(1)
+      expect(wrapper.router.currentRoute.value.params.importId).toBe(LIST_ID)
     })
 
     it('opens the new list even when the old one cannot be deleted', async () => {
