@@ -1,5 +1,6 @@
-import { computed, onScopeDispose, ref, toValue, type ComputedRef, type MaybeRefOrGetter, type Ref } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { computed, onScopeDispose, ref, toValue, watch, type ComputedRef, type MaybeRefOrGetter, type Ref } from 'vue'
+import { isNavigationFailure, NavigationFailureType, onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
+import { isDesktop } from '@/platform/desktop'
 
 /** What DiscardQuestion says: `v-bind="question"` passes it on as its props. */
 export interface DiscardQuestionText {
@@ -40,31 +41,66 @@ export interface DiscardGuard {
 
 /**
  * Unsaved edits are never thrown away silently. A settings page with a Save calls this once in its setup and shows
- * DiscardQuestion while `asking`: leaving the page (any in-app navigation, also to the same page for another item)
- * waits for the user's answer, and is cancelled on "Keep editing". Switching to another item inside the page asks
- * first with `if (await confirmLeave()) ...`.
+ * DiscardQuestion while `asking`: leaving the page (any in-app navigation, also to the same page for another item, and
+ * Back) waits for the user's answer, and is cancelled on "Keep editing". Switching to another item inside the page asks
+ * first with `if (await confirmLeave()) ...`. A change of only the query or the hash does not ask. When the form stops
+ * holding changes while the question is open (the user pressed Save, which the question does not cover), the question
+ * closes and whatever waited on it goes ahead.
  *
  * After a save or delete the page leaves with `withoutAsking(() => router.push(...))`: the form may still count as
  * changed until it is filled again, and this does not depend on the page resetting it first.
  *
- * Closing the tab or window is not asked about: no view of the app does that (no `beforeunload`), and the question
- * there would be the browser's own, not this one.
+ * After "Discard changes" for a navigation, that navigation is not asked about again when a later guard sends it
+ * elsewhere (such as the sign-in redirect); the pass ends with the navigation, also when it fails or is stopped.
+ *
+ * Notes for a page that adopts it:
+ * - Call it in the routed page itself or a component inside it, never in a layout around several pages: the router
+ *   asks a route's own components before it leaves.
+ * - A page that owns child routes is asked on every change of child, since its path changes.
+ * - When the edited item disappears (deleted on another device) while the page stays, call `keep()` so an open question
+ *   closes and nothing goes ahead on it; when the page leaves for that reason, leave with `withoutAsking`.
+ *
+ * Closing the tab or reloading in a browser asks the browser's own question while the form holds changes (a
+ * `beforeunload` handler, present only then, so the back-forward cache keeps working otherwise). The desktop app gets
+ * none: closing its window only hides it, and a web view's unload question is not reliable. Quitting the desktop app,
+ * or the restart of an update, still loses unsaved settings.
  */
 export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
+  const router = useRouter()
   const asking = ref(false)
   let pending: Promise<boolean> | null = null
   let answer: ((value: boolean) => void) | null = null
   let navigatingOnPurpose = 0
+  /** The question was asked for a navigation (not only for a switch inside the page). */
+  let forNavigation = false
+  /** Ends the pass after "Discard changes" for a navigation, once that navigation is over; null while none is on. */
+  let endPass: (() => void) | null = null
 
   const question = computed<DiscardQuestionText>(() => ({
     name: toValue(options.name)?.trim() || null,
     title: toValue(options.title)?.trim() || null,
   }))
 
+  function passUntilNavigationEnds(): void {
+    if (endPass !== null) return
+    const stopAfter = router.afterEach((_to, _from, failure) => {
+      // A navigation that a newer one replaced: the newer one is the one the user discarded for, and it ends later.
+      if (!isNavigationFailure(failure, NavigationFailureType.cancelled)) endPass?.()
+    })
+    const stopError = router.onError(() => endPass?.())
+    endPass = () => {
+      endPass = null
+      stopAfter()
+      stopError()
+    }
+  }
+
   function settle(value: boolean): void {
     const resolve = answer
+    if (value && forNavigation && resolve !== null) passUntilNavigationEnds()
     answer = null
     pending = null
+    forNavigation = false
     asking.value = false
     resolve?.(value)
   }
@@ -90,13 +126,39 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
 
   // A navigation waits for the answer; a second one while the question is open gets the same answer, and the router
   // goes on with the latest of them only.
-  const guard = (): true | Promise<boolean> => (navigatingOnPurpose > 0 ? true : confirmLeave())
+  function guard(): true | Promise<boolean> {
+    if (navigatingOnPurpose > 0 || endPass !== null) return true
+    const leaving = confirmLeave()
+    if (pending !== null) forNavigation = true
+    return leaving
+  }
   onBeforeRouteLeave(guard)
   // The same page for another item (another id in the address) keeps this component: that is a leave too.
   onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : guard()))
 
+  function holdUnload(event: BeforeUnloadEvent): void {
+    event.preventDefault()
+    // Older browsers show their question only when this is set.
+    event.returnValue = ''
+  }
+
+  watch(
+    () => Boolean(toValue(options.dirty)),
+    (dirty) => {
+      if (!dirty && pending !== null) settle(true)
+      if (isDesktop) return
+      if (dirty) window.addEventListener('beforeunload', holdUnload)
+      else window.removeEventListener('beforeunload', holdUnload)
+    },
+    { immediate: true },
+  )
+
   // The page went away while asking (signed out): nothing waits on the question any more.
-  onScopeDispose(() => settle(false))
+  onScopeDispose(() => {
+    settle(false)
+    endPass?.()
+    window.removeEventListener('beforeunload', holdUnload)
+  })
 
   return { asking, question, confirmLeave, discard: () => settle(true), keep: () => settle(false), withoutAsking }
 }

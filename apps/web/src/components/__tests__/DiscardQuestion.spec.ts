@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
+import { h, nextTick, ref } from 'vue'
 import DiscardQuestion from '../DiscardQuestion.vue'
 
 describe('DiscardQuestion', () => {
@@ -88,5 +89,44 @@ describe('DiscardQuestion', () => {
     // The last element before the question that can take the focus; a hidden one cannot.
     await view.get('.button-quiet').trigger('click')
     expect(document.activeElement).toBe(save)
+  })
+
+  it('passes over elements the user cannot reach when it gives the focus back', async () => {
+    const save = add('button', 'Save')
+    const gone = add('button', 'Display none')
+    gone.style.display = 'none'
+    const wrapperOfGone = add('div', '')
+    wrapperOfGone.style.display = 'none'
+    wrapperOfGone.append(document.createElement('input'))
+    add('button', 'Invisible').style.visibility = 'hidden'
+    add('button', 'Disabled').disabled = true
+    const inert = add('div', '')
+    inert.setAttribute('inert', '')
+    inert.append(document.createElement('textarea'))
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    const view = open()
+    await view.get('.button-quiet').trigger('click')
+    expect(document.activeElement).toBe(save)
+  })
+
+  it('does not give the focus back to an opener that is hidden by now', async () => {
+    const save = add('button', 'Save')
+    const opener = add('button', 'Other item')
+    opener.focus()
+    const view = open()
+    opener.style.display = 'none'
+    await view.get('.button-quiet').trigger('click')
+    expect(document.activeElement).toBe(save)
+  })
+
+  it('gives the focus back when it closes another way while it has the focus', async () => {
+    const opener = add('button', 'Other item')
+    opener.focus()
+    const shown = ref(true)
+    wrapper = mount({ render: () => (shown.value ? h(DiscardQuestion) : null) }, { attachTo: document.body })
+    expect(wrapper.element.contains(document.activeElement)).toBe(true)
+    shown.value = false
+    await nextTick()
+    expect(document.activeElement).toBe(opener)
   })
 })

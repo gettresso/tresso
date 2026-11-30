@@ -1,9 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import DiscardQuestion from '../DiscardQuestion.vue'
 import { useDiscardGuard, type DiscardGuard } from '../useDiscardGuard'
+
+const platform = vi.hoisted(() => ({ desktop: false }))
+vi.mock('@/platform/desktop', () => ({
+  get isDesktop() {
+    return platform.desktop
+  },
+}))
 
 /** A settings page with a form, as the pages adopt the guard: the question shows under the form while asking. */
 const dirty = ref(false)
@@ -28,14 +35,24 @@ describe('useDiscardGuard', () => {
   beforeEach(async () => {
     dirty.value = false
     name.value = 'Work'
+    platform.desktop = false
     router = createRouter({
       history: createMemoryHistory(),
       routes: [
         { path: '/settings/page/:id', component: Page },
         { path: '/elsewhere', component: { render: () => h('p', 'Elsewhere') } },
         { path: '/other', component: { render: () => h('p', 'Other') } },
+        { path: '/guarded', component: { render: () => h('p', 'Guarded') } },
       ],
     })
+    // A later guard of the app: the sign-in redirect, a page that refuses, one that breaks.
+    router.beforeEach((to) => {
+      if (to.path === '/guarded') return '/elsewhere'
+      if (to.query.refuse !== undefined) return false
+      if (to.query.break !== undefined) throw new Error('Broken guard')
+      return true
+    })
+    await router.push('/other')
     await router.push('/settings/page/1')
     wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
     await flushPromises()
@@ -148,5 +165,169 @@ describe('useDiscardGuard', () => {
     expect(guard.question.value).toEqual({ name: null, title: null })
     expect(question().find('strong').text()).toBe('Discard your changes?')
     guard.keep()
+  })
+
+  /** Makes the form dirty, starts a navigation away, and checks that it asks (and is still on the page). */
+  async function leaveAsking(to: string): Promise<{ leaving: Promise<unknown> }> {
+    dirty.value = true
+    const leaving = router.push(to)
+    await flushPromises()
+    expect(question().exists()).toBe(true)
+    // Wrapped: an async function would otherwise wait for the navigation itself.
+    return { leaving }
+  }
+
+  it('does not ask again when a later guard sends the discarded navigation elsewhere', async () => {
+    const { leaving } = await leaveAsking('/guarded')
+    await question().find('.button-danger').trigger('click')
+    await leaving
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/elsewhere')
+
+    // The pass ended with that navigation: the next leave asks again.
+    await router.push('/settings/page/1')
+    await flushPromises()
+    const { leaving: again } = await leaveAsking('/other')
+    guard.keep()
+    await again
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('ends the pass when a later guard stops the navigation', async () => {
+    const { leaving } = await leaveAsking('/other?refuse')
+    await question().find('.button-danger').trigger('click')
+    await leaving
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+
+    const { leaving: again } = await leaveAsking('/elsewhere')
+    guard.keep()
+    await again
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('ends the pass when a later guard fails', async () => {
+    const { leaving } = await leaveAsking('/other?break')
+    await question().find('.button-danger').trigger('click')
+    await expect(leaving).rejects.toThrow('Broken guard')
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+
+    const { leaving: again } = await leaveAsking('/elsewhere')
+    guard.keep()
+    await again
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('does not let a navigation pass after "Discard changes" for a switch inside the page', async () => {
+    dirty.value = true
+    const answer = guard.confirmLeave()
+    await nextTick()
+    await question().find('.button-danger').trigger('click')
+    await expect(answer).resolves.toBe(true)
+
+    const { leaving } = await leaveAsking('/elsewhere')
+    guard.keep()
+    await leaving
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('closes the question and goes ahead once the form holds no changes any more (the user saved)', async () => {
+    const { leaving } = await leaveAsking('/elsewhere')
+    dirty.value = false
+    await leaving
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/elsewhere')
+    expect(guard.asking.value).toBe(false)
+  })
+
+  it('does not ask for a change of only the query or the hash', async () => {
+    dirty.value = true
+    await router.push('/settings/page/1?tab=more')
+    expect(router.currentRoute.value.fullPath).toBe('/settings/page/1?tab=more')
+    await router.push('/settings/page/1?tab=more#signature')
+    expect(router.currentRoute.value.hash).toBe('#signature')
+    expect(guard.asking.value).toBe(false)
+  })
+
+  it('answers "Keep editing" when the page goes away while asking', async () => {
+    dirty.value = true
+    const answer = guard.confirmLeave()
+    wrapper!.unmount()
+    wrapper = null
+    await expect(answer).resolves.toBe(false)
+  })
+
+  it('asks again after a navigation without asking that failed', async () => {
+    dirty.value = true
+    await expect(
+      guard.withoutAsking(() => {
+        throw new Error('Thrown')
+      }),
+    ).rejects.toThrow('Thrown')
+    await expect(guard.withoutAsking(() => Promise.reject(new Error('Rejected')))).rejects.toThrow('Rejected')
+
+    const { leaving } = await leaveAsking('/elsewhere')
+    guard.keep()
+    await leaving
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('asks before Back, and stays on "Keep editing"', async () => {
+    dirty.value = true
+    router.back()
+    await vi.waitFor(() => expect(question().exists()).toBe(true))
+    await question().find('.button-quiet').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/settings/page/1')
+  })
+
+  it('goes Back on "Discard changes"', async () => {
+    dirty.value = true
+    router.back()
+    await vi.waitFor(() => expect(question().exists()).toBe(true))
+    await question().find('.button-danger').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/other'))
+  })
+
+  describe('closing the tab in a browser', () => {
+    function unload(): Event {
+      const event = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(event)
+      return event
+    }
+
+    it('asks the browser to hold the page only while the form holds changes', async () => {
+      expect(unload().defaultPrevented).toBe(false)
+      dirty.value = true
+      await nextTick()
+      expect(unload().defaultPrevented).toBe(true)
+      dirty.value = false
+      await nextTick()
+      expect(unload().defaultPrevented).toBe(false)
+    })
+
+    it('is not registered at all without changes, and goes with the page', async () => {
+      wrapper!.unmount()
+      const add = vi.spyOn(window, 'addEventListener')
+      wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
+      await flushPromises()
+      expect(add.mock.calls.filter(([type]) => type === 'beforeunload')).toEqual([])
+      add.mockRestore()
+
+      dirty.value = true
+      await nextTick()
+      wrapper.unmount()
+      wrapper = null
+      expect(unload().defaultPrevented).toBe(false)
+    })
+
+    it('does nothing in the desktop app', async () => {
+      platform.desktop = true
+      wrapper!.unmount()
+      wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
+      await flushPromises()
+      dirty.value = true
+      await nextTick()
+      expect(unload().defaultPrevented).toBe(false)
+    })
   })
 })
