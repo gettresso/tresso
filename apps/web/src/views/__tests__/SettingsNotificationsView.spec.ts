@@ -297,6 +297,19 @@ describe('SettingsNotificationsView', () => {
     expect(text).not.toContain('Request to')
   })
 
+  it('says the plain sentence, not the status text, when the server crashed', async () => {
+    const wrapper = await mountPage()
+    await settle()
+
+    // A server error as production answers it: API Platform puts the status text in the detail.
+    refusePatch = new Response(JSON.stringify({ type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }), { status: 500, headers: { 'Content-Type': 'application/problem+json' } })
+    await switchFor(wrapper, 'Email').trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    expect(wrapper.get('.attention').text()).toBe('Your changes were not saved. Check your connection and save again.')
+  })
+
   it('says a failed save plainly and keeps the unsaved choice ready to save again', async () => {
     const wrapper = await mountPage()
     await settle()

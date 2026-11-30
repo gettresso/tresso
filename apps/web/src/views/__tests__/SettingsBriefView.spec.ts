@@ -30,7 +30,7 @@ describe('SettingsBriefView', () => {
   const requests: { method: string; body: unknown }[] = []
   /** How the next request answers: as the server would, failed, or not yet. */
   let failGet: boolean
-  let failPut: 'down' | 'network' | 'enabled' | null
+  let failPut: 'down' | 'crash' | 'network' | 'enabled' | null
   let holdGet: ((response: Response) => void) | null
   let holdPut: ((response: Response) => void) | null
   let wrapper: VueWrapper | null = null
@@ -58,7 +58,11 @@ describe('SettingsBriefView', () => {
           })
         }
         if (failPut === 'down') {
-          return new Response(JSON.stringify({ detail: 'The brief service is down for maintenance.' }), { status: 503 })
+          return new Response(JSON.stringify({ detail: 'The daily brief cannot be changed right now.' }), { status: 409 })
+        }
+        if (failPut === 'crash') {
+          // A server error as production answers it: API Platform puts the status text in the detail.
+          return new Response(JSON.stringify({ type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }), { status: 500, headers: { 'Content-Type': 'application/problem+json' } })
         }
         if (failPut === 'network') {
           throw new TypeError('Failed to fetch')
@@ -281,9 +285,20 @@ describe('SettingsBriefView', () => {
     await settle()
 
     expect(view.findAll('.attention')).toHaveLength(1)
-    expect(view.get('.attention').text()).toBe('Your changes were not saved. The brief service is down for maintenance.')
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. The daily brief cannot be changed right now.')
     expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBeUndefined()
     expect(view.get('.result').text()).toBe('')
+  })
+
+  it('says the plain sentence, not the status text, when the server crashed', async () => {
+    const view = await mountView()
+    failPut = 'crash'
+
+    await view.get('#brief-channel-desktop').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. Check your connection and save again.')
   })
 
   it('asks to check the connection when the save never reached the server', async () => {

@@ -72,6 +72,25 @@ describe('serverSaid', () => {
     expect(serverSaid(await ApiError.fromResponse('/accounts', jsonResponse(422, { detail: 'The password is wrong.' })))).toBe('The password is wrong.')
   })
 
+  it('returns the words of every 4xx answer', async () => {
+    for (const status of [400, 403, 404, 409, 422, 429, 499]) {
+      expect(serverSaid(await ApiError.fromResponse('/accounts', jsonResponse(status, { detail: 'Too many connection checks.' })))).toBe('Too many connection checks.')
+    }
+  })
+
+  it('returns null for a server crash as production answers it, so the caller says its own sentence', async () => {
+    const error = await ApiError.fromResponse('/accounts', jsonResponse(500, { type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }))
+
+    expect(error.serverMessage).toBe('Internal Server Error')
+    expect(serverSaid(error)).toBeNull()
+  })
+
+  it('returns null for any answer of 500 or above, even one with a detail', async () => {
+    expect(serverSaid(await ApiError.fromResponse('/accounts', jsonResponse(503, { title: 'Service Unavailable', detail: 'Planning is paused for maintenance.' })))).toBeNull()
+    expect(serverSaid(await ApiError.fromResponse('/accounts', jsonResponse(502, { detail: 'Bad gateway' })))).toBeNull()
+    expect(serverSaid(new ApiError(500, 'Boom.', {}, null, null, 'Boom.'))).toBeNull()
+  })
+
   it('returns null for an ApiError the server gave no words for', async () => {
     expect(serverSaid(await ApiError.fromResponse('/accounts', jsonResponse(500, {})))).toBeNull()
   })

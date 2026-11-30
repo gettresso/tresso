@@ -50,9 +50,16 @@ function nonEmpty(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null
 }
 
-/** What the server itself said about a failed request, or null when it said nothing (or the failure never reached it). */
+/**
+ * What the server itself said about a failed request, or null when it said nothing (or the failure never reached it).
+ *
+ * A server error (status 500 or above) counts as saying nothing: in production API Platform replaces the detail of
+ * every 5xx answer with the status text ("Internal Server Error", "Service Unavailable"), so passing it on would put
+ * that phrase in a sentence for people. Callers then fall back to their own plain sentence.
+ */
 export function serverSaid(error: unknown): string | null {
-  return error instanceof ApiError ? error.serverMessage : null
+  if (!(error instanceof ApiError) || error.status >= 500) return null
+  return error.serverMessage
 }
 
 export function errorMessage(error: unknown): string {
