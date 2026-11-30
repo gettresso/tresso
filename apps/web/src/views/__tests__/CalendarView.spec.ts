@@ -179,7 +179,8 @@ describe('a link to an event', () => {
     return { ...page(cursor), calendars: [calendarRow('work', null, { name: 'Work', isDefault: true })], calendarEvents: events }
   }
 
-  async function screenAt(path: string, events: ChangePage['calendarEvents']) {
+  /** `transitions`: the panels' real Transition instead of the stub test-utils puts in its place. */
+  async function screenAt(path: string, events: ChangePage['calendarEvents'], options: { transitions?: boolean } = {}) {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     const server: Server = { pages: [bringing(1, events)], down: false }
@@ -198,7 +199,7 @@ describe('a link to an event', () => {
     await router.push(path)
     await router.isReady()
     // Opened before the copy on this device is: the view waits for it.
-    const wrapper = mount(CalendarView, { global: { plugins: [router] }, attachTo: document.body })
+    const wrapper = mount(CalendarView, { global: { plugins: [router], stubs: options.transitions === true ? { transition: false } : {} }, attachTo: document.body })
     await useMailStore().start('calendar-link-user')
     await flushPromises()
     return { wrapper, router, server }
@@ -219,6 +220,47 @@ describe('a link to an event', () => {
     expect(router.currentRoute.value.params.date).toBe('2026-10-20')
     expect(router.currentRoute.value.query).toEqual({})
     await vi.waitFor(() => expect(document.activeElement).toBe(wrapper.get('.detail-panel #detail-title').element))
+  })
+
+  it('moves the focus to the panel a link opens while another panel leaves, with the real panel transition', async () => {
+    // The panels' real Transition (out-in), on frames this test lets pass: the open panel starts to leave, and the
+    // linked event's week is read before that leave could end. Vue takes the leaving panel away the moment the linked
+    // one enters, so the focus goes to the linked panel's heading and never into a panel on its way out.
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback))
+    vi.stubGlobal('cancelAnimationFrame', () => undefined)
+    const passFrames = () => {
+      for (let round = 0; round < 20 && frames.length > 0; round++) {
+        for (const callback of frames.splice(0)) callback(performance.now())
+      }
+    }
+    const focused: Element[] = []
+    const record = (event: FocusEvent) => focused.push(event.target as Element)
+    document.addEventListener('focusin', record)
+    try {
+      const planning = calendarEvent('planning', 'work', { summary: 'Planning', start: { dateTime: '2026-11-03T10:00:00', timeZone: AMS }, end: { dateTime: '2026-11-03T11:00:00', timeZone: AMS } })
+      const { wrapper, router } = await screenAt('/calendar/week/2026-10-19', [calendarEvent('review', 'work', { summary: 'Product review' }), planning], { transitions: true })
+      await vi.waitFor(() => wrapper.get('.block'))
+      await wrapper.get('.block').trigger('click')
+      await flushPromises()
+      passFrames()
+      expect(wrapper.get('.detail-panel #detail-title').text()).toBe('Product review')
+
+      await router.push('/calendar/week/2026-10-19?event=planning')
+      await vi.waitFor(() => expect(useCalendarStore().occurrences.map((occurrence) => occurrence.event.id)).toContain('planning'))
+      await flushPromises()
+      // Its frames held, the leave could not end; the panel that left is gone all the same, the linked one entering.
+      expect(wrapper.findAll('.detail-panel').map((panel) => [panel.get('#detail-title').text(), panel.classes('panel-enter-active')])).toEqual([['Planning', true]])
+
+      await vi.waitFor(() => {
+        passFrames()
+        expect(document.activeElement).toBe(wrapper.get('.detail-panel #detail-title').element)
+      })
+      expect(focused).toContain(document.activeElement)
+      expect(focused.filter((element) => element.closest('.panel-leave-active') !== null)).toEqual([])
+    } finally {
+      document.removeEventListener('focusin', record)
+    }
   })
 
   it('leaves the focus where it was when the user opens an event with a click', async () => {

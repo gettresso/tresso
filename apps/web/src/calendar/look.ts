@@ -109,6 +109,16 @@ export function occurrenceLabel(occurrence: Occurrence, zone: string, calendar: 
   return parts.join(', ')
 }
 
+/**
+ * The heading of the calendar's event panel, for the focus to go to (when a link opened the event): never that of a
+ * panel still leaving (the panel Transition), which would take the focus with it as it goes. Vue removes a leaving
+ * event panel the moment another one enters (the same component without a key of its own), so a leaving heading only
+ * meets a new one should that change; this keeps the focus right then too.
+ */
+export function eventPanelTitle(root: ParentNode = document): HTMLElement | null {
+  return root.querySelector<HTMLElement>('.detail-panel:not(.panel-leave-active) #detail-title')
+}
+
 /** Moves focus among the event blocks of a view with the arrow keys; true when it handled the key. */
 export function moveFocus(event: KeyboardEvent, container: HTMLElement | null): boolean {
   if (container === null || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
