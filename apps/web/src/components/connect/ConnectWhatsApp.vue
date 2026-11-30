@@ -113,6 +113,24 @@ const reading = computed(() => wa.importState !== 'done')
 const progressText = computed(() => (reading.value ? `Reading chats from the last ${IMPORT_DAYS} days…` : 'Chats read'))
 /** Done waits for an open question and for a change of the place under way. */
 const doneDisabled = computed(() => asking.value !== null || wa.busy === 'mode' || wa.busy === 'connect')
+/**
+ * The linked step's one button is Try again while the connect waits for it, and Done otherwise: one element, so the
+ * focus stays on it when a press of Try again turns it into Done. While the connect runs it is busy and locked
+ * (aria-disabled and aria-busy, a press does nothing); it is off only while a question is open or the place changes.
+ */
+const linkedButton = ref<HTMLButtonElement | null>(null)
+const connecting = computed(() => wa.busy === 'connect')
+
+function linkedPress(): void {
+  if (connectStuck.value) {
+    void connect()
+  } else if (wa.connected && !doneDisabled.value) {
+    emit('done')
+  }
+}
+
+/** The problem step's button while the start it asked for runs: busy and locked, so it keeps the focus. */
+const starting = computed(() => wa.busy === 'start')
 
 /** What the live region says: changes of step only, never a new code or a tick of the reading. */
 const announcement = computed(() => {
@@ -198,6 +216,50 @@ watch(view, async () => {
   await nextTick()
   dialog.value?.querySelector<HTMLElement>('h1')?.focus()
 })
+
+const numberQuestion = ref<HTMLElement | null>(null)
+const numberCancel = ref<HTMLButtonElement | null>(null)
+// The number question of a connect opens while the focus is on the linked step's button (Try again, or Done while the
+// connect ran), which waits for the answer now: the focus goes to the question's safe answer, as a question takes it.
+watch(
+  () => wa.askNumber === 'connect',
+  async (open) => {
+    if (!open || linkedButton.value === null || document.activeElement !== linkedButton.value) {
+      return
+    }
+    await nextTick()
+    numberCancel.value?.focus()
+  },
+)
+/** The step the number question stopped: the connect, or the change of the place. */
+const numberStep = ref<'connect' | 'mode' | null>(null)
+watch(
+  () => wa.askNumber,
+  (task) => {
+    if (task === 'connect' || task === 'mode') {
+      numberStep.value = task
+    }
+  },
+  { immediate: true },
+)
+// The number question goes once it is answered (Relay from this Mac starts its step again at once): the focus goes to
+// what carries that step on, never to the page. For the connect, the linked step's button (Done while it connects, Try
+// again after Cancel); for the place, the place being saved takes it itself (savePlace), or the saved place after
+// Cancel. The watcher runs before the dialog updates, while the focus is still in the question.
+watch(
+  () => wa.askNumber === 'connect' || wa.askNumber === 'mode',
+  async (shown, wasShown) => {
+    if (shown || !wasShown || numberQuestion.value?.contains(document.activeElement) !== true) {
+      return
+    }
+    await nextTick()
+    if (numberStep.value === 'connect') {
+      linkedButton.value?.focus()
+    } else if (savingPlace.value === null) {
+      placeButtons.value[place.value === 'all' ? 1 : 0]?.focus()
+    }
+  },
+)
 
 async function ask(kind: 'copy' | 'remove'): Promise<void> {
   askedFrom = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
@@ -385,18 +447,27 @@ onUnmounted(() => {
           <button ref="askAnswer" type="button" class="button button-quiet small" @click="answer(false)">Cancel</button>
         </div>
       </div>
-      <div v-if="wa.askNumber === 'connect' || wa.askNumber === 'mode'" class="ask" role="alertdialog" aria-labelledby="wa-number-title">
+      <div v-if="wa.askNumber === 'connect' || wa.askNumber === 'mode'" ref="numberQuestion" class="ask" role="alertdialog" aria-labelledby="wa-number-title">
         <span id="wa-number-title" class="strong">{{ wa.error }}</span>
         <div class="actions">
           <button type="button" class="button button-danger small" :disabled="wa.busy !== null" @click="relayAnyway">Relay from this Mac</button>
-          <button type="button" class="button button-quiet small" :disabled="wa.busy !== null" @click="wa.error = null; wa.askNumber = null">Cancel</button>
+          <button ref="numberCancel" type="button" class="button button-quiet small" :disabled="wa.busy !== null" @click="wa.error = null; wa.askNumber = null">Cancel</button>
         </div>
       </div>
       <p v-else-if="wa.error" class="error" role="alert">{{ wa.error }}</p>
       <p v-if="unlinksOnClose" class="quiet">Closing now unlinks this Mac from your phone again.</p>
       <div class="footer">
-        <button v-if="connectStuck" type="button" class="button button-primary big" @click="connect()">Try again</button>
-        <button v-else type="button" class="button button-primary big" :disabled="doneDisabled || !wa.connected" @click="emit('done')">Done</button>
+        <button
+          ref="linkedButton"
+          type="button"
+          class="button button-primary big"
+          :disabled="!connectStuck && !connecting && (doneDisabled || !wa.connected)"
+          :aria-disabled="connecting ? 'true' : undefined"
+          :aria-busy="connecting ? 'true' : undefined"
+          @click="linkedPress"
+        >
+          {{ connectStuck ? 'Try again' : 'Done' }}
+        </button>
       </div>
     </template>
 
@@ -411,7 +482,16 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="footer">
-        <button type="button" class="button button-primary big" :disabled="wa.busy !== null" @click="showCode">{{ problem.action }}</button>
+        <button
+          type="button"
+          class="button button-primary big"
+          :disabled="wa.busy !== null && !starting"
+          :aria-disabled="starting ? 'true' : undefined"
+          :aria-busy="starting ? 'true' : undefined"
+          @click="showCode"
+        >
+          {{ problem.action }}
+        </button>
       </div>
     </template>
 
@@ -679,6 +759,20 @@ h1 {
   height: 46px;
   padding: 0 24px;
   font-size: 15px;
+}
+/*
+ * The linked step's button while the connect runs, the problem step's while its start runs: busy and locked, so it
+ * keeps the focus, at the one dim value of an unavailable control, without a hover or a press of its own.
+ */
+.button[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.button-primary[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.button[aria-disabled='true']:active {
+  transform: none;
 }
 .spin {
   animation: wa-spin 0.9s linear infinite;

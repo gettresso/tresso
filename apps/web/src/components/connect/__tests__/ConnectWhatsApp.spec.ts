@@ -461,6 +461,145 @@ describe('ConnectWhatsApp', () => {
     wrapper.unmount()
   })
 
+  it('keeps the focus on Try again as it turns into Done while the connect runs', async () => {
+    starts()
+    let answers = 0
+    let finish!: (connected: boolean) => void
+    const connect = vi.spyOn(wa, 'connect').mockImplementation(() => {
+      answers++
+      if (answers === 1) {
+        // The connect by itself did not get through: Try again waits.
+        return Promise.resolve(false)
+      }
+      wa.busy = 'connect'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const button = primary(wrapper)
+    expect(button.text()).toBe('Try again')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
+    // The same button, now Done: busy and locked while the connect runs, and the focus stays on it.
+    expect(primary(wrapper).element).toBe(button.element)
+    expect(button.text()).toBe('Done')
+    expect([button.attributes('disabled'), button.attributes('aria-disabled'), button.attributes('aria-busy')]).toEqual([undefined, 'true', 'true'])
+    expect(document.activeElement).toBe(button.element)
+    await button.trigger('click')
+    expect(connect).toHaveBeenCalledTimes(2)
+    expect(wrapper.emitted('done')).toBeUndefined()
+
+    wa.config = config()
+    wa.busy = null
+    finish(true)
+    await flushPromises()
+    expect([button.attributes('disabled'), button.attributes('aria-disabled'), button.attributes('aria-busy')]).toEqual([undefined, undefined, undefined])
+    expect(document.activeElement).toBe(button.element)
+    expect(status(wrapper)).toBe('Linked. Reading your recent chats.')
+    await button.trigger('click')
+    expect(wrapper.emitted('done')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it("keeps the focus around the number question of a connect: on it when it opens, then on the linked step's button", async () => {
+    starts()
+    let answers = 0
+    let finish!: (connected: boolean) => void
+    const connect = vi.spyOn(wa, 'connect').mockImplementation(() => {
+      answers++
+      if (answers <= 2) {
+        wa.askNumber = 'connect'
+        wa.error = 'Tresso cannot tell whether this Mac is linked to the same WhatsApp number as your Tresso server.'
+        return Promise.resolve(false)
+      }
+      wa.askNumber = null
+      wa.busy = 'connect'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const question = () => wrapper.findAll('[role="alertdialog"]').find((dialog) => dialog.text().includes('Relay from this Mac'))
+
+    // Cancel: the question goes, and Try again has the focus.
+    const no = question()!.findAll('button')[1]!
+    ;(no.element as HTMLButtonElement).focus()
+    await no.trigger('click')
+    await flushPromises()
+    expect(question()).toBeUndefined()
+    expect(primary(wrapper).text()).toBe('Try again')
+    expect(document.activeElement).toBe(primary(wrapper).element)
+
+    // Try again asks again: the question opens with the focus on its safe answer, not on the waiting button.
+    await primary(wrapper).trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(question()!.findAll('button')[1]!.element)
+
+    // Relay from this Mac: the question goes as the connect starts, and Done, busy meanwhile, has the focus.
+    const yes = question()!.findAll('button')[0]!
+    ;(yes.element as HTMLButtonElement).focus()
+    await yes.trigger('click')
+    await flushPromises()
+    expect(connect).toHaveBeenLastCalledWith('local', { number: true })
+    expect(question()).toBeUndefined()
+    expect(primary(wrapper).text()).toBe('Done')
+    expect(primary(wrapper).attributes('aria-busy')).toBe('true')
+    expect(document.activeElement).toBe(primary(wrapper).element)
+
+    wa.config = config()
+    wa.busy = null
+    finish(true)
+    await flushPromises()
+    expect(document.activeElement).toBe(primary(wrapper).element)
+    expect(primary(wrapper).attributes('aria-disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it("keeps the focus on the problem step's button while its start runs, and there when it fails again", async () => {
+    const start = starts()
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = { ...STOPPED, error: 'exited' }
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('WhatsApp could not start on this Mac')
+    let finish!: (started: boolean) => void
+    start.mockImplementation(() => {
+      wa.busy = 'start'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const before = start.mock.calls.length
+    const button = primary(wrapper)
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
+    expect(button.text()).toBe('Try again')
+    expect([button.attributes('disabled'), button.attributes('aria-disabled'), button.attributes('aria-busy')]).toEqual([undefined, 'true', 'true'])
+    expect(document.activeElement).toBe(button.element)
+    await button.trigger('click')
+    expect(start).toHaveBeenCalledTimes(before + 1)
+
+    // It could not start again: the same failure, the button free, the focus still on it.
+    wa.busy = null
+    finish(false)
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('WhatsApp could not start on this Mac')
+    expect(button.attributes('aria-disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(button.element)
+
+    // Started: the next step's heading takes the focus, as at every step change.
+    await button.trigger('click')
+    wa.bridge = STARTING
+    await flushPromises()
+    expect(document.activeElement?.tagName).toBe('H1')
+    expect(document.activeElement?.textContent).toBe('Scan this code with your phone')
+    wa.busy = null
+    finish(true)
+    await flushPromises()
+    wrapper.unmount()
+  })
+
   it('connects by itself once the start that was still running finished', async () => {
     let release!: () => void
     vi.spyOn(wa, 'start').mockImplementation(async () => {

@@ -38,6 +38,10 @@ watch(confirmingRemove, async (open) => {
   ;(open ? removeCancel.value : removeButton.value)?.focus()
 })
 
+/**
+ * Remove, in the confirmation: busy and locked while the server removes (aria-disabled and aria-busy, a press does
+ * nothing), so it keeps the focus; after a refusal the focus is still on it, next to the reason.
+ */
 async function remove(): Promise<void> {
   if (removing.value) {
     return
@@ -52,6 +56,13 @@ async function remove(): Promise<void> {
     removeError.value = cause instanceof Error ? cause.message : 'Your Tresso server could not take this change just now. Try again.'
   } finally {
     removing.value = false
+  }
+}
+
+/** Cancel and Escape: no answer while the removal runs, as Cancel is off then. */
+function keepWhatsApp(): void {
+  if (!removing.value) {
+    confirmingRemove.value = false
   }
 }
 
@@ -203,15 +214,23 @@ onBeforeUnmount(() => {
       <section class="panel remove" aria-label="Remove">
         <p>Removing WhatsApp from your Tresso server deletes your chats there and on every device, also when the Mac that relays them is gone.</p>
         <button ref="removeButton" type="button" class="button button-danger" :disabled="removing" @click="confirmingRemove = true">Remove WhatsApp from your Tresso server</button>
-        <div v-if="confirmingRemove" class="confirm" role="alertdialog" aria-labelledby="wa-remove-title" aria-describedby="wa-remove-body" @keydown.esc.prevent="confirmingRemove = false">
+        <div v-if="confirmingRemove" class="confirm" role="alertdialog" aria-labelledby="wa-remove-title" aria-describedby="wa-remove-body" @keydown.esc.prevent="keepWhatsApp">
           <p id="wa-remove-title"><strong>Remove WhatsApp from your Tresso server?</strong></p>
           <p id="wa-remove-body">
             Your chats, messages and waiting replies are removed from your Tresso server and from every device; waiting replies are not sent. Your Mac disconnects WhatsApp in Tresso when it
             is next online, and unlinks itself from your phone. WhatsApp on your phone keeps everything.
           </p>
           <div class="actions">
-            <button type="button" class="button button-danger" :disabled="removing" @click="remove">{{ removing ? 'Removing…' : 'Remove' }}</button>
-            <button ref="removeCancel" type="button" class="button button-quiet" :disabled="removing" @click="confirmingRemove = false">Cancel</button>
+            <button
+              type="button"
+              class="button button-danger"
+              :aria-disabled="removing ? 'true' : undefined"
+              :aria-busy="removing ? 'true' : undefined"
+              @click="remove"
+            >
+              {{ removing ? 'Removing…' : 'Remove' }}
+            </button>
+            <button ref="removeCancel" type="button" class="button button-quiet" :disabled="removing" @click="keepWhatsApp">Cancel</button>
           </div>
           <p v-if="removeError" class="form-error" role="alert">{{ removeError }}</p>
         </div>
@@ -390,6 +409,14 @@ h3 {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+/* Remove while the server removes: busy and locked, so it keeps the focus, at the one dim value of an unavailable control. */
+.button[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.button[aria-disabled='true']:active {
+  transform: none;
 }
 .left-row + .left-row {
   border-top: 1px solid var(--line);

@@ -315,6 +315,38 @@ describe('WhatsApp in the browser', () => {
       expect(view.get('.left-out').findAll('button')).toEqual([])
     })
 
+    it('keeps the focus on Remove while the server removes, and there after a refusal, saying why as before', async () => {
+      await relayed()
+      const view = await show('/settings/whatsapp', SettingsWhatsAppBrowserView)
+      await vi.waitFor(() => expect(view.find('.remove').exists()).toBe(true))
+      await view.get('.remove > button').trigger('click')
+      await flushPromises()
+      const remove = view.get('[role="alertdialog"] .button-danger')
+      let answer!: () => void
+      server.held.set('removeAccount', new Promise<void>((resolve) => (answer = resolve)))
+      server.fail('removeAccount', new ChatApiError(503, 'Unavailable.'))
+      ;(remove.element as HTMLButtonElement).focus()
+      await remove.trigger('click')
+      await flushPromises()
+      expect(remove.text()).toBe('Removing…')
+      expect([remove.attributes('disabled'), remove.attributes('aria-disabled'), remove.attributes('aria-busy')]).toEqual([undefined, 'true', 'true'])
+      expect(document.activeElement).toBe(remove.element)
+      // Cancel stays off meanwhile; neither a second press nor Escape does anything.
+      expect(view.get('[role="alertdialog"] .button-quiet').attributes('disabled')).toBeDefined()
+      await remove.trigger('click')
+      await remove.trigger('keydown', { key: 'Escape' })
+      expect(server.callsOf('removeAccount')).toEqual([[ACCOUNT_ID]])
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+
+      server.held.delete('removeAccount')
+      answer()
+      await flushPromises()
+      expect(remove.text()).toBe('Remove')
+      expect([remove.attributes('aria-disabled'), remove.attributes('aria-busy')]).toEqual([undefined, undefined])
+      expect(document.activeElement).toBe(remove.element)
+      expect(view.get('[role="alertdialog"] [role="alert"]').text()).toBe('Your Tresso server could not take this change just now. Try again.')
+    })
+
     it('removes WhatsApp from the server after a confirmation, then leaves for Accounts', async () => {
       await relayed()
       const view = await show('/settings/whatsapp', SettingsWhatsAppBrowserView)
