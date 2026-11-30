@@ -4,10 +4,13 @@
 //! the web client drives.
 //!
 //! Before Sparkle relaunches into an update it asks the web client (UPDATE_RELAUNCH_REQUESTED), which saves the open
-//! draft and waits for uploads and a send under way; it then answers with `update_relaunch`. Held back, the relaunch
-//! waits for that answer, and Sparkle still installs the update when the app quits. Sparkle does not ask when it
-//! resumes an update whose earlier relaunch was put off: it then restarts at once. The drafts are on this device as they
-//! are typed (saved shortly after typing stops), so that loses at most the last moment of typing.
+//! draft, waits for uploads and a send under way, and, while a settings page holds unsaved changes, asks the user
+//! ("Restart anyway" or "Cancel", quit.rs); it then answers with `update_relaunch`. Held back, the relaunch waits for
+//! that answer, and Sparkle still installs the update when the app quits. Once the web client let the relaunch go, the
+//! quit request Sparkle's installer sends goes ahead without a second question. Sparkle does not ask when it resumes an
+//! update whose earlier relaunch was put off: it then restarts at once. The drafts are on this device as they are typed
+//! (saved shortly after typing stops), so that loses at most the last moment of typing, and unsaved settings are asked
+//! about when the installer's quit request comes (quit.rs).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,6 +51,9 @@ mod sparkle {
   /// [`continue_relaunch`].
   pub type Ask = Box<dyn Fn() -> bool>;
 
+  /// Told when Sparkle gave an update up (an installer error, a cancelled authorization).
+  pub type Aborted = Box<dyn Fn()>;
+
   struct Sparkle {
     /// The SPUStandardUpdaterController, which lives as long as the app.
     controller: Retained<AnyObject>,
@@ -68,6 +74,7 @@ mod sparkle {
   #[doc(hidden)]
   pub struct DelegateIvars {
     ask: Ask,
+    aborted: Aborted,
   }
 
   define_class!(
@@ -99,21 +106,29 @@ mod sparkle {
       }
 
       /// SPUUpdaterDelegate: the update cycle stopped (an installer error, a cancelled authorization). A relaunch held
-      /// from it can no longer continue, so it is forgotten.
+      /// from it can no longer continue, so it is forgotten, and so is a relaunch the user let go: no quit request of
+      /// Sparkle's installer is let through for it any more.
       // SAFETY: the selector takes the updater and an NSError, and returns void.
       #[unsafe(method(updater:didAbortWithError:))]
       fn did_abort(&self, _updater: &AnyObject, error: &AnyObject) {
-        // "No new update was found" ends a cycle this way too; it says nothing about an update already held.
-        if !is_no_update_error(error) {
-          RELAUNCH.with(|slot| slot.borrow_mut().take());
-        }
+        gave_up(is_no_update_error(error), &*self.ivars().aborted);
       }
     }
   );
 
+  /// Sparkle ended an update cycle (`no_update`: only because no new update was found, which says nothing about an
+  /// update already held). Otherwise a relaunch held from it can no longer continue, so it is forgotten, and `aborted`
+  /// is told.
+  pub(super) fn gave_up(no_update: bool, aborted: &dyn Fn()) {
+    if !no_update {
+      RELAUNCH.with(|slot| slot.borrow_mut().take());
+      aborted();
+    }
+  }
+
   impl Delegate {
-    fn new(mtm: MainThreadMarker, ask: Ask) -> Retained<Self> {
-      let this = Self::alloc(mtm).set_ivars(DelegateIvars { ask });
+    fn new(mtm: MainThreadMarker, ask: Ask, aborted: Aborted) -> Retained<Self> {
+      let this = Self::alloc(mtm).set_ivars(DelegateIvars { ask, aborted });
       // SAFETY: NSObject's designated initializer on a freshly allocated instance whose ivars are set.
       unsafe { msg_send![super(this), init] }
     }
@@ -122,7 +137,7 @@ mod sparkle {
   /// Sparkle's "no new update was found" error (SUSparkleErrorDomain, SUNoUpdateError in SUErrors.h).
   const NO_UPDATE_ERROR: isize = 1001;
 
-  fn is_no_update_error(error: &AnyObject) -> bool {
+  pub(super) fn is_no_update_error(error: &AnyObject) -> bool {
     let domain = NSString::from_str("SUSparkleErrorDomain");
     // SAFETY: `code` is NSError's NSInteger getter and `domain` its NSString getter; isEqualToString: compares two
     // NSStrings and returns BOOL.
@@ -135,7 +150,7 @@ mod sparkle {
 
   /// Loads Sparkle from the app's Frameworks folder and starts its updater, which then checks on its own schedule
   /// (SUEnableAutomaticChecks in Info.plist). Must run on the main thread. Returns whether Sparkle runs.
-  pub fn start(ask: Ask) -> bool {
+  pub fn start(ask: Ask, aborted: Aborted) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
       eprintln!("Sparkle must start on the main thread");
       return false;
@@ -160,7 +175,7 @@ mod sparkle {
       eprintln!("Sparkle loaded without SPUStandardUpdaterController");
       return false;
     };
-    let delegate = Delegate::new(mtm, ask);
+    let delegate = Delegate::new(mtm, ask, aborted);
     let nil: Option<&AnyObject> = None;
     // SAFETY: -initWithStartingUpdater:updaterDelegate:userDriverDelegate: is Sparkle 2's designated initializer (BOOL,
     // an SPUUpdaterDelegate, an optional SPUStandardUserDriverDelegate) and returns the controller or nil. The delegate
@@ -267,7 +282,17 @@ pub fn setup(app: &tauri::App) -> bool {
     return false;
   }
   let handle = app.handle().clone();
-  sparkle::start(Box::new(move || request_relaunch(&handle)))
+  sparkle::start(Box::new(move || request_relaunch(&handle)), relaunch_given_up(app.handle().clone()))
+}
+
+/// What Sparkle's delegate tells when Sparkle gave an update up: a relaunch the user let go no longer comes, so no quit
+/// request of Sparkle's installer is let through for it any more (quit.rs).
+#[cfg(target_os = "macos")]
+fn relaunch_given_up<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> sparkle::Aborted {
+  Box::new(move || {
+    use tauri::Manager;
+    app.state::<crate::quit::QuitGuard>().agree_to_relaunch(false);
+  })
 }
 
 /// How this build updates itself: "sparkle" (macOS), "tauri" (the Windows setup and the Linux AppImage) or "none".
@@ -318,20 +343,117 @@ pub fn update_listening(listener: tauri::State<'_, UpdateListener>) -> bool {
 
 /// The web client's answer to UPDATE_RELAUNCH_REQUESTED: `proceed` lets Sparkle install and relaunch now; otherwise
 /// the relaunch stays held, for "Check for Updates…" to offer again, and the update installs when the app quits.
-/// Returns whether a relaunch went ahead. A sync command, so it runs on the main thread, where Sparkle lives.
+/// Before it proceeds, the web client asked the user about unsaved settings, so the quit request Sparkle's installer
+/// then sends goes ahead without asking again (quit.rs). Returns whether a relaunch went ahead. A sync command, so it
+/// runs on the main thread, where Sparkle lives.
 #[tauri::command]
-pub fn update_relaunch(proceed: bool) -> bool {
+pub fn update_relaunch(proceed: bool, guard: tauri::State<'_, crate::quit::QuitGuard>) -> bool {
   #[cfg(target_os = "macos")]
   {
     if !sparkle::on_main_thread() {
       return false;
     }
     sparkle::set_asked(false);
-    proceed && sparkle::continue_relaunch()
+    answer_relaunch(proceed, sparkle::relaunch_pending(), &guard, sparkle::continue_relaunch)
   }
   #[cfg(not(target_os = "macos"))]
   {
-    let _ = proceed;
+    let _ = (proceed, guard);
     false
+  }
+}
+
+/// Lets the relaunch Sparkle holds (`held`) go on when the web client says so (`proceed`), through `continue_relaunch`,
+/// which says whether it went on. The quit guard learns that Sparkle's installer may end the app without the question
+/// before Sparkle goes on, so the installer's request finds it however soon it comes; it is undone when no relaunch
+/// went on. Returns whether one did.
+#[cfg(any(target_os = "macos", test))]
+fn answer_relaunch(proceed: bool, held: bool, guard: &crate::quit::QuitGuard, continue_relaunch: impl FnOnce() -> bool) -> bool {
+  guard.agree_to_relaunch(proceed && held);
+  let relaunched = proceed && continue_relaunch();
+  if !relaunched {
+    guard.agree_to_relaunch(false);
+  }
+  relaunched
+}
+
+#[cfg(test)]
+mod tests {
+  use super::answer_relaunch;
+  use crate::quit::{QuitGuard, Reply, Requester};
+
+  /// The guard as the installer's quit request finds it: Now when it may end the app without the question.
+  fn installer_may_quit(guard: &QuitGuard) -> bool {
+    guard.listen();
+    let reply = guard.reply(Requester::Updater);
+    guard.close_question();
+    reply == Reply::Now
+  }
+
+  #[test]
+  fn a_relaunch_the_web_client_lets_go_is_not_asked_about_again() {
+    let guard = QuitGuard::default();
+    let mut agreed_before_sparkle_went_on = false;
+    assert!(answer_relaunch(true, true, &guard, || {
+      agreed_before_sparkle_went_on = installer_may_quit(&guard);
+      true
+    }));
+    assert!(agreed_before_sparkle_went_on);
+    assert!(installer_may_quit(&guard));
+  }
+
+  #[test]
+  fn a_relaunch_that_stays_held_or_did_not_go_on_is_asked_about() {
+    let guard = QuitGuard::default();
+    // "Later", "Cancel", or a draft that could not be saved: Sparkle is not told to go on.
+    assert!(!answer_relaunch(false, true, &guard, || panic!("Sparkle went on without the web client's yes")));
+    assert!(!installer_may_quit(&guard));
+    // Sparkle no longer held one (it gave it up meanwhile).
+    assert!(!answer_relaunch(true, false, &guard, || false));
+    assert!(!installer_may_quit(&guard));
+    // A relaunch let go earlier does not carry over to one that did not go on.
+    assert!(answer_relaunch(true, true, &guard, || true));
+    assert!(!answer_relaunch(true, true, &guard, || false));
+    assert!(!installer_may_quit(&guard));
+  }
+
+  /// When Sparkle gives an update up (an installer error, a cancelled authorization), a relaunch the user let go is
+  /// forgotten: Sparkle's delegate tells the guard, and its installer's later quit request is asked about again. Only "no
+  /// new update was found" says nothing about it.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn sparkle_giving_an_update_up_ends_the_agreement() {
+    use std::cell::Cell;
+
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_foundation::NSString;
+    use tauri::Manager;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    app.manage(QuitGuard::default());
+    let guard = app.state::<QuitGuard>();
+    let told = super::relaunch_given_up(app.handle().clone());
+    assert!(answer_relaunch(true, true, &guard, || true));
+
+    // "No new update was found" ends a check too: the agreement stays.
+    let error = |domain: &str, code: isize| -> Retained<AnyObject> {
+      let class = AnyClass::get(c"NSError").unwrap();
+      let nothing: Option<&AnyObject> = None;
+      // SAFETY: +errorWithDomain:code:userInfo: takes an NSString, an NSInteger and an optional dictionary (NSError.h).
+      unsafe { msg_send![class, errorWithDomain: &*NSString::from_str(domain), code: code, userInfo: nothing] }
+    };
+    let called = Cell::new(false);
+    super::sparkle::gave_up(super::sparkle::is_no_update_error(&error("SUSparkleErrorDomain", 1001)), &|| called.set(true));
+    assert!(!called.get());
+    assert!(installer_may_quit(&guard));
+
+    // An installer error ends it.
+    assert!(!super::sparkle::is_no_update_error(&error("SUSparkleErrorDomain", 4005)));
+    assert!(!super::sparkle::is_no_update_error(&error("NSCocoaErrorDomain", 1001)));
+    super::sparkle::gave_up(super::sparkle::is_no_update_error(&error("SUSparkleErrorDomain", 4005)), &*told);
+    assert!(!installer_may_quit(&guard));
   }
 }
