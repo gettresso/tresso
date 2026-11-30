@@ -63,6 +63,25 @@ function serverSettings(accountId: string, open: boolean): void {
 /** The account whose Save changes is the ink button, or null while no Server settings are open (Add account is ink). */
 const inkSave = computed(() => serverSettingsInUse.value[serverSettingsInUse.value.length - 1] ?? null)
 
+/** Said once to a screen reader by the page, which stays when a row goes (the row's own status line goes with it). */
+const announcement = ref('')
+const addAccount = ref<{ $el: HTMLElement } | null>(null)
+
+/**
+ * The user removed the account at `index`: its row went with it, and the focus that was on its question. The page says
+ * "Removed." and moves the focus to the More button of the account that took its place, else of the one before it,
+ * else to Add account.
+ */
+async function accountRemoved(index: number): Promise<void> {
+  // Emptied first, so a second "Removed." in a row is said again.
+  announcement.value = ''
+  await nextTick()
+  announcement.value = 'Removed.'
+  const next = accounts.accounts[index] ?? accounts.accounts[index - 1] ?? null
+  const more = next === null ? null : document.getElementById(`account-${next.id}`)?.querySelector<HTMLElement>('button[aria-haspopup="menu"]')
+  ;(more ?? addAccount.value?.$el)?.focus()
+}
+
 const route = useRoute()
 const router = useRouter()
 /**
@@ -153,7 +172,7 @@ watch(() => mail.accounts.map((a) => `${a.id}:${a.status}:${a.statusDetail}:${a.
         <p>Mail stays with your provider. Sign-ins are stored encrypted.</p>
       </div>
       <RouterLink :to="severalTarget" class="button button-quiet">Add several</RouterLink>
-      <RouterLink :to="{ name: 'settings-accounts-new' }" class="button" :class="inkSave === null ? 'button-primary' : 'button-quiet'">Add account</RouterLink>
+      <RouterLink ref="addAccount" :to="{ name: 'settings-accounts-new' }" class="button" :class="inkSave === null ? 'button-primary' : 'button-quiet'">Add account</RouterLink>
     </header>
 
     <template v-if="signInResult">
@@ -173,11 +192,12 @@ watch(() => mail.accounts.map((a) => `${a.id}:${a.status}:${a.statusDetail}:${a.
     -->
     <div v-if="accounts.accounts.length > 0 || showWhatsApp" role="list" aria-label="Accounts" class="card">
       <AccountCard
-        v-for="account in accounts.accounts"
+        v-for="(account, index) in accounts.accounts"
         :key="account.id"
         :account="account"
         :primary-save="inkSave === account.id"
         @server-settings="(open) => serverSettings(account.id, open)"
+        @removed="accountRemoved(index)"
       />
       <ListRow v-if="showWhatsApp" aria-label="WhatsApp" :class="{ 'after-accounts': accounts.accounts.length > 0 }">
         <template #mark><ProviderMark kind="whatsapp" /></template>
@@ -192,6 +212,7 @@ watch(() => mail.accounts.map((a) => `${a.id}:${a.status}:${a.statusDetail}:${a.
         </template>
       </ListRow>
     </div>
+    <p class="visually-hidden" role="status">{{ announcement }}</p>
   </section>
 </template>
 

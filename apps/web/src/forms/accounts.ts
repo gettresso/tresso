@@ -2,9 +2,21 @@ import { z } from 'zod'
 
 const PORT_MESSAGE = 'Use a number from 1 to 65535.'
 
-/** A server's settings; `example` is the host name the "enter the server name" message suggests. */
+/**
+ * Free text inside a message, set apart with the Unicode marks FSI and PDI: what a <bdi> does in the page, for a
+ * message that has to be one text (it travels through the schema and the form as a string). A right-to-left name then
+ * keeps its own direction, and the words and full stop around it stay in their places. The marks show nothing.
+ */
+function isolated(text: string): string {
+  return `\u2068${text}\u2069`
+}
+
+/**
+ * A server's settings; `example` is the host name the "enter the server name" message suggests. It is built from the
+ * domain of the address the user typed, so it is set apart as free text.
+ */
 function serverSettings(example: string) {
-  const hostMessage = `Enter the server name, for example ${example}.`
+  const hostMessage = `Enter the server name, for example ${isolated(example)}.`
   return z.object({
     host: z
       .string()

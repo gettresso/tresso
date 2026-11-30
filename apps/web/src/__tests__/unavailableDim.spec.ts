@@ -51,6 +51,8 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'components/TodoDetail.vue', selector: 'input:disabled' },
   { file: 'components/chat/ChatBubble.vue', selector: 'button.meta:disabled' },
   { file: 'components/AccountCard.vue', selector: '.name-field[readonly]' },
+  { file: 'components/AccountCard.vue', selector: ".row-button[aria-disabled='true']" },
+  { file: 'components/AccountCard.vue', selector: ".confirm .button[aria-disabled='true']" },
   { file: 'components/ServerAccountForm.vue', selector: ".save[aria-disabled='true']" },
   { file: 'components/ServerAccountForm.vue', selector: ".undo[aria-disabled='true']" },
   { file: 'components/connect/ImportPasswordForm.vue', selector: ".add[aria-disabled='true']" },

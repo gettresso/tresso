@@ -41,6 +41,11 @@ const emit = defineEmits<{
    * also when the row goes while they are open. The page gives its one ink button to the settings used last.
    */
   serverSettings: [open: boolean]
+  /**
+   * The user removed this account here, and its row is going with it, the focus and the row's status line included:
+   * the page says it was removed and moves the focus on.
+   */
+  removed: []
 }>()
 
 const accounts = useAccountsStore()
@@ -96,26 +101,25 @@ function serverSettingsUsed(): void {
   emit('serverSettings', true)
 }
 
-/** Counts the actions that waited on a question about unsaved changes: only the one asked for last goes ahead. */
-let lastAsked = 0
-
 /**
- * Runs an action that takes the row away from unsaved changes once `mayGo` lets them go: at once when there are none,
- * else on "Discard changes" in their question (or once a save on its way has saved them). On "Keep editing" it does not
- * run, and `kept` does. An action asked for while another waits takes its place.
+ * The way a row lets an action wait on the question about one edit's unsaved changes (`mayGo`): the action runs at once
+ * when there are none, else on "Discard changes" (or once a save on its way has saved them); on "Keep editing" it does
+ * not run, and `kept` does. Of the actions waiting on the same question only the one asked for last goes ahead. An
+ * action on another edit's question leaves them alone: it does not wait on this one.
  */
-async function whenChangesMayGo(mayGo: () => Promise<boolean>, go: () => void, kept?: () => void): Promise<void> {
-  const asked = ++lastAsked
-  const answer = await mayGo()
-  if (asked !== lastAsked) return
-  if (answer) go()
-  else kept?.()
+function waitingOn(mayGo: () => Promise<boolean>): (go: () => void, kept?: () => void) => Promise<void> {
+  let lastAsked = 0
+  return async (go, kept) => {
+    const asked = ++lastAsked
+    const answer = await mayGo()
+    if (asked !== lastAsked) return
+    if (answer) go()
+    else kept?.()
+  }
 }
 
-/** The open Server settings may close: at once when nothing is typed there, or none are open; else their form asks. */
-function serverSettingsMayClose(): Promise<boolean> {
-  return serverForm.value?.confirmLeave() ?? Promise.resolve(true)
-}
+/** Actions that close the open Server settings (Close, Rename, Remove account): their form asks first. */
+const whenServerSettingsMayClose = waitingOn(() => serverForm.value?.confirmLeave() ?? Promise.resolve(true))
 
 const renaming = ref(false)
 const draft = ref('')
@@ -142,10 +146,8 @@ const NameQuestion = defineComponent({
 })
 const nameQuestion = ref<{ confirmLeave: () => Promise<boolean> } | null>(null)
 
-/** The name being typed may go: at once when it is no other name, or no name is typed; else its question asks. */
-function nameMayGo(): Promise<boolean> {
-  return nameQuestion.value?.confirmLeave() ?? Promise.resolve(true)
-}
+/** Actions that take the row away from a name being typed (the attention line's button): its question asks first. */
+const whenNameMayGo = waitingOn(() => nameQuestion.value?.confirmLeave() ?? Promise.resolve(true))
 
 const moreLabel = computed(() => `More for ${props.account.emailAddress}`)
 const menuItems = computed<MenuItem[]>(() => {
@@ -206,7 +208,7 @@ function choose(item: string): void {
     // Rename and Remove account close the Server settings: they ask first when something typed there would go. On
     // "Keep editing" the focus goes back to the More button the choice came from.
     case 'rename':
-      void whenChangesMayGo(serverSettingsMayClose, () => void startRename(), () => void focusMore())
+      void whenServerSettingsMayClose(() => void startRename(), () => void focusMore())
       break
     case 'sign-in':
       void signInAgain()
@@ -219,7 +221,7 @@ function choose(item: string): void {
       void togglePause().then(focusMore)
       break
     case 'remove':
-      void whenChangesMayGo(serverSettingsMayClose, () => void askRemoval(), () => void focusMore())
+      void whenServerSettingsMayClose(() => void askRemoval(), () => void focusMore())
       break
   }
 }
@@ -231,7 +233,7 @@ function choose(item: string): void {
 function act(): void {
   const action = attention.value?.action
   if (action === undefined) return
-  void whenChangesMayGo(nameMayGo, () => {
+  void whenNameMayGo(() => {
     if (action.kind === 'server-settings') {
       void openServerSettings()
     } else {
@@ -299,7 +301,7 @@ async function openServerSettings(): Promise<void> {
 
 /** Close asks first when something typed in the settings would go; on "Keep editing" the focus is back on Close. */
 function closeServerSettings(): void {
-  void whenChangesMayGo(serverSettingsMayClose, () => {
+  void whenServerSettingsMayClose(() => {
     serverSettingsOpen.value = false
     void focusMore()
   })
@@ -313,7 +315,9 @@ async function askRemoval(): Promise<void> {
   rowElement()?.querySelector<HTMLButtonElement>('.confirm .keep')?.focus()
 }
 
+/** Keep it in the question. While the removal runs it is too late to keep the account: a press does nothing. */
 function keepAccount(): void {
+  if (removing.value) return
   confirmingRemoval.value = false
   void focusMore()
 }
@@ -337,8 +341,31 @@ function togglePause(): Promise<void> {
   return run(() => accounts.update(props.account.id, { status: paused ? 'active' : 'paused' }), paused ? 'Syncing resumed.' : 'Syncing paused.')
 }
 
-function remove(): Promise<void> {
-  return run(() => accounts.remove(props.account.id), 'Removed.')
+/** Remove account in the question was pressed and has not failed: once the row goes, the page hears it. */
+const removing = ref(false)
+onBeforeUnmount(() => {
+  if (removing.value) emit('removed')
+})
+
+/**
+ * Remove account in the question. The row goes with the account, so what it would say goes too: the page says
+ * "Removed." and moves the focus on (`removed`). A failure stays here, with the question. A press while the removal
+ * runs does nothing.
+ */
+async function remove(): Promise<void> {
+  if (saving.value) return
+  saving.value = true
+  error.value = null
+  message.value = null
+  removing.value = true
+  try {
+    await accounts.remove(props.account.id)
+  } catch (e) {
+    removing.value = false
+    error.value = errorMessage(e)
+  } finally {
+    saving.value = false
+  }
 }
 </script>
 
@@ -362,7 +389,7 @@ function remove(): Promise<void> {
           :aria-invalid="nameError ? 'true' : undefined"
           :aria-describedby="nameError ? `${id}-recipients ${id}-name-error` : `${id}-recipients`"
         />
-        <span :id="`${id}-recipients`" class="recipients">Recipients see: {{ draft }} &lt;{{ account.emailAddress }}&gt;</span>
+        <span :id="`${id}-recipients`" class="recipients">Recipients see: <bdi>{{ draft }}</bdi> &lt;<bdi>{{ account.emailAddress }}</bdi>&gt;</span>
         <span v-if="nameError" :id="`${id}-name-error`" class="name-error" role="alert">{{ nameError }}</span>
       </form>
     </template>
@@ -382,9 +409,10 @@ function remove(): Promise<void> {
       <MenuButton variant="more" :label="moreLabel" :menu-label="moreLabel" :items="menuItems" @choose="choose" />
     </template>
     <template v-else #action>
+      <!-- Never disabled while the name saves, so the focus stays: aria-disabled, and a press does nothing. -->
       <span class="rename-actions">
-        <button v-if="nameChanged" type="submit" :form="`${id}-rename`" class="button row-button" :disabled="saving">Save</button>
-        <button type="button" class="button button-quiet row-button" :disabled="saving" @click="cancelRename">Cancel</button>
+        <button v-if="nameChanged" type="submit" :form="`${id}-rename`" class="button row-button" :aria-disabled="saving ? 'true' : undefined">Save</button>
+        <button type="button" class="button button-quiet row-button" :aria-disabled="saving ? 'true' : undefined" @click="cancelRename">Cancel</button>
       </span>
     </template>
 
@@ -398,26 +426,32 @@ function remove(): Promise<void> {
     <ProviderAccountForm v-if="provider !== null" ref="signIn" :account="account" :provider="provider" />
 
     <section v-if="serverSettingsOpen && servers !== null" class="server" :aria-labelledby="`${id}-server`" @focusin="serverSettingsUsed" @pointerdown="serverSettingsUsed">
+      <!-- Several accounts can have theirs open: the title names the account for a screen reader, and describes the buttons. -->
       <div class="server-head">
-        <h3 :id="`${id}-server`">Server settings</h3>
-        <button type="button" class="button button-quiet row-button" @click="closeServerSettings">Close</button>
+        <h3 :id="`${id}-server`">
+          Server settings<span class="visually-hidden"> for <bdi>{{ account.emailAddress }}</bdi></span>
+        </h3>
+        <button type="button" class="button button-quiet row-button" :aria-describedby="`${id}-server`" @click="closeServerSettings">Close</button>
       </div>
       <p v-if="!oneClickUnsubscribeAvailable(account)" class="note">{{ NO_UNSUBSCRIBE_ON_IMAP }}</p>
-      <ServerAccountForm ref="serverForm" :account="account" :servers="servers" :primary="primarySave" />
+      <ServerAccountForm ref="serverForm" :account="account" :servers="servers" :primary="primarySave" :describedby="`${id}-server`" />
     </section>
 
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     <p class="visually-hidden" role="status">{{ message }}</p>
 
     <div v-if="confirmingRemoval" class="confirm" role="alertdialog" :aria-labelledby="`${id}-remove`">
-      <p :id="`${id}-remove`"><strong>Remove {{ account.emailAddress }}?</strong></p>
+      <p :id="`${id}-remove`">
+        <strong>Remove <bdi>{{ account.emailAddress }}</bdi>?</strong>
+      </p>
       <p>
         Its mail disappears from Tresso on every device. Nothing is deleted at your provider, and you can add the account again later.
         <template v-if="provider !== null">Tresso also deletes its access to your {{ providerName(provider) }} account.</template>
       </p>
+      <!-- Never disabled while the account is removed, so the focus stays: aria-disabled, and a press does nothing. -->
       <div class="actions">
-        <button type="button" class="button button-danger" :disabled="saving" @click="remove">Remove account</button>
-        <button type="button" class="button button-quiet keep" @click="keepAccount">Keep it</button>
+        <button type="button" class="button button-danger" :aria-disabled="saving ? 'true' : undefined" @click="remove">Remove account</button>
+        <button type="button" class="button button-quiet keep" :aria-disabled="removing ? 'true' : undefined" @click="keepAccount">Keep it</button>
       </div>
     </div>
   </ListRow>
@@ -499,6 +533,23 @@ function remove(): Promise<void> {
 }
 .rename-actions .button-quiet {
   padding: 0 10px;
+}
+/*
+ * Save and Cancel while the name saves, and the question's buttons while the account is removed: aria-disabled (never
+ * disabled, so the focus stays), at the one dim value, and a press does nothing, so no hover or press shows either.
+ */
+.row-button[aria-disabled='true'],
+.confirm .button[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.row-button.button-quiet[aria-disabled='true']:hover,
+.confirm .button-quiet[aria-disabled='true']:hover {
+  background: transparent;
+}
+.row-button[aria-disabled='true']:active,
+.confirm .button[aria-disabled='true']:active {
+  transform: none;
 }
 .server {
   display: flex;

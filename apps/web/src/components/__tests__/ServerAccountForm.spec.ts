@@ -216,7 +216,8 @@ describe('ServerAccountForm fields to fix', () => {
     await save(wrapper)
 
     expect(host.attributes('aria-invalid')).toBe('true')
-    expect(description(host.element)).toBe('Enter the server name, for example mail.example.com.')
+    // The example server is set apart in the message (FSI and PDI), as a <bdi> sets it apart on the page.
+    expect(description(host.element)).toBe('Enter the server name, for example \u2068mail.example.com\u2069.')
     expect(document.activeElement).toBe(host.element)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
@@ -416,8 +417,10 @@ describe('ServerAccountForm fields to fix', () => {
       expect((host.element as HTMLInputElement).value).toBe('imap.studio-noord.example')
       expect(host.attributes('aria-invalid')).toBeUndefined()
       expect(wrapper.find('.error').exists()).toBe(false)
+      // Nothing differs from what is saved: Save changes waits for a change, and a press does nothing.
+      expect(wrapper.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
       await save(wrapper)
-      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+      expect(wrapper.find('.done').exists()).toBe(false)
       expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
     })
 
@@ -441,12 +444,12 @@ describe('ServerAccountForm fields to fix', () => {
       expect(wrapper.get('.done').text()).toBe('Saved. Tresso connects again with the new password.')
       expect((side(wrapper, 'imap').port.element as HTMLInputElement).value).toBe('1993')
       expect((field(wrapper, 'New password or app password').element as HTMLInputElement).value).toBe('')
-      // Undo goes back to what is saved now, so there is nothing left to save.
+      // Undo goes back to what is saved now, so there is nothing left to save: Save changes waits for a change.
       await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
       await settle()
       expect((side(wrapper, 'imap').port.element as HTMLInputElement).value).toBe('1993')
+      expect(wrapper.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
       await save(wrapper)
-      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
       expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
     })
   })
@@ -505,7 +508,7 @@ describe('ServerAccountForm fields to fix', () => {
       expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
       const note = wrapper.get('.elsewhere')
       expect(note.attributes('role')).toBe('status')
-      expect(note.text()).toBe('These settings were changed elsewhere while you were editing them. Your changes are kept; saving them replaces the other changes.')
+      expect(note.text()).toBe('These settings were changed elsewhere while you were editing them. Saving keeps your changes to the fields you edited.')
 
       await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
       await settle()
@@ -541,6 +544,67 @@ describe('ServerAccountForm fields to fix', () => {
         { password: 'new-secret', imap: { host: 'imap.studio-noord.example', port: 1993, security: 'tls' } },
         { displayName: 'Kim at work' },
       ])
+    })
+
+    it('drops the note once nothing differs from what is saved any more', async () => {
+      const wrapper = mountFromStore()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      useAccountsStore().accounts = [{ ...account(), displayName: 'Kim Visser' }]
+      await settle()
+      expect(wrapper.find('.elsewhere').exists()).toBe(true)
+
+      // The user types the name that is saved now: nothing is left to save, and nothing to say about it.
+      await field(wrapper, 'Display name').setValue('Kim Visser')
+      await settle()
+
+      expect(wrapper.find('.elsewhere').exists()).toBe(false)
+    })
+
+    it('leaves a newer copy that comes in while a save runs to that save: no note, and its answer settles the form', async () => {
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      answer = async () => {
+        await held
+        return Response.json({ ...account(), displayName: 'Kim at work' })
+      }
+      const wrapper = mountFromStore()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+
+      // A sync reads the accounts again while the save runs, with a name another device saved meanwhile.
+      useAccountsStore().accounts = [{ ...account(), displayName: 'Kim Visser' }]
+      await settle()
+      expect(wrapper.find('.elsewhere').exists()).toBe(false)
+
+      release()
+      await settle()
+      expect(wrapper.find('.elsewhere').exists()).toBe(false)
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
+      expect(wrapper.get('.done').text()).toBe('Saved.')
+    })
+
+    it('takes in a newer copy that came in while a save ran that failed: untouched fields follow it, what was typed stays', async () => {
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      answer = async () => {
+        await held
+        return new Response(null, { status: 503 })
+      }
+      const wrapper = mountFromStore()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+
+      useAccountsStore().accounts = [{ ...account(), smtp: { host: 'mail.studio-noord.example', port: 587, security: 'starttls' } }]
+      await settle()
+      // While the save runs the form waits for its outcome.
+      expect(valueOf(side(wrapper, 'smtp').host)).toBe('smtp.studio-noord.example')
+
+      release()
+      await settle()
+      expect(wrapper.get('.form-error').text()).toBe('Your changes were not saved. Check your connection and save again.')
+      expect(valueOf(side(wrapper, 'smtp').host)).toBe('mail.studio-noord.example')
+      expect(valueOf(side(wrapper, 'smtp').port)).toBe('587')
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
     })
 
     it('counts a change as unsaved only when a save would send it, not for spaces around a name', async () => {
@@ -583,10 +647,47 @@ describe('ServerAccountForm fields to fix', () => {
     release()
     await settle()
 
+    // Saved: nothing differs from what is saved any more, so it waits for the next change, and keeps the focus.
     expect(wrapper.get('.done').text()).toBe('Saved.')
-    expect(button.attributes('aria-disabled')).toBeUndefined()
+    expect(button.attributes('aria-disabled')).toBe('true')
+    expect(button.attributes('aria-busy')).toBeUndefined()
     expect(button.attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(button.element)
+  })
+
+  it('waits for a change: Save changes is aria-disabled until something differs from what is saved, and a press does nothing', async () => {
+    const wrapper = mountForm()
+    const button = wrapper.get('button[type="submit"]')
+
+    expect(button.attributes('aria-disabled')).toBe('true')
+    expect(button.attributes('aria-busy')).toBeUndefined()
+    expect(button.attributes('disabled')).toBeUndefined()
+    await save(wrapper)
+    expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
+    expect(wrapper.find('.done').exists()).toBe(false)
+    expect(wrapper.find('.form-error').exists()).toBe(false)
+
+    await field(wrapper, 'Display name').setValue('Kim at work')
+    expect(button.attributes('aria-disabled')).toBeUndefined()
+    // Spaces around the same name are no change.
+    await field(wrapper, 'Display name').setValue(' Kim ')
+    expect(button.attributes('aria-disabled')).toBe('true')
+    await field(wrapper, 'New password or app password').setValue('new-secret')
+    expect(button.attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('sets the typed name and the address apart in what recipients see', async () => {
+    const wrapper = mountForm()
+    await field(wrapper, 'Display name').setValue('كيم (2)')
+
+    const hint = document.getElementById(field(wrapper, 'Display name').attributes('aria-describedby')!.split(' ')[0]!)!
+    expect([...hint.childNodes].filter((node) => node.textContent !== '').map((node) => [node.nodeName, node.textContent])).toEqual([
+      ['#text', 'Recipients see: '],
+      ['BDI', 'كيم (2)'],
+      ['#text', ' <'],
+      ['BDI', 'kim@studio-noord.example'],
+      ['#text', '>'],
+    ])
   })
 
   /**
@@ -687,7 +788,7 @@ describe('ServerAccountForm fields to fix', () => {
       expect(wrapper.find('.form-error').exists()).toBe(false)
     })
 
-    it('drops the red line of the last one when this one changes nothing', async () => {
+    it('drops the red line of the last one once the form holds no changes any more', async () => {
       answer = () => Promise.reject(new TypeError('Failed to fetch'))
       const wrapper = mountForm()
       await field(wrapper, 'Display name').setValue('Kim at work')
@@ -695,10 +796,10 @@ describe('ServerAccountForm fields to fix', () => {
       expect(wrapper.find('.form-error').exists()).toBe(true)
 
       await field(wrapper, 'Display name').setValue('Kim')
-      await save(wrapper)
+      await settle()
 
       expect(wrapper.find('.form-error').exists()).toBe(false)
-      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+      expect(wrapper.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
     })
   })
 
@@ -714,13 +815,14 @@ describe('ServerAccountForm fields to fix', () => {
     expect(css).toMatch(/\.save\.button-quiet\[aria-disabled='true'\]:hover,\s*\.undo\[aria-disabled='true'\]:hover \{\s*background: transparent;/)
   })
 
-  it('leaves the focus where it is after a save that worked or changed nothing', async () => {
+  it('leaves the focus where it is after a save that worked, and after a press with nothing to save', async () => {
     const wrapper = mountForm()
     const name = field(wrapper, 'Display name')
     ;(name.element as HTMLInputElement).focus()
 
     await save(wrapper)
-    expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+    expect(wrapper.find('.done').exists()).toBe(false)
+    expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
     expect(document.activeElement).toBe(name.element)
 
     await name.setValue('Kim at work')

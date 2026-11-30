@@ -51,6 +51,9 @@ describe('SettingsAccountsView', () => {
         if (url.pathname === '/api/v1/mail-accounts') {
           return Response.json(accounts)
         }
+        if (url.pathname.startsWith('/api/v1/mail-accounts/') && method === 'DELETE') {
+          return new Response(null, { status: 204 })
+        }
         return Response.json({ detail: 'Unexpected request' }, { status: 500 })
       }),
     )
@@ -182,6 +185,10 @@ describe('SettingsAccountsView', () => {
       expect(inkButtons(wrapper)).toEqual(['Save changes'])
       expect(saveChanges(wrapper, HOME.id).classes()).toContain('button-primary')
       expect(saveChanges(wrapper, KIM.id).classes()).toContain('button-quiet')
+      // A screen reader tells them apart: each region, and each Save changes, names its account.
+      const titleOf = (id: string) => document.getElementById(wrapper.get(`#account-${id} section.server`).attributes('aria-labelledby')!)!.textContent?.trim()
+      expect([titleOf(KIM.id), titleOf(HOME.id)]).toEqual(['Server settings for kim@company.example', 'Server settings for kim@home.example'])
+      expect(document.getElementById(saveChanges(wrapper, HOME.id).attributes('aria-describedby')!)?.textContent?.trim()).toBe('Server settings for kim@home.example')
 
       // Back in the work account's settings: its Save changes takes the ink.
       wrapper.get<HTMLInputElement>(`#account-${KIM.id} .server input[type="password"]`).element.focus()
@@ -284,6 +291,55 @@ describe('SettingsAccountsView', () => {
 
       expect(nameField(wrapper).value).toBe('Kim at work')
       expect(wrapper.get(`#account-${KIM.id} .attention`).text()).toContain('Syncing failed')
+      wrapper.unmount()
+    })
+  })
+
+  describe('removing an account', () => {
+    type View = Awaited<ReturnType<typeof mountView>>
+    const HOME = { ...KIM, id: '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c', emailAddress: 'kim@home.example' }
+    const SHOP = { ...KIM, id: '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d', emailAddress: 'kim@shop.example' }
+
+    function moreOf(wrapper: View, id: string) {
+      return wrapper.get(`#account-${id} button[aria-haspopup="menu"]`)
+    }
+
+    /** Removes an account through its More menu and its question, with the focus on Remove account as a keyboard leaves it. */
+    async function remove(wrapper: View, id: string): Promise<void> {
+      await moreOf(wrapper, id).trigger('click')
+      await flushPromises()
+      ;[...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.trim() === 'Remove account')!.click()
+      await settle()
+      const confirm = wrapper.get(`#account-${id} [role="alertdialog"]`).findAll('button').find((button) => button.text() === 'Remove account')!
+      ;(confirm.element as HTMLButtonElement).focus()
+      await confirm.trigger('click')
+      await settle()
+    }
+
+    function status(wrapper: View): string {
+      return wrapper.get('section.accounts > p.visually-hidden[role="status"]').text()
+    }
+
+    it('says it was removed, and moves the focus to the next account, else the one before it, else Add account', async () => {
+      accounts = [KIM, HOME, SHOP]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+
+      await remove(wrapper, HOME.id)
+      expect(wrapper.find(`#account-${HOME.id}`).exists()).toBe(false)
+      expect(status(wrapper)).toBe('Removed.')
+      expect(document.activeElement).toBe(moreOf(wrapper, SHOP.id).element)
+
+      // The last one goes: the one before it takes the focus.
+      await remove(wrapper, SHOP.id)
+      expect(status(wrapper)).toBe('Removed.')
+      expect(document.activeElement).toBe(moreOf(wrapper, KIM.id).element)
+
+      // None left: Add account takes it.
+      await remove(wrapper, KIM.id)
+      expect(status(wrapper)).toBe('Removed.')
+      expect(document.activeElement?.textContent?.trim()).toBe('Add account')
+      expect(requests.filter((request) => request.method === 'DELETE').map((request) => request.path)).toEqual([HOME, SHOP, KIM].map((account) => `/api/v1/mail-accounts/${account.id}`))
       wrapper.unmount()
     })
   })
@@ -434,7 +490,8 @@ describe('SettingsAccountsView', () => {
     const wrapper = await mountView('/settings/accounts?provider=microsoft&state=state-1&code=code-1')
     await settle()
 
-    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    // Nothing is said politely: the page's own status line stays empty.
+    expect(wrapper.findAll('[role="status"]').map((status) => status.text())).toEqual([''])
     expect(wrapper.get('p[role="alert"]').text()).toBe('Calendars were not allowed at Microsoft, so they still do not sync. Mail is not affected.')
   })
 

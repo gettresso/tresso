@@ -30,8 +30,13 @@ const props = withDefaults(
      * ink to another form it has open: Save changes is quiet then, and saves all the same.
      */
     primary?: boolean
+    /**
+     * The id of what tells this form apart from another one open on the page: the title of its region, which names the
+     * account. Save changes and Undo changes are described by it.
+     */
+    describedby?: string
   }>(),
-  { primary: true },
+  { primary: true, describedby: undefined },
 )
 
 provideRequiredFields(accountSchema)
@@ -140,7 +145,7 @@ const dirty = computed(() => formValues.password !== '' || SAVED_PATHS.some((pat
 
 /** What is saved changed under a field the user had changed; their change is kept. */
 const changedElsewhere = ref(false)
-const CHANGED_ELSEWHERE = 'These settings were changed elsewhere while you were editing them. Your changes are kept; saving them replaces the other changes.'
+const CHANGED_ELSEWHERE = 'These settings were changed elsewhere while you were editing them. Saving keeps your changes to the fields you edited.'
 
 /**
  * Takes in what is saved now (`next`) without throwing away what was typed: a field the user did not change follows
@@ -176,9 +181,12 @@ watch(
   },
 )
 
-// Nothing left to save (the user typed it back, or saved it): the note about other changes has done its work.
+// Nothing left to save (the user typed it back, undid it or saved it): the note about other changes has done its work,
+// and a red line about changes that were not saved no longer has changes to be about.
 watch(dirty, (now) => {
-  if (!now) changedElsewhere.value = false
+  if (now) return
+  changedElsewhere.value = false
+  error.value = null
 })
 
 /** Puts every field back to what is saved now, without any message under it. */
@@ -262,10 +270,8 @@ async function showFailure(e: unknown): Promise<void> {
 
 async function send(values: AccountValues): Promise<void> {
   const changed = changes(values)
-  if (Object.keys(changed).length === 0) {
-    message.value = 'Nothing changed.'
-    return
-  }
+  // Nothing to send: what was typed went back to what is saved while the fields were checked.
+  if (Object.keys(changed).length === 0) return
   saving.value = true
   try {
     const account = await accounts.update(props.account.id, changed)
@@ -283,12 +289,13 @@ async function send(values: AccountValues): Promise<void> {
 const check = handleSubmit(send, () => void focusFirstInvalid())
 
 /**
- * Save changes is never `disabled`, so the focus stays on it through a save; while a save runs it is aria-disabled, and
- * a press (or Enter in a field) does nothing and announces nothing. Each attempt starts without what the last one said,
- * so "Saved." or a red line never stays next to an attempt that went another way.
+ * Save changes waits for a change: until something differs from what is saved, and while a save runs, it is
+ * aria-disabled (never `disabled`, so the focus stays on it through a save), and a press (or Enter in a field) does
+ * nothing and announces nothing. Each attempt starts without what the last one said, so "Saved." or a red line never
+ * stays next to an attempt that went another way.
  */
 function submit(): void {
-  if (saving.value) return
+  if (saving.value || !dirty.value) return
   message.value = null
   error.value = null
   void check()
@@ -308,7 +315,7 @@ function submit(): void {
           :aria-invalid="errors.displayName ? 'true' : undefined"
           :aria-describedby="errors.displayName ? `${id}-display-name-hint ${id}-display-name-error` : `${id}-display-name-hint`"
         />
-        <small :id="`${id}-display-name-hint`" class="hint">Recipients see: {{ displayName }} &lt;{{ account.emailAddress }}&gt;</small>
+        <small :id="`${id}-display-name-hint`" class="hint">Recipients see: <bdi>{{ displayName }}</bdi> &lt;<bdi>{{ account.emailAddress }}</bdi>&gt;</small>
         <small v-if="errors.displayName" :id="`${id}-display-name-error`" class="error">{{ errors.displayName }}</small>
       </div>
       <div class="field">
@@ -371,8 +378,17 @@ function submit(): void {
     <p v-if="message" class="done" role="status">{{ message }}</p>
 
     <div class="actions">
-      <button type="submit" class="button save" :class="primary ? 'button-primary' : 'button-quiet'" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined">Save changes</button>
-      <button type="button" class="button button-quiet undo" :aria-disabled="saving ? 'true' : undefined" @click="undo">Undo changes</button>
+      <button
+        type="submit"
+        class="button save"
+        :class="primary ? 'button-primary' : 'button-quiet'"
+        :aria-disabled="saving || !dirty ? 'true' : undefined"
+        :aria-busy="saving ? 'true' : undefined"
+        :aria-describedby="describedby"
+      >
+        Save changes
+      </button>
+      <button type="button" class="button button-quiet undo" :aria-disabled="saving ? 'true' : undefined" :aria-describedby="describedby" @click="undo">Undo changes</button>
     </div>
   </form>
 </template>
