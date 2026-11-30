@@ -38,7 +38,7 @@ const Shell = defineComponent({
 describe('SettingsSmartInboxEditView', () => {
   const requests: { method: string; path: string; body: unknown }[] = []
   /** How the next write answers: as the server would, not at all (no connection), refused, or held until released. */
-  let answer: 'normal' | 'offline' | 'refused' | 'held' = 'normal'
+  let answer: 'normal' | 'offline' | 'refused' | 'broken' | 'held' = 'normal'
   let release: (() => void) | null = null
   let router: Router
   let wrapper: VueWrapper | null = null
@@ -73,6 +73,9 @@ describe('SettingsSmartInboxEditView', () => {
         }
         if (answer === 'refused') {
           return new Response(JSON.stringify({ detail: 'You can have at most 50 smart inboxes' }), { status: 409 })
+        }
+        if (answer === 'broken') {
+          return new Response('Bad gateway', { status: 502 })
         }
         if (answer === 'held') {
           await new Promise<void>((resolve) => {
@@ -407,10 +410,30 @@ describe('SettingsSmartInboxEditView', () => {
     expect(page.get('.attention').text()).toBe('Your changes were not saved. You can have at most 50 smart inboxes.')
   })
 
+  it('says the connection sentence when the server answered without a reason', async () => {
+    answer = 'broken'
+    const page = await mountFor('invoices')
+
+    await page.get('input[value="know"]').setValue(true)
+    await submit(page)
+
+    expect(page.findAll('.attention').map((row) => row.text())).toEqual(['Your changes were not saved. Check your connection and save again.'])
+  })
+
+  it('gives the server\'s reason when a delete is refused', async () => {
+    answer = 'refused'
+    const page = await mountFor('invoices')
+
+    await openDelete(page)
+    await page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
+    await settle()
+
+    expect(page.findAll('.attention').map((row) => row.text())).toEqual(['The smart inbox was not deleted. You can have at most 50 smart inboxes.'])
+  })
+
   it('cancels back to the list with focus on the link that opened the page', async () => {
     const page = await mountFor('invoices')
 
-    await page.get('#smart-inbox-name').setValue('Bills')
     const cancel = page.findAll('a').find((link) => link.text() === 'Cancel')!
     expect(cancel.attributes('href')).toBe('/settings/smart-inboxes')
     await cancel.trigger('click')
@@ -419,6 +442,142 @@ describe('SettingsSmartInboxEditView', () => {
     expect(requests).toEqual([])
     expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
     expect(active()?.textContent).toBe('Edit Invoices')
+  })
+
+  function discardQuestion(page: VueWrapper) {
+    return page.find('.confirm[role="alertdialog"]')
+  }
+
+  async function reply(page: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
+    await discardQuestion(page).findAll('button').find((button) => button.text() === label)!.trigger('click')
+    await settle()
+  }
+
+  it('asks before Cancel throws changes away, and keeping them stays on the page', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('#smart-inbox-name').setValue('Bills')
+    const cancel = page.findAll('a').find((link) => link.text() === 'Cancel')!
+    ;(cancel.element as HTMLAnchorElement).focus()
+    await cancel.trigger('click')
+    await settle()
+
+    const ask = discardQuestion(page)
+    expect(ask.exists()).toBe(true)
+    expect(ask.get('.title').text()).toBe('Discard your changes to Invoices?')
+    expect(ask.get('.title [dir="auto"]').text()).toBe('Invoices')
+    expect(ask.text()).toContain('They were not saved.')
+    expect(active()?.textContent).toBe('Keep editing')
+
+    await reply(page, 'Keep editing')
+
+    expect(discardQuestion(page).exists()).toBe(false)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+    expect((page.get('#smart-inbox-name').element as HTMLInputElement).value).toBe('Bills')
+    expect(active()).toBe(cancel.element)
+    expect(requests).toEqual([])
+  })
+
+  it('discards the changes on Cancel and goes back to the list', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('#smart-inbox-name').setValue('Bills')
+    await page.findAll('a').find((link) => link.text() === 'Cancel')!.trigger('click')
+    await settle()
+    await reply(page, 'Discard changes')
+
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('Edit Invoices')
+    expect(requests).toEqual([])
+  })
+
+  it('asks before Back leaves a new smart inbox with something typed', async () => {
+    const page = await mountFor('new')
+
+    await page.get('#smart-inbox-name').setValue('Partners')
+    const back = page.get('a[aria-label="Back to smart inboxes"]')
+    await back.trigger('click')
+    await settle()
+
+    expect(discardQuestion(page).get('.title').text()).toBe('Discard this new smart inbox?')
+    await reply(page, 'Keep editing')
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+    expect((page.get('#smart-inbox-name').element as HTMLInputElement).value).toBe('Partners')
+
+    await back.trigger('click')
+    await settle()
+    await reply(page, 'Discard changes')
+
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    expect(active()?.textContent).toBe('New smart inbox')
+    expect(requests).toEqual([])
+  })
+
+  it('asks before the settings menu or any other navigation leaves changes behind', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('input[value="know"]').setValue(true)
+    await page.get('nav a').trigger('click')
+    await settle()
+
+    expect(discardQuestion(page).exists()).toBe(true)
+    await reply(page, 'Keep editing')
+    expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+    expect((page.get('input[value="know"]').element as HTMLInputElement).checked).toBe(true)
+
+    void router.push({ name: 'settings-batches' })
+    await settle()
+    expect(discardQuestion(page).exists()).toBe(true)
+    await reply(page, 'Discard changes')
+
+    expect(router.currentRoute.value.name).toBe('settings-batches')
+    expect(requests).toEqual([])
+  })
+
+  it('asks before the same page opens another smart inbox', async () => {
+    const page = await mountFor('invoices')
+
+    await page.get('#smart-inbox-name').setValue('Bills')
+    void router.push({ name: 'settings-smart-inbox', params: { smartInboxId: 'newsletters' } })
+    await settle()
+
+    expect(discardQuestion(page).exists()).toBe(true)
+    await reply(page, 'Discard changes')
+
+    expect(router.currentRoute.value.params.smartInboxId).toBe('newsletters')
+    expect((page.get('#smart-inbox-name').element as HTMLInputElement).value).toBe('Newsletters')
+  })
+
+  it('does not ask when nothing changed, after a save, after a delete, or when the smart inbox was deleted elsewhere', async () => {
+    const untouched = await mountFor('invoices')
+    await untouched.get('nav a').trigger('click')
+    await settle()
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    untouched.unmount()
+
+    const saved = await mountFor('invoices')
+    await saved.get('#smart-inbox-name').setValue('Bills')
+    await submit(saved)
+    expect(discardQuestion(saved).exists()).toBe(false)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    saved.unmount()
+
+    const deleted = await mountFor('invoices')
+    await deleted.get('#smart-inbox-name').setValue('Bills')
+    await openDelete(deleted)
+    await deleted.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!.trigger('click')
+    await settle()
+    expect(discardQuestion(deleted).exists()).toBe(false)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    deleted.unmount()
+
+    const elsewhere = await mountFor('newsletters')
+    await elsewhere.get('#smart-inbox-name').setValue('Letters')
+    const mail = useMailStore()
+    mail.smartInboxes = mail.smartInboxes.filter((smartInbox) => smartInbox.id !== 'newsletters')
+    await settle()
+    expect(discardQuestion(elsewhere).exists()).toBe(false)
+    expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
   })
 
   it('cancels a new smart inbox with focus on New smart inbox', async () => {
