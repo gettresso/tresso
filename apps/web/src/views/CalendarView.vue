@@ -62,13 +62,18 @@ const VIEWS: { kind: CalendarViewKind; label: string; key: string }[] = [
   { kind: 'agenda', label: 'Agenda', key: '4' },
 ]
 
+/** Why the event a link named is not open (see openLink), shown above the view until it moves or an event opens. */
+const linkNotice = ref<string | null>(null)
+
 // The route says which view and day are on screen, so the back button and links work.
 watch(
   () => [route.params.view, route.params.date] as const,
-  ([view, date]) => {
+  ([view, date], before) => {
     const kind = typeof view === 'string' && VIEWS.some((entry) => entry.kind === view) ? (view as CalendarViewKind) : calendar.view
     const day = typeof date === 'string' ? parseWall(date) : null
     calendar.show(kind, day ?? undefined)
+    // Another view or day, not only another address (a link taken out of it): the notice is about what was there.
+    if (before !== undefined && (before[0] !== view || before[1] !== date)) linkNotice.value = null
   },
   { immediate: true },
 )
@@ -130,6 +135,8 @@ onBeforeUnmount(() => {
 
 // Selection and detail
 const selectedKey = ref<string | null>(null)
+/** The occurrence a link opened (see openLink): its panel's heading takes the focus once the panel shows it. */
+const focusLinked = ref<string | null>(null)
 const listed = computed(() => calendar.occurrences.find((occurrence) => occurrence.key === selectedKey.value) ?? null)
 /** An occurrence the server read for an old range comes without its full event; the detail fetches it. */
 const completed = ref<Occurrence | null>(null)
@@ -152,6 +159,8 @@ const status = ref('')
 function open(occurrence: Occurrence | TodoBlock): void {
   selectedKey.value = occurrence.key
   actionError.value = null
+  focusLinked.value = null
+  linkNotice.value = null
 }
 
 // The time planned for a todo: plan it again, give it back, or check the todo off.
@@ -183,47 +192,88 @@ async function onTodo(action: 'plan' | 'unplan' | 'done'): Promise<void> {
 function closeDetail(): void {
   const key = selectedKey.value
   selectedKey.value = null
+  focusLinked.value = null
   // Focus goes back to the block the detail was about.
   requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-key="${CSS.escape(key ?? '')}"]`)?.focus())
 }
 
 /**
  * The occurrence a link names: where a calendar notification leads (/calendar/events/{id}?occurrence={key}, which the
- * router hands this view as `event` and `occurrence` in its query). The view moves to its day and opens it once the copy
- * on this device has it; when the copy synced without it, the view stays where it is and says so.
+ * router hands this view as `event` and `occurrence` in its query). The view moves to its day and opens it, and the
+ * panel's heading takes the focus so the event is announced. The copy on this device may not have it yet (a clicked
+ * notification can be quicker than the delta, a tab in the background may be behind), so as the reading pane does for
+ * a conversation it pulls once, and only a read of the copy begun after a pull sent after the link came tells that the
+ * event is gone; the view then stays where it is and says so. Known limit (see calendar.named): a link to a series
+ * whose occurrence a row of its own moved more than two days away, or to such a row removed since, is taken for gone.
  */
 const link = computed(() => {
   const { event, occurrence } = route.query
   if (typeof event !== 'string' || event === '') return null
   return { eventId: event, recurrenceId: typeof occurrence === 'string' && occurrence !== '' ? occurrence : null }
 })
+/** The link being looked for, as `event:occurrence`; null while there is none. */
+let linked: string | null = null
+/** The requests for the delta sent when that link came (see mail.pulledAsOf). */
+let sentAtLink = 0
+/** Whether a pull was asked for that link, because the copy did not have its event: it is asked once. */
+let pulledForLink = false
 /** Raised by every look for a linked occurrence, so only the newest one acts. */
 let linking = 0
 async function openLink(): Promise<void> {
   const wanted = link.value
+  const key = wanted === null ? null : `${wanted.eventId}:${wanted.recurrenceId ?? ''}`
+  if (key !== linked) {
+    linked = key
+    // A new link starts afresh; one that went (this view took it out of the address) leaves its notice.
+    if (key !== null) {
+      sentAtLink = mail.deltaRequestsSent()
+      pulledForLink = false
+      linkNotice.value = null
+    }
+  }
   if (wanted === null || !mail.ready) return
   const mine = ++linking
+  // Taken before the read: a pull that ends while it runs may have stored the event after the read looked.
+  const afterPull = mail.pulledAsOf > sentAtLink
   let found: Occurrence | null
   try {
     found = await calendar.named(wanted.eventId, wanted.recurrenceId)
   } catch (error) {
     // The copy could not be read (it is closing, say); the next change of the copy looks again.
     console.error('Reading the linked event from the copy on this device failed', error)
-    if (mine === linking) status.value = 'This event could not be opened.'
+    if (mine === linking) linkNotice.value = 'This event could not be opened.'
     return
   }
-  const still = link.value
-  if (mine !== linking || still === null || still.eventId !== wanted.eventId || still.recurrenceId !== wanted.recurrenceId) return
+  if (mine !== linking || linked !== key) return
   if (found !== null) {
     go(calendar.view, toWall(found.start, calendar.zone))
     open(found)
-  } else if (mail.synced) {
-    status.value = 'This event is no longer in your calendar, or its calendar is hidden.'
+    focusLinked.value = found.key
+  } else if (afterPull) {
+    linkNotice.value = 'This event is no longer in your calendar, or its calendar is hidden.'
     void router.replace({ name: 'calendar', params: route.params })
+  } else if (!pulledForLink) {
+    // Not here (yet): pull now, so it either arrives or is known to be gone.
+    pulledForLink = true
+    void mail.syncNow()
+  } else if (mail.syncState === 'error') {
+    // That pull failed (offline, the server unreachable): the link stays, and a pull that works opens the event.
+    linkNotice.value = 'This event opens once Tresso can sync again.'
   }
 }
-// Again as the copy opens, syncs and changes: a link may come before the copy on this device has its event.
-watch([link, () => mail.ready, () => mail.synced, () => mail.calendarRevision], () => void openLink(), { immediate: true })
+// Again as the copy opens, pulls, changes and fails to sync: a link may come before the copy on this device has its event.
+watch([link, () => mail.ready, () => mail.pulledAsOf, () => mail.calendarRevision, () => mail.syncState], () => void openLink(), { immediate: true })
+
+/** Moves the focus to the heading of the panel a link opened, once the panel shows that occurrence. */
+function focusLinkedTitle(): void {
+  if (focusLinked.value === null || selected.value?.key !== focusLinked.value) return
+  // The panel may still be waiting for another one to leave (Transition out-in); its after-enter tries again.
+  const title = document.querySelector<HTMLElement>('.detail-panel #detail-title')
+  if (title === null) return
+  focusLinked.value = null
+  title.focus()
+}
+watch([selected, focusLinked], focusLinkedTitle, { flush: 'post' })
 
 // Editor
 const editor = ref<EditorTarget | null>(null)
@@ -490,6 +540,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', closeRailOutside
       </header>
 
       <p v-if="calendar.notice" class="empty" role="status">{{ calendar.notice }}</p>
+      <p v-if="linkNotice" class="empty link-notice" role="status">{{ linkNotice }}</p>
       <CalendarAccessNotices v-if="mail.ready" :accounts="mail.accounts" :calendars="calendar.calendars" />
 
       <TimeGrid
@@ -554,7 +605,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', closeRailOutside
       <p class="visually-hidden" role="status" aria-live="polite">{{ status }}</p>
     </main>
 
-    <Transition name="panel" mode="out-in" @before-leave="panelLeaving = true" @after-leave="panelLeaving = false">
+    <Transition name="panel" mode="out-in" @before-leave="panelLeaving = true" @after-leave="panelLeaving = false" @after-enter="focusLinkedTitle">
       <EventDetail
         v-if="selected"
         class="detail-panel"

@@ -71,7 +71,8 @@ function initials(name: string | null, address: string): string {
   <aside class="detail" role="dialog" aria-modal="false" aria-labelledby="detail-title" :style="calendarColor(calendar)" @keydown.esc.stop="emit('close')">
     <header class="header">
       <span class="swatch" aria-hidden="true"></span>
-      <h2 id="detail-title">{{ event.summary || 'Untitled event' }}</h2>
+      <!-- Focusable for script only: the calendar moves the focus here when a link (a notification) opened the event. -->
+      <h2 id="detail-title" tabindex="-1">{{ event.summary || 'Untitled event' }}</h2>
       <button type="button" class="button button-quiet icon" aria-label="Close" @click="emit('close')"><AppIcon name="close" /></button>
     </header>
 
