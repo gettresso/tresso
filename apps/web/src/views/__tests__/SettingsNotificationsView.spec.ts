@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { ApiError } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import SettingsNotificationsView from '../SettingsNotificationsView.vue'
 
@@ -52,6 +53,10 @@ describe('SettingsNotificationsView', () => {
   let settings: Record<string, unknown>
   let failPatch: boolean
   let failGet: boolean
+  /** A PATCH the server refuses with this answer. */
+  let refusePatch: Response | null
+  /** While set, a GET waits for it: the read is in flight. */
+  let getGate: Promise<void> | null
   /** While set, a PATCH waits for it: the save is in flight. */
   let patchGate: Promise<void> | null
 
@@ -63,6 +68,8 @@ describe('SettingsNotificationsView', () => {
     requests.length = 0
     failPatch = false
     failGet = false
+    refusePatch = null
+    getGate = null
     patchGate = null
     settings = { channelsByKind: { brief: ['email'] }, holdMailInMeetings: true, mailPreviews: true }
     vi.stubGlobal('Notification', { permission: 'default' })
@@ -73,11 +80,13 @@ describe('SettingsNotificationsView', () => {
         const method = init?.method ?? 'GET'
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined
         requests.push({ method, path: url.pathname, body })
+        if (method === 'GET' && getGate !== null) await getGate
         if (method === 'GET' && failGet) {
           return new Response(JSON.stringify({ detail: 'The settings could not be read.' }), { status: 400 })
         }
         if (method === 'PATCH') {
           if (failPatch) throw new TypeError('Failed to fetch')
+          if (refusePatch !== null) return refusePatch
           if (patchGate !== null) await patchGate
           if (body !== undefined) {
             const channelsByKind = { ...(settings.channelsByKind as object), ...(body.channelsByKind as object) }
@@ -111,6 +120,10 @@ describe('SettingsNotificationsView', () => {
     await settle()
 
     expect(wrapper.get('h2').text()).toBe('Notifications')
+    // Every row's line is a sentence: none is cut to one line.
+    const rows = wrapper.findAll('[role="listitem"]')
+    expect(rows).toHaveLength(5)
+    expect(rows.every((row) => row.get('.main').classes('wrap'))).toBe(true)
     const titles = ['Phone', 'Desktop app and browsers', 'Email']
     expect(titles.map((title) => switchFor(wrapper, title).attributes('aria-checked'))).toEqual(['true', 'true', 'false'])
 
@@ -170,7 +183,9 @@ describe('SettingsNotificationsView', () => {
 
     const previews = switchFor(wrapper, 'Show message content')
     expect(previews.attributes('aria-checked')).toBe('true')
-    expect(wrapper.get(`#${previews.attributes('aria-describedby')}`).text()).toContain('pass through Expo, Apple and Google unencrypted')
+    expect(wrapper.get(`#${previews.attributes('aria-describedby')}`).text()).toBe(
+      'Sender, subject and first words; on a phone these pass through Expo, Apple and Google unencrypted. Off, a notification only says which account has new mail.',
+    )
     await previews.trigger('click')
     await saveButton(wrapper).trigger('click')
     await settle()
@@ -207,6 +222,9 @@ describe('SettingsNotificationsView', () => {
     expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
     const email = switchFor(wrapper, 'Email')
     expect(email.attributes('aria-disabled')).toBe('true')
+    // A locked switch says why, to a screen reader too.
+    expect(email.attributes('aria-describedby')?.split(' ')).toContain('notify-saving')
+    expect(wrapper.get('#notify-saving').text()).toBe('Your changes are being saved.')
     await email.trigger('click')
     expect(email.attributes('aria-checked')).toBe('true')
     await saveButton(wrapper).trigger('click')
@@ -217,6 +235,35 @@ describe('SettingsNotificationsView', () => {
     await settle()
     expect(wrapper.get('.result').text()).toBe('Saved.')
     expect(switchFor(wrapper, 'Email').attributes('aria-disabled')).toBeUndefined()
+    expect(switchFor(wrapper, 'Email').attributes('aria-describedby')).toBe('notify-email-line')
+  })
+
+  it('gives the server’s reason when it refused the save with one', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    refusePatch = new Response(JSON.stringify({ detail: 'Email notifications need a confirmed notification address.' }), { status: 422 })
+    await switchFor(wrapper, 'Email').trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    expect(wrapper.get('.attention').text()).toBe('Your changes were not saved. Email notifications need a confirmed notification address.')
+    expect(switchFor(wrapper, 'Email').attributes('aria-checked')).toBe('true')
+    expect(saveButton(wrapper).attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('says the plain sentence when the server refused the save without a reason', async () => {
+    const wrapper = mount(SettingsNotificationsView)
+    await settle()
+
+    refusePatch = new Response('', { status: 500 })
+    await switchFor(wrapper, 'Email').trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await settle()
+
+    const text = wrapper.get('.attention').text()
+    expect(text).toBe('Your changes were not saved. Check your connection and save again.')
+    expect(text).not.toContain('Request to')
   })
 
   it('says a failed save plainly and keeps the unsaved choice ready to save again', async () => {
@@ -252,10 +299,22 @@ describe('SettingsNotificationsView', () => {
     expect(wrapper.findAll('[role="switch"]')).toHaveLength(0)
     expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
 
-    // A read that fails again keeps the row and its button.
+    // Busy while it reads: a second press is ignored.
+    const gets = () => requests.filter((request) => request.method === 'GET' && request.path === '/api/v1/notification-settings').length
+    const before = gets()
+    let release: () => void = () => undefined
+    getGate = new Promise<void>((resolve) => (release = resolve))
     await row.get('button').trigger('click')
+    expect(wrapper.get('.attention').attributes('aria-busy')).toBe('true')
+    await wrapper.get('.attention button').trigger('click')
+    getGate = null
+    release()
     await settle()
-    expect(wrapper.find('.attention').exists()).toBe(true)
+    expect(gets()).toBe(before + 1)
+
+    // A read that fails again keeps the row and its button, and the row says so.
+    expect(wrapper.get('.attention').attributes('aria-busy')).toBeUndefined()
+    expect(wrapper.get('.attention').text()).toContain('Your notification settings could still not be loaded. Check your connection and try again.')
 
     failGet = false
     await wrapper.get('.attention button').trigger('click')
@@ -299,7 +358,7 @@ describe('SettingsNotificationsView', () => {
 
       expect(webPush.enableWebPush).toHaveBeenCalledOnce()
       expect(vi.mocked(webPush.enableWebPush).mock.calls[0]![2]).toBe('user-1')
-      expect(card.text()).toContain('On. Notifications come here, also while Tresso is closed.')
+      expect(card.text()).toContain('On. Notifications come here, also while Tresso is closed. If you also use the Tresso app here, you get each one twice.')
       expect(card.get('button').text()).toBe('Turn off')
       expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
       expect(requests.some((request) => request.method === 'PATCH')).toBe(false)
@@ -350,6 +409,40 @@ describe('SettingsNotificationsView', () => {
       await settle()
 
       expect(card.get('.attention').text()).toBe('This Tresso server does not send browser notifications (it has no Web Push key).')
+    })
+
+    it('gives the server’s reason when registering this browser was refused with one', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      vi.mocked(webPush.enableWebPush).mockRejectedValue(await ApiError.fromResponse('/api/v1/notification-devices', new Response(JSON.stringify({ detail: 'You have too many devices.' }), { status: 422 })))
+
+      const card = wrapper.get('[aria-label="This browser"]')
+      await card.get('button').trigger('click')
+      await settle()
+
+      expect(card.get('.attention').text()).toBe('You have too many devices.')
+    })
+
+    it('says the plain sentence when this browser could not be set up for another reason', async () => {
+      const wrapper = mount(SettingsNotificationsView)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      vi.mocked(webPush.enableWebPush).mockRejectedValue(await ApiError.fromResponse('/api/v1/notification-devices', new Response('', { status: 503 })))
+
+      const card = wrapper.get('[aria-label="This browser"]')
+      await card.get('button').trigger('click')
+      await settle()
+      expect(card.get('.attention').text()).toBe('This browser could not be set up. Check your connection and try again.')
+
+      vi.mocked(webPush.disableWebPush).mockRejectedValue(new TypeError('Failed to fetch'))
+      vi.mocked(webPush.enableWebPush).mockResolvedValue(undefined)
+      vi.mocked(webPush.currentSubscription).mockResolvedValue({} as PushSubscription)
+      await card.get('button').trigger('click')
+      await settle()
+      await card.get('button').trigger('click')
+      await settle()
+      expect(card.get('.attention').text()).toBe('This browser could not be set up. Check your connection and try again.')
     })
 
     it('ignores a second press while it is busy', async () => {
