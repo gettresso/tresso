@@ -44,6 +44,10 @@ const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
 
 const newButton = ref<HTMLButtonElement | null>(null)
+const discardButton = ref<HTMLButtonElement | null>(null)
+const saveButton = ref<HTMLButtonElement | null>(null)
+/** A signature picked in the list while a delete ran: it opens once the delete succeeded, and is dropped otherwise. */
+let heldPick: string | null = null
 const nameInput = ref<HTMLInputElement | null>(null)
 const moreMenu = ref<InstanceType<typeof MenuButton> | null>(null)
 const keepButton = ref<HTMLButtonElement | null>(null)
@@ -117,9 +121,12 @@ function reset(): void {
   confirmingRemoval.value = false
 }
 
-function select(id: string | null): void {
+/** Opens a signature. `keepResult` keeps the result of a save that the switch waited for, so it is still announced. */
+function select(id: string | null, keepResult = false): void {
   selectedId.value = id
-  message.value = null
+  if (!keepResult) {
+    message.value = null
+  }
   error.value = null
   reset()
 }
@@ -136,26 +143,48 @@ async function focusMore(): Promise<void> {
   ;(more ?? newButton.value)?.focus()
 }
 
-/** Opens another signature, once changes to this one are discarded or there are none. */
-async function pick(id: string): Promise<void> {
-  if (id === selectedId.value || !(await confirmLeave())) {
-    return
-  }
-  select(id)
+async function focusSelectedOption(): Promise<void> {
   await nextTick()
   listbox.value?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')?.focus()
 }
 
-async function startNew(): Promise<void> {
+/**
+ * Opens another signature, once changes to this one are discarded or there are none. While a save runs it waits for
+ * the save (through the guard) and keeps its result announced; while a delete runs the pick waits for the delete.
+ */
+async function pick(id: string): Promise<void> {
+  if (id === selectedId.value) {
+    return
+  }
+  if (deleting.value) {
+    heldPick = id
+    return
+  }
+  const afterSave = saving.value
   if (!(await confirmLeave())) {
+    return
+  }
+  select(id, afterSave)
+  await focusSelectedOption()
+}
+
+/** New signature is aria-disabled while a save or a delete runs: a press then does nothing. */
+async function startNew(): Promise<void> {
+  if (busy.value || !(await confirmLeave())) {
     return
   }
   select(NEW)
   await focusName()
 }
 
-/** Discard changes goes away with the changes: the focus moves to the name, the first field of the editor. */
+/**
+ * Discard changes goes away with the changes: the focus moves to the name, the first field of the editor. It is
+ * aria-disabled while a save or a delete runs, and a press then does nothing.
+ */
 function discard(): void {
+  if (busy.value) {
+    return
+  }
   reset()
   void focusName()
 }
@@ -290,8 +319,24 @@ const save = handleSubmit((current) => {
  * the shortcut) does nothing and announces nothing.
  */
 function submit(): void {
-  if (selectedId.value !== null && !saveUnavailable.value) {
-    void save()
+  if (selectedId.value === null || saveUnavailable.value) {
+    return
+  }
+  const fromDiscard = discardButton.value !== null && document.activeElement === discardButton.value
+  void save().then(async () => {
+    // Saved from Discard changes (with the shortcut): that button went with the changes, so the focus goes to Save.
+    await nextTick()
+    if (fromDiscard && (document.activeElement === null || document.activeElement === document.body)) {
+      saveButton.value?.focus()
+    }
+  })
+}
+
+/** More is unavailable while a save or a delete runs: a press does not open its menu. */
+function refuseWhileBusy(event: MouseEvent): void {
+  if (busy.value) {
+    event.preventDefault()
+    event.stopPropagation()
   }
 }
 
@@ -316,7 +361,7 @@ function keep(): void {
 }
 
 function chooseMore(item: string): void {
-  if (item === 'delete') {
+  if (item === 'delete' && !busy.value) {
     void askRemoval()
   }
 }
@@ -327,17 +372,24 @@ async function remove(): Promise<void> {
     return
   }
 
+  let picked = false
   const done = await run(
     async () => {
       await store.remove(id)
-      select(store.signatures.find((s) => s.id !== id)?.id ?? null)
+      // A signature picked meanwhile opens instead of the next one.
+      const asked = heldPick
+      picked = asked !== null && asked !== id && store.signatures.some((s) => s.id === asked)
+      select(picked ? asked : (store.signatures.find((s) => s.id !== id)?.id ?? null))
     },
     'Signature deleted.',
     true,
   )
-  // The question closed with the signature: the focus goes to the next one's More button, or to New signature.
+  // A pick made during a delete that failed is dropped: the signature stays open with its question.
+  heldPick = null
+  // The question closed with the signature: the focus goes to the picked signature, else the next one's More button,
+  // or to New signature.
   if (done) {
-    await focusMore()
+    await (picked ? focusSelectedOption() : focusMore())
   }
 }
 
@@ -358,19 +410,29 @@ function saveShortcut(event: KeyboardEvent): void {
         <p>Signatures in HTML, the same on every device.</p>
       </div>
       <span class="status" role="status">{{ message }}</span>
-      <button v-if="selectedId !== null && dirty" type="button" class="button button-quiet quiet" :disabled="busy" @click="discard">Discard changes</button>
+      <button
+        v-if="selectedId !== null && dirty"
+        ref="discardButton"
+        type="button"
+        class="button button-quiet quiet"
+        :aria-disabled="busy ? 'true' : undefined"
+        @click="discard"
+      >
+        Discard changes
+      </button>
       <button
         ref="newButton"
         type="button"
         class="button new"
         :class="newIsPrimary ? 'button-primary' : 'button-quiet quiet'"
-        :disabled="busy"
+        :aria-disabled="busy ? 'true' : undefined"
         @click="startNew"
       >
         New signature
       </button>
       <button
         v-if="selectedId !== null"
+        ref="saveButton"
         type="submit"
         form="signature-form"
         class="button button-primary save"
@@ -428,10 +490,11 @@ function saveShortcut(event: KeyboardEvent): void {
             ref="moreMenu"
             variant="more"
             class="more"
+            :class="{ unavailable: busy }"
             :label="moreLabel"
             :menu-label="moreLabel"
             :items="MORE_ITEMS"
-            :disabled="busy"
+            @click.capture="refuseWhileBusy"
             @choose="chooseMore"
           />
         </div>
@@ -560,6 +623,21 @@ h2 {
 .save[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
+}
+/* Discard changes, New signature and More while a save or a delete runs: dimmed alike, and a press does nothing. */
+.header .button[aria-disabled='true'],
+.more.unavailable {
+  opacity: 0.4;
+  cursor: default;
+}
+.new.button-primary[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.quiet[aria-disabled='true']:hover {
+  background: transparent;
+}
+.header .button[aria-disabled='true']:active {
+  transform: none;
 }
 .save[aria-disabled='true']:hover {
   background: var(--ink);

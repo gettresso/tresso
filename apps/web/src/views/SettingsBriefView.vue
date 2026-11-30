@@ -422,8 +422,11 @@ h2 {
 .time[aria-invalid='true'] {
   border-color: var(--danger);
 }
-/* Read only while a save runs: dimmed as the page's other controls that wait (Save). */
-.time[readonly] {
+/*
+ * Read only while a save runs: dimmed as the page's other controls that wait (Save). Not while the brief is off: then
+ * its row is dimmed already, and both would multiply.
+ */
+.time[readonly]:not(:disabled) {
   opacity: 0.4;
   cursor: default;
 }

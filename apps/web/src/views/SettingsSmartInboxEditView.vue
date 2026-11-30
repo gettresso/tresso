@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter, type RouteLocationNormalized, type RouteLocationRaw } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
@@ -101,22 +101,35 @@ function describedWhileSaving(...ids: (string | null | undefined)[]): string | u
 }
 
 /**
- * Where the user asked to go while a save ran (a link, the settings menu, Back in the browser). The guard holds that
- * navigation until the save is over; once the save stored the form, the page goes there instead of back to the list.
+ * The user's own navigation away from this page that has not ended yet (a link, the settings menu, Back or Forward in
+ * the browser), held by the question about the changes, by a save or by a delete. When a save or a delete that it
+ * waited for succeeds, that navigation goes ahead with its own kind (push, replace, Back) and the page does not go
+ * back to the list by itself. It is forgotten once it ends, whether it arrived, was stopped or was replaced.
  */
-let leaveAsked: string | null = null
+let heldLeave: RouteLocationNormalized | null = null
 /** Navigations this page starts itself (back to the list after a save or a delete): they are not the user's. */
 let leavingOnPurpose = 0
+/** While a delete runs: its outcome, which a leave asked for meanwhile waits for (true once it deleted). */
+let deleteOutcome: Promise<boolean> | null = null
 
-function noteLeave(to: RouteLocationNormalized): true {
-  if (saving.value && leavingOnPurpose === 0) {
-    leaveAsked = to.fullPath
+function holdLeave(to: RouteLocationNormalized): true | Promise<boolean> {
+  if (leavingOnPurpose > 0) {
+    return true
   }
-  return true
+  heldLeave = to
+  // A delete on its way: the leave goes once the smart inbox is deleted, and is dropped when the delete failed.
+  return deleteOutcome ?? true
 }
-// Registered before the guard, so they see a navigation before the guard holds it.
-onBeforeRouteLeave((to) => noteLeave(to))
-onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : noteLeave(to)))
+// Registered before the guard, so they see a navigation before the guard holds it, and a delete holds it first.
+onBeforeRouteLeave((to) => holdLeave(to))
+onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : holdLeave(to)))
+onScopeDispose(
+  router.afterEach((to) => {
+    if (to === heldLeave) {
+      heldLeave = null
+    }
+  }),
+)
 
 /**
  * Changes are never thrown away silently: leaving the page (Cancel, Back, the settings menu, any in-app navigation)
@@ -142,6 +155,8 @@ const nameInput = ref<HTMLInputElement | null>(null)
 const instructionsInput = ref<HTMLTextAreaElement | null>(null)
 const more = ref<InstanceType<typeof MenuButton> | null>(null)
 const keepButton = ref<HTMLButtonElement | null>(null)
+const includeField = ref<InstanceType<typeof SenderListField> | null>(null)
+const excludeField = ref<InstanceType<typeof SenderListField> | null>(null)
 
 onMounted(() => void batches.load())
 
@@ -189,8 +204,14 @@ watch(
       return
     }
     const switched = previous === undefined || previous[0] !== id.value || previous[1] === null
-    if (switched || (!saving.value && !meta.value.dirty)) {
+    if (switched) {
       reset()
+      return
+    }
+    // A newer copy of the same smart inbox (a sync): the form follows it while it holds no changes of its own, without
+    // closing an open question. Not while a delete runs: the delete decides what happens to the page.
+    if (!saving.value && !deleting.value && !meta.value.dirty) {
+      resetForm({ values: saved() })
     }
   },
   { immediate: true },
@@ -295,6 +316,10 @@ async function follow(event: MouseEvent): Promise<void> {
     return
   }
   event.preventDefault()
+  // A delete on its way leaves for the list by itself once it deleted; when it failed the page stays.
+  if (deleteOutcome !== null) {
+    return
+  }
   if (await discardGuard.confirmLeave()) {
     await leave(id.value)
   }
@@ -304,7 +329,6 @@ const submit = handleSubmit(
   async (current) => {
     saving.value = true
     failure.value = null
-    leaveAsked = null
     try {
       let target = id.value
       if (isNew.value) {
@@ -317,11 +341,9 @@ const submit = handleSubmit(
       }
       // Saved: the form holds what the server has, so another device's change is followed again.
       resetForm({ values: current })
-      // The user asked to go elsewhere meanwhile: that wins over the way back to the list. When it does not get there
-      // (another guard stopped it), the page still leaves this form.
-      const asked = leaveAsked
-      leaveAsked = null
-      if (asked !== null && (await navigateOnPurpose(() => router.push(asked))) === undefined) {
+      // A navigation of the user's waits for this save (asked during it, or held by the question when Save was pressed):
+      // the guard lets it go now that the form is saved, with its own kind, and the page does not go to the list.
+      if (heldLeave !== null) {
         return
       }
       await leave(target)
@@ -334,32 +356,12 @@ const submit = handleSubmit(
         failure.value = failureText('Your changes were not saved.', 'save again', e)
       }
     } finally {
-      // After a failure a leave asked meanwhile is answered by the question about the changes that are left.
-      leaveAsked = null
+      // After a failure a leave that waited is answered by the question about the changes that are left.
       saving.value = false
     }
   },
   () => void focusFirstInvalid(),
 )
-
-/**
- * A sender list while a save runs: it takes no input, so nothing in it changes. Typing, a paste or a drop, Enter, a
- * comma, Backspace and a chip's Remove do nothing, and leaving the field keeps what was typed there without adding it,
- * so it can still be added once the save is over. Moving through the list (Tab, the arrow keys) and copying still work.
- */
-function holdWhileSaving(event: Event): void {
-  if (!saving.value) {
-    return
-  }
-  if (event instanceof KeyboardEvent && !(event.key === 'Enter' || event.key === 'Backspace' || event.key === 'Delete' || (event.key.length === 1 && !event.metaKey && !event.ctrlKey))) {
-    return
-  }
-  if (event.type === 'click' && !(event.target instanceof Element && event.target.closest('button') !== null)) {
-    return
-  }
-  event.preventDefault()
-  event.stopPropagation()
-}
 
 /** The verdict picked in the group; while a save runs the group shows the verdict of the form again. */
 function pickVerdict(option: Verdict, event: Event): void {
@@ -374,6 +376,10 @@ function pickVerdict(option: Verdict, event: Event): void {
 }
 
 function save(): void {
+  // An address still typed in a sender list goes with the save (a save from the keyboard does not leave the field
+  // first). While a save runs the lists keep it for after.
+  includeField.value?.commit()
+  excludeField.value?.commit()
   if (canSave.value) {
     void submit()
   }
@@ -404,14 +410,28 @@ async function remove(): Promise<void> {
   deleting.value = true
   failure.value = null
   removing = true
+  let decide!: (deleted: boolean) => void
+  deleteOutcome = new Promise<boolean>((resolve) => {
+    decide = resolve
+  })
   try {
     await store.remove(id.value)
+    if (heldLeave !== null) {
+      // The user asked to go elsewhere meanwhile: that navigation goes now, with nothing left to ask about.
+      resetForm()
+      decide(true)
+      return
+    }
+    decide(true)
     await leave(null)
   } catch (e) {
     removing = false
-    // The question stays, with focus on its Delete button, so it can be tried again or kept.
+    // A leave asked meanwhile is dropped. The question stays, with focus on its Delete button, so it can be tried
+    // again or kept.
+    decide(false)
     failure.value = failureText('The smart inbox was not deleted.', 'try again', e)
   } finally {
+    deleteOutcome = null
     deleting.value = false
   }
 }
@@ -520,47 +540,29 @@ function saveShortcut(event: KeyboardEvent): void {
       <div class="card padded lists">
         <div class="field">
           <FieldLabel name="includeSenders" tag="label" for="include-senders">Always include</FieldLabel>
-          <div
-            class="senders-lock"
-            role="group"
-            :aria-disabled="saving ? 'true' : undefined"
-            @keydown.capture="holdWhileSaving"
-            @beforeinput.capture="holdWhileSaving"
-            @paste.capture="holdWhileSaving"
-            @drop.capture="holdWhileSaving"
-            @click.capture="holdWhileSaving"
-            @blur.capture="holdWhileSaving"
-          >
-            <SenderListField
-              id="include-senders"
-              v-model="includeSenders"
-              :described-by="describedWhileSaving(listError('includeSenders') ? 'include-error' : 'include-help')"
-              :invalid="listError('includeSenders') !== null"
-            />
-          </div>
+          <SenderListField
+            id="include-senders"
+            ref="includeField"
+            v-model="includeSenders"
+            :described-by="describedWhileSaving(listError('includeSenders') ? 'include-error' : 'include-help')"
+            :invalid="listError('includeSenders') !== null"
+            :locked="saving"
+            :locked-described-by="SAVING_ID"
+          />
           <span v-if="listError('includeSenders')" id="include-error" class="error">{{ listError('includeSenders') }}</span>
           <span v-else id="include-help" class="line">Mail from these always lands here.</span>
         </div>
         <div class="field">
           <FieldLabel name="excludeSenders" tag="label" for="exclude-senders">Never include</FieldLabel>
-          <div
-            class="senders-lock"
-            role="group"
-            :aria-disabled="saving ? 'true' : undefined"
-            @keydown.capture="holdWhileSaving"
-            @beforeinput.capture="holdWhileSaving"
-            @paste.capture="holdWhileSaving"
-            @drop.capture="holdWhileSaving"
-            @click.capture="holdWhileSaving"
-            @blur.capture="holdWhileSaving"
-          >
-            <SenderListField
-              id="exclude-senders"
-              v-model="excludeSenders"
-              :described-by="describedWhileSaving(listError('excludeSenders') ? 'exclude-error' : 'exclude-help')"
-              :invalid="listError('excludeSenders') !== null"
-            />
-          </div>
+          <SenderListField
+            id="exclude-senders"
+            ref="excludeField"
+            v-model="excludeSenders"
+            :described-by="describedWhileSaving(listError('excludeSenders') ? 'exclude-error' : 'exclude-help')"
+            :invalid="listError('excludeSenders') !== null"
+            :locked="saving"
+            :locked-described-by="SAVING_ID"
+          />
           <span v-if="listError('excludeSenders')" id="exclude-error" class="error">{{ listError('excludeSenders') }}</span>
           <span v-else id="exclude-help" class="line">Wins over everything else, the include list too.</span>
         </div>
@@ -745,7 +747,6 @@ textarea[aria-invalid='true'] {
 /* Locked while a save runs, dimmed as every control that is unavailable (Save, the settings pages' fields). */
 .field input[readonly],
 textarea[readonly],
-.senders-lock[aria-disabled='true'],
 .segments.locked {
   opacity: 0.4;
   cursor: default;

@@ -718,7 +718,7 @@ describe('SettingsSmartInboxEditView', () => {
     }
 
     function chips(page: VueWrapper, list: 'include' | 'exclude'): string[] {
-      return page.findAll('.senders-lock')[list === 'include' ? 0 : 1]!.findAll('.chip').map((chip) => chip.text())
+      return page.findAll('.senders')[list === 'include' ? 0 : 1]!.findAll('.chip').map((chip) => chip.text())
     }
 
     it('locks every control of the form, says why, and an edit tried meanwhile changes nothing and loses nothing', async () => {
@@ -734,11 +734,12 @@ describe('SettingsSmartInboxEditView', () => {
       const instructions = page.get('#smart-inbox-instructions')
       expect(instructions.attributes('readonly')).toBeDefined()
       expect(instructions.attributes('aria-describedby')).toBe('smart-inbox-instructions-help smart-inbox-saving')
-      const lists = page.findAll('.senders-lock')
-      expect(lists.map((list) => [list.attributes('role'), list.attributes('aria-disabled')])).toEqual([
-        ['group', 'true'],
-        ['group', 'true'],
-      ])
+      expect(page.findAll('.senders').map((list) => list.classes().includes('locked'))).toEqual([true, true])
+      expect(page.get('#include-senders').attributes('readonly')).toBeDefined()
+      const removeSupplier = page.get('button[aria-label="Remove @supplier.example"]')
+      expect(removeSupplier.attributes('aria-disabled')).toBe('true')
+      expect(removeSupplier.attributes('aria-describedby')).toBe('smart-inbox-saving')
+      expect(removeSupplier.attributes('disabled')).toBeUndefined()
       expect(page.get('#include-senders').attributes('aria-describedby')).toBe('include-help smart-inbox-saving')
       expect(page.get('#exclude-senders').attributes('aria-describedby')).toBe('exclude-help smart-inbox-saving')
       const verdicts = page.findAll('input[name="verdict"]')
@@ -759,6 +760,10 @@ describe('SettingsSmartInboxEditView', () => {
       await page.get('#batch-delivery').trigger('click')
       const include = page.get('#include-senders')
       await include.setValue('anna@else.example')
+      const comma = new KeyboardEvent('keydown', { key: ',', bubbles: true, cancelable: true })
+      include.element.dispatchEvent(comma)
+      const paste = new Event('paste', { bubbles: true, cancelable: true })
+      include.element.dispatchEvent(paste)
       const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
       include.element.dispatchEvent(enter)
       await include.trigger('blur')
@@ -768,13 +773,15 @@ describe('SettingsSmartInboxEditView', () => {
       await settle()
 
       expect(enter.defaultPrevented).toBe(true)
+      expect(comma.defaultPrevented).toBe(true)
+      expect(paste.defaultPrevented).toBe(true)
       expect(verdicts.map((radio) => (radio.element as HTMLInputElement).checked)).toEqual(verdicts.map((radio) => radio.attributes('value') === 'do'))
       expect(page.get('.segment.on input').attributes('value')).toBe('do')
       expect(page.get('#auto-create-todo').attributes('aria-checked')).toBe('false')
       expect(page.get('#batch-delivery').attributes('aria-checked')).toBe('false')
       expect(chips(page, 'include')).toEqual(['@supplier.example'])
-      // What was typed stays in the field, to be added once the save is over.
-      expect((include.element as HTMLInputElement).value).toBe('anna@else.example')
+      // The field is read only: typing does not reach it.
+      expect((include.element as HTMLInputElement).value).toBe('')
       expect(requests).toHaveLength(1)
 
       release!()
@@ -828,6 +835,170 @@ describe('SettingsSmartInboxEditView', () => {
       await stayed
       expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
       expect((name.element as HTMLInputElement).value).toBe('Bills')
+    })
+
+    it('lets Back in the browser wait for the save and then go back, without adding a step to the history', async () => {
+      await router.push({ name: 'settings-smart-inboxes' })
+      const page = await mountFor('invoices')
+      await startHeldSave(page)
+
+      router.back()
+      await settle()
+      expect(discardQuestion(page).exists()).toBe(false)
+      expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+
+      release!()
+      await settle()
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+
+      // Back went back: Forward returns to the smart inbox, which a new step pushed on top would have cut off.
+      router.forward()
+      await settle()
+      expect(router.currentRoute.value.fullPath).toBe('/settings/smart-inboxes/invoices')
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+    })
+
+    for (const link of ['Cancel', 'Back to smart inboxes']) {
+      it(`lets ${link} wait for the save, then return to the list without a question`, async () => {
+        const page = await mountFor('invoices')
+        await startHeldSave(page)
+
+        const anchor = page.findAll('a').find((candidate) => candidate.text() === link || candidate.attributes('aria-label') === link)!
+        await anchor.trigger('click')
+        await settle()
+        expect(discardQuestion(page).exists()).toBe(false)
+        expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+
+        release!()
+        await settle()
+        expect(discardQuestion(page).exists()).toBe(false)
+        expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+        expect(active()?.textContent).toBe('Edit Invoices')
+        expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+      })
+    }
+
+    it('goes where the user asked when Save is pressed while the question about the changes is open', async () => {
+      const navigations: string[] = []
+      router.afterEach((to, _from, failure) => void navigations.push(`${String(to.name)}${failure ? ' (failed)' : ''}`))
+      const page = await mountFor('invoices')
+      await page.get('#smart-inbox-name').setValue('Bills')
+      await settle()
+      navigations.length = 0
+
+      const left = router.push({ name: 'settings-batches' })
+      await settle()
+      expect(discardQuestion(page).exists()).toBe(true)
+
+      answer = 'held'
+      await page.get('form').trigger('submit')
+      await settle()
+      expect(discardQuestion(page).exists()).toBe(false)
+      release!()
+      expect(await left).toBeUndefined()
+      await settle()
+
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+      expect(router.currentRoute.value.name).toBe('settings-batches')
+      expect(navigations).toEqual(['settings-batches'])
+    })
+
+    it('takes what is typed in a sender list with a save from the keyboard, so it is not lost', async () => {
+      const page = await mountFor('invoices')
+      const include = page.get('#include-senders')
+      await include.setValue('anna@else.example')
+      ;(include.element as HTMLInputElement).focus()
+
+      await include.trigger('keydown', { key: 's', ctrlKey: true })
+      await settle()
+
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { includeSenders: ['@supplier.example', 'anna@else.example'] } }])
+    })
+  })
+
+  describe('while a delete is on its way', () => {
+    /** Opens the delete question and presses Delete smart inbox, with the delete held. */
+    async function startHeldDelete(page: VueWrapper) {
+      await openDelete(page)
+      answer = 'held'
+      const remove = page.findAll('[role="alertdialog"] button').find((button) => button.text() === 'Delete smart inbox')!
+      ;(remove.element as HTMLButtonElement).focus()
+      await remove.trigger('click')
+      await settle()
+      return remove
+    }
+
+    function syncCopy(): void {
+      const mail = useMailStore()
+      mail.smartInboxes = mail.smartInboxes.map((smartInbox) => ({ ...smartInbox }))
+    }
+
+    it('keeps the delete question and the focus when a sync brings a new copy while the question is open', async () => {
+      const page = await mountFor('invoices')
+      await openDelete(page)
+      expect(active()?.textContent?.trim()).toBe('Keep it')
+
+      syncCopy()
+      await settle()
+
+      expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+      expect(active()?.textContent?.trim()).toBe('Keep it')
+    })
+
+    it('keeps the question and the focus through a sync, and shows a failure next to that question', async () => {
+      afterHold = 'offline'
+      const page = await mountFor('invoices')
+      const remove = await startHeldDelete(page)
+
+      syncCopy()
+      await settle()
+      expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+      expect(active()).toBe(remove.element)
+
+      release!()
+      await settle()
+      expect(page.findAll('.attention').map((row) => row.text())).toEqual(['The smart inbox was not deleted. Check your connection and try again.'])
+      expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+      expect(active()).toBe(remove.element)
+    })
+
+    it('holds a leave until the delete is done, then goes there once, without the way back to the list', async () => {
+      const navigations: string[] = []
+      const page = await mountFor('invoices')
+      router.afterEach((to, _from, failure) => void navigations.push(`${String(to.name)}${failure ? ' (failed)' : ''}`))
+      await page.get('#smart-inbox-name').setValue('Bills')
+      await startHeldDelete(page)
+
+      const left = router.push({ name: 'settings-batches' })
+      await settle()
+      expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+      expect(discardQuestion(page).exists()).toBe(false)
+
+      release!()
+      expect(await left).toBeUndefined()
+      await settle()
+
+      expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+      expect(router.currentRoute.value.name).toBe('settings-batches')
+      expect(navigations).toEqual(['settings-batches'])
+    })
+
+    it('drops a leave asked for during a delete that failed, and stays with the failure shown', async () => {
+      afterHold = 'offline'
+      const page = await mountFor('invoices')
+      const remove = await startHeldDelete(page)
+
+      const left = router.push({ name: 'settings-batches' })
+      await settle()
+      release!()
+      expect(await left).toBeDefined()
+      await settle()
+
+      expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+      expect(page.findAll('.attention').map((row) => row.text())).toEqual(['The smart inbox was not deleted. Check your connection and try again.'])
+      expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+      expect(discardQuestion(page).exists()).toBe(false)
+      expect(active()).toBe(remove.element)
     })
   })
 })

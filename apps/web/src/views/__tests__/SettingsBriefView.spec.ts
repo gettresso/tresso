@@ -490,7 +490,25 @@ describe('SettingsBriefView', () => {
     const css = source.slice(source.indexOf('<style'))
 
     expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
-    expect(css).toMatch(/\.time\[readonly\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).toMatch(/\.time\[readonly\]:not\(:disabled\) \{\s*opacity: 0\.4;\s*cursor: default;/)
+  })
+
+  it('does not dim the time a second time when a save runs while the brief is off (its row is dimmed already)', async () => {
+    const view = await mountView()
+    await view.get('#brief-enabled').trigger('click')
+    holdPut = () => undefined
+    await view.get('form').trigger('submit')
+    await settle()
+
+    const time = view.get('#brief-time')
+    expect(time.attributes('readonly')).toBeDefined()
+    expect(time.attributes('disabled')).toBeDefined()
+    expect(time.element.closest('.dim')).not.toBeNull()
+    // The read-only dim is for a time that can be edited otherwise; this one is unavailable and dimmed by its row.
+    expect(time.element.matches('.time[readonly]:not(:disabled)')).toBe(false)
+
+    holdPut(new Response(JSON.stringify({ ...stored, enabled: false })))
+    await settle()
   })
 
   it('locks the form while a save runs, so no edit is lost when the save fills it', async () => {
