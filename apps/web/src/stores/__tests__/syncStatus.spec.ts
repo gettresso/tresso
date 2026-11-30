@@ -298,6 +298,31 @@ describe('the sync status of the mail store', () => {
     expect((await indexedDB.databases()).map((database) => database.name)).not.toContain(`tresso-mail-${USER}`)
   })
 
+  it('leaves the next session alone when a pull of the one before fails after the sign-out', async () => {
+    const first = gate()
+    server.hold.set(0, first.passed)
+    const mail = useMailStore()
+    const starting = mail.start(USER)
+    await vi.waitFor(() => expect(server.pulls).toEqual([0]))
+
+    // The user signs out while the first page is on its way: what that pull said goes with the session.
+    await mail.forget()
+    expect(mail.syncState).toBe('idle')
+
+    // They sign in again and the new session is up to date; then the old pull fails.
+    server.hold.delete(0)
+    await mail.start(USER)
+    await vi.waitFor(() => expect(mail.syncStatus.kind).toBe('live'))
+    server.failChanges = true
+    first.open()
+    await starting
+    server.failChanges = false
+
+    expect(mail.syncState).toBe('idle')
+    expect(mail.syncError).toBeNull()
+    expect(mail.syncStatus).toMatchObject({ kind: 'live', problem: null })
+  })
+
   it('says nothing once the copy is closed', async () => {
     const mail = useMailStore()
     await mail.start(USER)
