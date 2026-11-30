@@ -157,6 +157,24 @@ describe('bulk actions', () => {
     expect(wrapper.get('[aria-label="Select all conversations shown"]').attributes('aria-checked')).toBe('true')
   })
 
+  it('turns the row boxes off while a bulk action runs, and keeps the rows beside them as they are', async () => {
+    const wrapper = mountList()
+    const boxes = () => wrapper.findAll('.row .check')
+    expect(boxes().map((box) => box.attributes('disabled'))).toEqual([undefined, undefined, undefined])
+
+    useSelectionStore().busy = true
+    await flushPromises()
+    expect(boxes().map((box) => box.attributes('disabled'))).toEqual(['', '', ''])
+    await checkbox(wrapper, 't1').trigger('click')
+    expect(useSelectionStore().active).toBe(false)
+    // The box holds only its square: the row's link, with the sender and the subject, is beside it.
+    for (const row of wrapper.findAll('.row')) {
+      expect(row.get('.check').element.contains(row.get('.link').element)).toBe(false)
+      expect(row.get('.link').text()).toContain('Subject')
+    }
+    useSelectionStore().busy = false
+  })
+
   it('archives every message of the selected conversations, with an undo', async () => {
     const wrapper = mountList()
     await checkbox(wrapper, 't1').trigger('click')

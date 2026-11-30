@@ -223,6 +223,29 @@ describe('ConnectWhatsApp', () => {
     expect(place(0).attributes('aria-checked')).toBe('true')
   })
 
+  it('keeps the words of a place outside its ring, the one part that dims while it cannot be picked', async () => {
+    starts()
+    connects()
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const places = () => wrapper.findAll('[role="radio"]')
+    expect(places().map((place) => place.attributes('disabled'))).toEqual([undefined, undefined])
+
+    // A change of the place under way: neither can be picked, and each says what it means as before.
+    wa.busy = 'mode'
+    await flushPromises()
+    expect(places().map((place) => place.attributes('disabled'))).toEqual(['', ''])
+    expect(places().map((place) => [place.get('.ring').text(), place.get('.place-text').text()])).toEqual([
+      ['', `Only this Mac${PLACE_LOCAL_NOTE}`],
+      ['', `All my devices${PLACE_ALL_NOTE}`],
+    ])
+    // The ring holds the dot and nothing else: the title and the note are beside it, not in it.
+    expect(places().map((place) => place.get('.ring').element.contains(place.get('.place-text').element))).toEqual([false, false])
+    wa.busy = null
+  })
+
   it('takes the relay over without asking while another Mac relays the chats on the server', async () => {
     starts()
     const connect = connects('all')

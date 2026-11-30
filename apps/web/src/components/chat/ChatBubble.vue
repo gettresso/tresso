@@ -151,6 +151,13 @@ button.meta:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
+/*
+ * While the chat is busy the failed reply's meta cannot retry, but it is not dimmed: its words are the reply's state
+ * ("Not sent"), which must stay readable, and it has no icon to dim. Try again under the bubble is the dimmed control.
+ */
+button.meta:disabled {
+  cursor: default;
+}
 .under {
   display: flex;
   flex-wrap: wrap;

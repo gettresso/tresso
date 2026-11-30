@@ -420,6 +420,11 @@ function remove(): Promise<void> {
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 12px;
 }
+/* The time while there is no due date: the field at the one dim value of an unavailable control, its label as it is. */
+input:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 textarea {
   resize: vertical;
   padding: 10px 12px;

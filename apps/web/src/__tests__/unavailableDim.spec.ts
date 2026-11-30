@@ -39,6 +39,29 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'components/AttachmentList.vue', selector: '.download:disabled' },
   { file: 'components/AttachmentList.vue', selector: '.unavailable:disabled' },
   { file: 'views/SettingsUpdatesView.vue', selector: ".button[aria-disabled='true']" },
+  { file: 'components/connect/AccountImportPaste.vue', selector: '.primary:disabled' },
+  { file: 'components/connect/ConnectWhatsApp.vue', selector: '.place:disabled .ring' },
+  { file: 'views/SettingsWhatsAppView.vue', selector: 'select:disabled' },
+  { file: 'components/ConversationList.vue', selector: '.check:disabled' },
+  { file: 'components/TodoDetail.vue', selector: 'input:disabled' },
+  { file: 'components/AccountCard.vue', selector: '.name-field[readonly]' },
+]
+
+/**
+ * Files whose only dims are their unavailable controls' above: no row, card, label or line around a control dims with
+ * it, so what explains the control stays readable. Two of them dim nothing of their own: Notify me in the WhatsApp
+ * settings is the shared ToggleSwitch, which dims itself, and the failed reply's meta in ChatBubble keeps its words, the
+ * reply's state, at full strength (Try again under the bubble is the control that dims).
+ */
+const ONLY_CONTROLS: string[] = [
+  'components/connect/AccountImportPaste.vue',
+  'components/connect/ConnectWhatsApp.vue',
+  'views/SettingsWhatsAppView.vue',
+  'views/SettingsWhatsAppBrowserView.vue',
+  'components/ConversationList.vue',
+  'components/TodoDetail.vue',
+  'components/chat/ChatBubble.vue',
+  'components/AccountCard.vue',
 ]
 
 /** The CSS of a file: a stylesheet as it is, or a component's style blocks; comments left out. */
@@ -79,9 +102,12 @@ function element(selector: string): string {
   return compounds(selector).slice(-1)[0]!
 }
 
-/** A compound that only matches an unavailable control; what a `:not(...)` excludes does not count. */
+/**
+ * A compound that only matches an unavailable control (disabled, locked, or a field read only while it saves); what a
+ * `:not(...)` excludes does not count.
+ */
 function unavailable(compound: string): boolean {
-  return /:disabled|\[aria-disabled=['"]true['"]\]/.test(compound.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, ''))
+  return /:disabled|\[aria-disabled=['"]true['"]\]|\[readonly\]/.test(compound.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, ''))
 }
 
 /** The opacity a rule sets, or null; `stroke-opacity` and the like are not it. */
@@ -98,11 +124,13 @@ function dimmedIn(file: string): string[] {
 
 /**
  * The parts an unavailable control dims instead of dimming as a whole, because it carries its own reason at full
- * strength: an app in the meeting link menu dims its check and name, not the line under them that says why. Any other
- * opacity inside an unavailable control is a second dim.
+ * strength: an app in the meeting link menu dims its check and name, not the line under them that says why, and a place
+ * in the Connect WhatsApp dialog dims its ring, not the title and note that say what it means. Any other opacity inside
+ * an unavailable control is a second dim.
  */
 const PARTS: Record<string, string[]> = {
   ".item[aria-disabled='true']": ['.mark', '.label'],
+  '.place:disabled': ['.ring'],
 }
 
 describe('the one dim value of an unavailable control', () => {
@@ -113,9 +141,15 @@ describe('the one dim value of an unavailable control', () => {
     expect(found.map((rule) => opacity(rule.body)).filter((value) => value !== null && value !== '0.4')).toEqual([])
   })
 
+  it.each(ONLY_CONTROLS)('dims nothing in %s but its unavailable controls', (file) => {
+    const dimmed = rules(css(file)).flatMap((rule) => (opacity(rule.body) === null ? [] : rule.selectors))
+
+    expect(dimmed.sort()).toEqual(DIMMED.filter((entry) => entry.file === file).map((entry) => entry.selector).sort())
+  })
+
   it('gives no unavailable control of these files another dim, a second dim inside it, or a grey text instead', () => {
     const wrong: string[] = []
-    for (const file of new Set(DIMMED.map((entry) => entry.file))) {
+    for (const file of new Set([...DIMMED.map((entry) => entry.file), ...ONLY_CONTROLS])) {
       // A control dimmed as a whole, here or by the global stylesheet, may not dim its parts as well.
       const wholes = new Set([...dimmedIn('assets/main.css'), ...dimmedIn(file)].filter(unavailable))
       for (const rule of rules(css(file))) {

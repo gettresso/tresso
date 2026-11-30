@@ -361,6 +361,27 @@ describe('AccountCard', () => {
       expect(document.activeElement).toBe(moreButton(w).element)
     })
 
+    it('reads only while the name is saved, with what recipients see beside the field and not in it', async () => {
+      let release!: () => void
+      hold = new Promise((resolve) => (release = resolve))
+      const { w, field } = await renaming()
+      await field.setValue('Kim at work')
+      expect(field.attributes('readonly')).toBeUndefined()
+      await field.trigger('keydown', { key: 'Enter' })
+
+      expect(field.attributes('readonly')).toBeDefined()
+      expect(w.get('.recipients').text()).toBe('Recipients see: Kim at work <kim@company.example>')
+      expect(field.element.parentElement).toBe(w.get('.recipients').element.parentElement)
+      expect(w.findAll('.rename-actions button').map((button) => [button.text(), button.attributes('disabled')])).toEqual([
+        ['Save', ''],
+        ['Cancel', ''],
+      ])
+
+      release()
+      await flushPromises()
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+    })
+
     it('saves with Save too', async () => {
       const { w, field } = await renaming()
       await field.setValue('Kim at work')

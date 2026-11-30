@@ -343,6 +343,11 @@ h1 {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
+/* While a bulk action runs: the box at the one dim value of an unavailable control; the row's words stay as they are. */
+.check:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 .box {
   width: 16px;
   height: 16px;

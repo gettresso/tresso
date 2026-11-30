@@ -7,6 +7,7 @@ import { chatName } from '@/components/chat/chatTexts'
 import { shortDue } from '@/mail/format'
 import AppIcon from '@/components/AppIcon.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import ConnectWhatsApp from '@/components/connect/ConnectWhatsApp.vue'
 import {
   COPY_BODY,
@@ -317,8 +318,16 @@ const leftOutRows = computed(() =>
       }),
 )
 
-function setNotify(event: Event): void {
-  void wa.setNotify((event.target as HTMLInputElement).checked)
+/**
+ * Notify me as just switched, while the store saves it: the switch moves at once, as the checkbox it replaced did, and
+ * shows the saved setting again once the store is done (also after a failure, which the page says).
+ */
+const notifyWanted = ref<boolean | null>(null)
+
+async function setNotify(on: boolean): Promise<void> {
+  notifyWanted.value = on
+  await wa.setNotify(on)
+  notifyWanted.value = null
 }
 
 onMounted(() => {
@@ -490,12 +499,19 @@ onBeforeUnmount(() => {
         </div>
         <div class="option">
           <span class="option-text">
-            <label for="wa-notify" class="option-label">Notify me</label>
+            <label id="wa-notify-label" for="wa-notify" class="option-label">Notify me</label>
             <span id="wa-notify-note" class="option-note">
               Desktop notifications for new WhatsApp messages on this Mac.<template v-if="allDevices"> Your Tresso server keeps this setting for your other devices too.</template>
             </span>
           </span>
-          <input id="wa-notify" type="checkbox" role="switch" class="switch" aria-describedby="wa-notify-note" :checked="notifyShown" :disabled="wa.busy !== null" @change="setNotify" />
+          <ToggleSwitch
+            id="wa-notify"
+            :model-value="notifyWanted ?? notifyShown"
+            labelledby="wa-notify-label"
+            describedby="wa-notify-note"
+            :disabled="wa.busy !== null"
+            @update:model-value="setNotify"
+          />
         </div>
       </section>
 
@@ -726,12 +742,13 @@ select {
   color: var(--ink);
   font: 400 14px var(--font-ui);
 }
-.switch {
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  margin-top: 2px;
-  accent-color: var(--know);
+/*
+ * While something runs, a switch of place is under way, or another Mac relays: the select as it is, at the one dim value
+ * of an unavailable control. Its label and note stay at full strength; the note says why when this Mac cannot change it.
+ */
+select:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .left-list {
   display: flex;
