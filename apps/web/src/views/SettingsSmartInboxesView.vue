@@ -1,28 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { verdictLabel, type SenderRule, type SyncedSmartInbox } from '@tresso/core'
 import { errorMessage } from '@/api/errors'
 import { useBatchesStore } from '@/stores/batches'
 import { useMailStore } from '@/stores/mail'
 import { useSmartInboxesStore } from '@/stores/smartInboxes'
-import AppIcon from '@/components/AppIcon.vue'
-import SmartInboxMark from '@/components/SmartInboxMark.vue'
-import VerdictChip from '@/components/VerdictChip.vue'
+import AttentionRow from '@/components/AttentionRow.vue'
+import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
+import SmartInboxMark from '@/components/SmartInboxMark.vue'
 
 const store = useSmartInboxesStore()
 const mail = useMailStore()
 const batches = useBatchesStore()
 
-const groups = computed(() => [
-  { label: 'Built in', rows: store.smartInboxes.filter((s) => s.builtin !== null) },
-  { label: 'Your own', rows: store.smartInboxes.filter((s) => s.builtin === null) },
-])
+/** The two lists of the SmartInboxList board; a list without rows is not drawn (no smart inbox of your own yet). */
+const groups = computed(() =>
+  [
+    { id: 'builtin', label: 'Built in', rows: store.smartInboxes.filter((s) => s.builtin !== null) },
+    { id: 'own', label: 'Your own', rows: store.smartInboxes.filter((s) => s.builtin === null) },
+  ].filter((group) => group.rows.length > 0),
+)
 
 const rules = ref<SenderRule[] | null>(null)
-const rulesError = ref<string | null>(null)
-const forgetting = ref<string | null>(null)
+const rulesFailed = ref(false)
+/** The remembered senders being forgotten right now, by rule id. */
+const forgetting = reactive(new Set<string>())
+/** Why forgetting a remembered sender failed, by rule id, shown on that sender's row until it is tried again. */
+const forgetErrors = reactive(new Map<string, string>())
+const remembered = ref<HTMLElement | null>(null)
 
 const BUILTIN_DESCRIPTIONS: Record<NonNullable<SyncedSmartInbox['builtin']>, string> = {
   todo: 'Mail that asks you to act',
@@ -41,29 +48,61 @@ function description(smartInbox: SyncedSmartInbox): string {
   return smartInbox.instructions.trim() || (count === 1 ? '1 sender included' : `${count} senders included`)
 }
 
+/** The quiet meta of a row: the verdict, and whether the mail waits for the next batch ("Know, in batches"). */
+function meta(smartInbox: SyncedSmartInbox): string {
+  return smartInbox.batchDelivery ? `${verdictLabel(smartInbox.verdict)}, in batches` : verdictLabel(smartInbox.verdict)
+}
+
 function smartInboxName(id: string): string {
   return store.smartInboxes.find((s) => s.id === id)?.name ?? 'a deleted smart inbox'
 }
 
+/** Where a remembered sender goes: the smart inbox, and the verdict when the rule sets one ("Invoices, Do"). */
+function target(rule: SenderRule): string {
+  const name = smartInboxName(rule.smartInboxId)
+
+  return rule.verdict ? `${name}, ${verdictLabel(rule.verdict)}` : name
+}
+
 async function loadRules(): Promise<void> {
-  rulesError.value = null
+  rulesFailed.value = false
   try {
     rules.value = await store.senderRules()
-  } catch (e) {
-    rulesError.value = errorMessage(e)
+  } catch {
+    rulesFailed.value = true
   }
 }
 
+/**
+ * Once a row is gone, focus moves to the Forget button that took its place (or the one above it when it was the last),
+ * and to the empty list when nothing is left, so it never drops to the page.
+ */
+async function focusAfterForget(index: number): Promise<void> {
+  await nextTick()
+  const buttons = remembered.value?.querySelectorAll<HTMLButtonElement>('.forget') ?? []
+  const next = buttons[Math.min(index, buttons.length - 1)]
+  if (next !== undefined) {
+    next.focus()
+    return
+  }
+  remembered.value?.querySelector<HTMLElement>('.empty')?.focus()
+}
+
 async function forget(rule: SenderRule): Promise<void> {
-  forgetting.value = rule.id
-  rulesError.value = null
+  if (forgetting.has(rule.id)) {
+    return
+  }
+  forgetting.add(rule.id)
+  forgetErrors.delete(rule.id)
   try {
     await store.forgetSenderRule(rule.id)
+    const index = rules.value?.findIndex((candidate) => candidate.id === rule.id) ?? -1
     rules.value = rules.value?.filter((candidate) => candidate.id !== rule.id) ?? null
+    await focusAfterForget(Math.max(index, 0))
   } catch (e) {
-    rulesError.value = errorMessage(e)
+    forgetErrors.set(rule.id, errorMessage(e))
   } finally {
-    forgetting.value = null
+    forgetting.delete(rule.id)
   }
 }
 
@@ -76,206 +115,203 @@ onMounted(() => {
 <template>
   <section class="smart-inboxes">
     <header class="header">
-      <div>
+      <div class="heading">
         <h2>Smart inboxes</h2>
-        <p>Smart inboxes group your mail across all accounts. The verdict decides what happens to mail that lands there.</p>
+        <p>They group your mail across all accounts. Changes apply to new mail and the last 30 days.</p>
       </div>
-      <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: 'new' } }" class="button button-primary">New smart inbox</RouterLink>
+      <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: 'new' } }" class="button button-primary new">New smart inbox</RouterLink>
     </header>
 
-    <p v-if="!mail.ready" class="state" role="status"><LogoLoader /> Loading smart inboxes…</p>
+    <p v-if="!mail.ready" class="state loading" role="status"><LogoLoader /> Loading smart inboxes…</p>
 
-    <table v-else class="table">
-      <thead>
-        <tr>
-          <th scope="col">Name</th>
-          <th scope="col">Verdict</th>
-          <th scope="col">Batch delivery</th>
-          <th scope="col"><span class="visually-hidden">Actions</span></th>
-        </tr>
-      </thead>
-      <template v-for="group in groups" :key="group.label">
-        <tbody v-if="group.rows.length > 0">
-          <tr class="group-row">
-            <th scope="rowgroup" colspan="4">{{ group.label }}</th>
-          </tr>
-          <tr v-for="smartInbox in group.rows" :key="smartInbox.id">
-            <td>
-              <span class="name-cell">
-                <SmartInboxMark :smart-inbox="smartInbox" />
-                <span class="name-text">
-                  <span class="name">{{ smartInbox.name }}<span v-if="smartInbox.builtin" class="tag">Built in</span></span>
-                  <span class="description">{{ description(smartInbox) }}</span>
-                </span>
-              </span>
-            </td>
-            <td><VerdictChip :verdict="smartInbox.verdict" /></td>
-            <td class="batched">
-              <AppIcon v-if="smartInbox.batchDelivery" name="clock" :size="16" label="In batches" />
-              <span v-else class="visually-hidden">As it comes</span>
-            </td>
-            <td class="actions">
-              <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: smartInbox.id } }" class="button button-quiet" :aria-label="`Edit ${smartInbox.name}`">
+    <template v-else>
+      <section v-for="group in groups" :key="group.id" class="group" :aria-labelledby="`smart-inboxes-${group.id}`">
+        <h3 :id="`smart-inboxes-${group.id}`" class="label">{{ group.label }}</h3>
+        <div role="list" class="card">
+          <ListRow v-for="smartInbox in group.rows" :key="smartInbox.id">
+            <template #mark>
+              <span class="tile"><SmartInboxMark :smart-inbox="smartInbox" /></span>
+            </template>
+            <template #title><span dir="auto">{{ smartInbox.name }}</span></template>
+            <template #line><span dir="auto">{{ description(smartInbox) }}</span></template>
+            <template #meta>{{ meta(smartInbox) }}</template>
+            <template #action>
+              <RouterLink :to="{ name: 'settings-smart-inbox', params: { smartInboxId: smartInbox.id } }" class="button row-button" :aria-label="`Edit ${smartInbox.name}`">
                 Edit
               </RouterLink>
-            </td>
-          </tr>
-        </tbody>
-      </template>
-    </table>
-    <p class="hint">
-      Changes apply to new mail and the last 30 days.
-      <template v-if="batches.timesLabel">Batch delivery holds mail and delivers it at {{ batches.timesLabel }}.</template>
-      <RouterLink :to="{ name: 'settings-batches' }">Change batch times</RouterLink>
-    </p>
+            </template>
+          </ListRow>
+        </div>
+      </section>
 
-    <section class="remembered" aria-labelledby="remembered-title">
-      <h3 id="remembered-title">Remembered senders</h3>
-      <p class="hint">When you move a conversation, Tresso remembers it for the sender. Forget one to let the rules decide again.</p>
-      <p v-if="rulesError" class="form-error" role="alert">{{ rulesError }}</p>
-      <p v-if="rules === null && !rulesError" class="state" role="status"><LogoLoader /> Loading…</p>
-      <p v-else-if="rules !== null && rules.length === 0" class="state">Nothing remembered yet.</p>
-      <ul v-else-if="rules !== null" class="rules">
-        <li v-for="rule in rules" :key="rule.id" class="rule">
-          <span class="sender">{{ rule.sender }}</span>
-          <span class="target">
-            {{ smartInboxName(rule.smartInboxId) }}<template v-if="rule.verdict">, {{ verdictLabel(rule.verdict) }}</template>
-          </span>
-          <button type="button" class="button button-quiet" :disabled="forgetting === rule.id" :aria-label="`Forget ${rule.sender}`" @click="forget(rule)">
-            Forget
-          </button>
-        </li>
-      </ul>
-    </section>
+      <p class="batches">
+        <template v-if="batches.timesLabel">Batches arrive at {{ batches.timesLabel }}. </template>
+        <RouterLink :to="{ name: 'settings-batches' }" class="link">Change batch times</RouterLink>
+      </p>
+
+      <section ref="remembered" class="group" aria-labelledby="smart-inboxes-remembered">
+        <div class="section-head">
+          <h3 id="smart-inboxes-remembered" class="label">Remembered senders</h3>
+          <p class="line">When you move a conversation, Tresso remembers it for the sender.</p>
+        </div>
+        <AttentionRow v-if="rulesFailed" tone="danger" text="The remembered senders could not be loaded. Open this page again in a moment." />
+        <p v-else-if="rules === null" class="state" role="status"><LogoLoader /> Loading remembered senders…</p>
+        <div v-else-if="rules.length === 0" class="card">
+          <p class="empty" tabindex="-1">Nothing remembered yet.</p>
+        </div>
+        <div v-else role="list" class="card">
+          <ListRow v-for="rule in rules" :key="rule.id">
+            <template #title><span dir="auto">{{ rule.sender }}</span></template>
+            <template #line><span dir="auto">{{ target(rule) }}</span></template>
+            <template #action>
+              <button
+                type="button"
+                class="button row-button forget"
+                :aria-disabled="forgetting.has(rule.id) ? 'true' : undefined"
+                :aria-label="`Forget ${rule.sender}`"
+                @click="forget(rule)"
+              >
+                Forget
+              </button>
+            </template>
+            <AttentionRow v-if="forgetErrors.has(rule.id)" tone="danger" :text="forgetErrors.get(rule.id) ?? ''" />
+          </ListRow>
+        </div>
+      </section>
+    </template>
   </section>
 </template>
 
 <style scoped>
+/* The shell gives this page its 960 column (a wide route in SettingsLayout); the page sets no width of its own. */
 .smart-inboxes {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 880px;
+  min-width: 0;
 }
 .header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-}
-h2 {
-  margin: 0 0 4px;
-  font-size: 20px;
-  line-height: 28px;
-}
-h3 {
-  margin: 0;
-  font-size: 16px;
-}
-.header p,
-.state,
-.hint {
-  margin: 0;
-  color: var(--ink-2);
-}
-.hint {
-  font-size: 13px;
-}
-.table {
-  width: 100%;
-  border-collapse: collapse;
-}
-.table thead th {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-2);
-  text-align: left;
-}
-.group-row th {
-  padding: 16px 12px 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-3);
-  text-align: left;
-}
-.table td {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-.name-cell {
-  display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
-.name-text {
+.heading {
   display: flex;
+  flex: 1 1 260px;
   flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
-.name {
-  font-weight: 600;
+h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 700;
 }
-.tag {
-  margin-left: 8px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--ground);
-  color: var(--ink-2);
-  font-size: 11px;
-  font-weight: 600;
-}
-.description {
-  font-size: 12px;
-  color: var(--ink-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 420px;
-}
-.batched {
+.heading p,
+.line,
+.batches {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
   color: var(--ink-2);
 }
-.actions {
-  text-align: right;
+.new {
+  flex-shrink: 0;
 }
-.remembered {
+.state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-2);
+}
+.loading {
+  padding: 24px 4px;
+}
+.group {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 16px;
+  min-width: 0;
 }
-.rules {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-}
-.rule {
+.section-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-  padding: 6px 8px 6px 14px;
-  border-bottom: 1px solid var(--line);
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 4px 0;
 }
-.rule:last-child {
-  border-bottom: 0;
-}
-.sender {
-  font: 400 13px var(--font-mono);
-}
-.target {
-  flex: 1;
+/* The section label: 12/16, 600, in the second ink. */
+.label {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
   color: var(--ink-2);
 }
-@media (max-width: 760px) {
-  .description {
-    max-width: 200px;
-  }
+.group > .label {
+  padding: 8px 4px 0;
+}
+.section-head .line {
+  padding: 0;
+}
+/* The card that holds rows of one kind (the List row board): paper, a hairline edge drawn inside, radius 14. */
+.card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: var(--radius-panel);
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+/* The 36 tile behind the smart inbox's line icon, at the tile radius. */
+.tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-card);
+  background: var(--tile);
+}
+.batches {
+  padding: 0 4px;
+}
+.link {
+  color: var(--focus);
+  font-weight: 600;
+  text-decoration: none;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.empty {
+  margin: 0;
+  padding: 20px 16px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-2);
+}
+.empty:focus {
+  outline: none;
+}
+/* The one control of a row: a plain button with a hairline edge, below the head's 36. */
+.row-button {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+}
+.row-button:hover {
+  background: var(--ground);
+}
+.row-button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
 }
 </style>
