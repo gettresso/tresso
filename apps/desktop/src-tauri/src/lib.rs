@@ -1,4 +1,7 @@
 mod accessibility;
+// The web view's context menu without WebKit's Reload (macOS; its rule is tested everywhere).
+#[cfg(any(target_os = "macos", test))]
+mod context_menu;
 mod glass;
 mod mcp_install;
 mod menu;
@@ -164,6 +167,9 @@ fn main_window(app: &tauri::App) -> tauri::Result<()> {
     .build()?;
   // Liquid Glass behind the sidebar card where macOS has it (glass.rs); the window as configured elsewhere.
   glass::setup(&window);
+  // WebKit's right-click Reload would load the page again without asking about unsaved settings (context_menu.rs).
+  #[cfg(target_os = "macos")]
+  context_menu::setup(&window);
   // Closing it keeps the app in the Dock (macOS); elsewhere closing the only window quits, as it does there.
   #[cfg(target_os = "macos")]
   menu::keep_main_window(&window);
