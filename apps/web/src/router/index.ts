@@ -144,4 +144,14 @@ router.beforeEach((to) => {
   return true
 })
 
+/**
+ * Every navigation that throws (a page whose code could not be loaded, a guard that failed) is printed once, here, as
+ * vue-router prints it itself. The router prints it only while no error handler is registered at all, and pages and
+ * composables register their own to follow their navigations (the smart inbox page, the discard guard), so without
+ * this one a failure would go unprinted while one of them listens. Those handlers print nothing.
+ */
+router.onError((error: unknown) => {
+  console.error(error)
+})
+
 export default router
