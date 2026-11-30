@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 import type { BridgeState, WhatsAppConfig } from '@/platform/whatsapp'
-import { REMOVED_ELSEWHERE, useWhatsAppRelayStore } from '@/stores/whatsappRelay'
+import { REMOVED_ELSEWHERE, useWhatsAppRelayStore, type WhatsAppTask } from '@/stores/whatsappRelay'
 import { FAILURES, MOVED_TEXT, COPY_BODY, COPY_TITLE, GROUPS_WOULD_GO, LEFT_OUT_KEPT, REMOVE_BODY, REMOVE_TITLE } from '@/components/chat/whatsappTexts'
 import type { SyncedChatAccount } from '@tresso/core'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
@@ -26,6 +26,25 @@ const CONFIG: WhatsAppConfig = {
   leftOut: [],
   moved: false,
 }
+/** The server's account of "All my devices", relayed by this Mac. */
+const ACCOUNT: SyncedChatAccount = {
+  id: '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4aa0',
+  channel: 'whatsapp',
+  address: null,
+  displayName: null,
+  relayDeviceId: CONFIG.deviceId,
+  relayDeviceName: "Kim's MacBook Pro",
+  relayOnline: true,
+  relayOfflineSince: null,
+  bridge: 'running',
+  link: 'linked',
+  linkedAt: null,
+  loopbackOnly: true,
+  includeGroups: true,
+  notify: false,
+}
+/** The same account while another Mac relays it. */
+const OTHER_RELAY: SyncedChatAccount = { ...ACCOUNT, relayDeviceId: '6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f', relayDeviceName: 'Office iMac' }
 /** Words Settings never says: Tresso for Mac carries its own link to WhatsApp. */
 const UNSAID = /whatsapp-mcp|bridge|folder|\bport\b|install whatsapp|terminal/i
 
@@ -505,23 +524,6 @@ describe('SettingsWhatsAppView', () => {
   })
 
   describe('where messages live', () => {
-    const ACCOUNT: SyncedChatAccount = {
-      id: '0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4aa0',
-      channel: 'whatsapp',
-      address: null,
-      displayName: null,
-      relayDeviceId: CONFIG.deviceId,
-      relayDeviceName: "Kim's MacBook Pro",
-      relayOnline: true,
-      relayOfflineSince: null,
-      bridge: 'running',
-      link: 'linked',
-      linkedAt: null,
-      loopbackOnly: true,
-      includeGroups: true,
-      notify: false,
-    }
-
     it('asks before copying the chats to the server, and switches only on Copy', async () => {
       const switchMode = vi.spyOn(wa, 'switchMode').mockResolvedValue(true)
       const wrapper = open()
@@ -771,6 +773,365 @@ describe('SettingsWhatsAppView', () => {
       wa.notice = REMOVED_ELSEWHERE
       const wrapper = open()
       expect(wrapper.get('.notice').text()).toBe(wa.notice)
+    })
+  })
+
+  describe('keeps the focus on the control whose task runs', () => {
+    const NUMBER_QUESTION = 'Tresso cannot tell whether this Mac is linked to the same WhatsApp number as your Tresso server.'
+    const BUSY = { disabled: undefined, ariaDisabled: 'true', ariaBusy: 'true' }
+    const FREE = { disabled: undefined, ariaDisabled: undefined, ariaBusy: undefined }
+
+    /** A store action that runs as `task` until the test answers it, busy meanwhile, as the store's run() is. */
+    function held(task: WhatsAppTask) {
+      let answer: (done: boolean) => void = () => undefined
+      return {
+        run: () => {
+          wa.askNumber = null
+          wa.busy = task
+          return new Promise<boolean>((resolve) => {
+            answer = (done) => {
+              wa.busy = null
+              resolve(done)
+            }
+          })
+        },
+        finish: (done: boolean) => answer(done),
+      }
+    }
+
+    function busyState(control: Pick<DOMWrapper<Element>, 'attributes'>) {
+      return { disabled: control.attributes('disabled'), ariaDisabled: control.attributes('aria-disabled'), ariaBusy: control.attributes('aria-busy') }
+    }
+
+    function button(wrapper: VueWrapper, label: string): DOMWrapper<HTMLButtonElement> {
+      const found = wrapper.findAll<HTMLButtonElement>('button').find((candidate) => candidate.text() === label)
+      if (found === undefined) {
+        throw new Error(`No button ${label}`)
+      }
+      return found
+    }
+
+    /** Presses a button the way a keyboard user does: with the focus on it. */
+    async function press(control: Pick<DOMWrapper<Element>, 'element' | 'trigger'>): Promise<void> {
+      ;(control.element as HTMLElement).focus()
+      await control.trigger('click')
+    }
+
+    it('keeps it on Copy while the place is saved, and gives it to the place once the question closes', async () => {
+      const task = held('mode')
+      const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(task.run)
+      const wrapper = open()
+      await wrapper.get('#wa-place').setValue('all')
+      await flushPromises()
+      const copy = wrapper.get('[role="alertdialog"]').findAll('button')[0]!
+      await press(copy)
+      expect(copy.text()).toBe('Copying…')
+      expect(busyState(copy)).toEqual(BUSY)
+      expect(document.activeElement).toBe(copy.element)
+      // The question's Cancel stays off meanwhile, as before.
+      expect(wrapper.get('[role="alertdialog"]').findAll('button')[1]!.attributes('disabled')).toBeDefined()
+      await copy.trigger('click')
+      expect(switchMode).toHaveBeenCalledTimes(1)
+
+      wa.config = { ...CONFIG, mode: 'all' }
+      task.finish(true)
+      await flushPromises()
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
+    })
+
+    it('keeps it on Remove while the chats leave the server, and there when that fails, saying why as before', async () => {
+      const task = held('mode')
+      const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(task.run)
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = ACCOUNT
+      const wrapper = open()
+      await wrapper.get('#wa-place').setValue('local')
+      await flushPromises()
+      const remove = wrapper.get('[role="alertdialog"]').findAll('button')[0]!
+      await press(remove)
+      expect(remove.text()).toBe('Removing…')
+      expect(busyState(remove)).toEqual(BUSY)
+      expect(document.activeElement).toBe(remove.element)
+      await remove.trigger('click')
+      expect(switchMode).toHaveBeenCalledTimes(1)
+
+      wa.error = 'Your Tresso server could not take this change just now. Try again.'
+      task.finish(false)
+      await flushPromises()
+      expect(remove.text()).toBe('Remove')
+      expect(busyState(remove)).toEqual(FREE)
+      expect(document.activeElement).toBe(remove.element)
+      expect(wrapper.get('[role="alert"]').text()).toBe('Your Tresso server could not take this change just now. Try again.')
+    })
+
+    it('keeps it on Remove while the group chats go, and gives it to the select once the question closes', async () => {
+      const task = held('groups')
+      const setIncludeGroups = vi.spyOn(wa, 'setIncludeGroups').mockImplementation(task.run)
+      const wrapper = open()
+      await wrapper.get('#wa-groups').setValue('direct')
+      await flushPromises()
+      const remove = wrapper.get('[role="alertdialog"] .button-danger')
+      await press(remove)
+      expect(busyState(remove)).toEqual(BUSY)
+      expect(document.activeElement).toBe(remove.element)
+      await remove.trigger('click')
+      expect(setIncludeGroups).toHaveBeenCalledTimes(1)
+
+      wa.config = { ...CONFIG, includeGroups: false }
+      task.finish(true)
+      await flushPromises()
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(wrapper.get('#wa-groups').element)
+    })
+
+    it('keeps it on Use this Mac instead while this Mac takes over, then gives it to the row that says so', async () => {
+      const task = held('take-over')
+      const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(task.run)
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = OTHER_RELAY
+      const wrapper = open()
+      const takeOver = row(wrapper, 'Relaying Mac').element.get('button')
+      await press(takeOver)
+      expect(takeOver.text()).toBe('Taking over…')
+      expect(busyState(takeOver)).toEqual(BUSY)
+      expect(document.activeElement).toBe(takeOver.element)
+      await takeOver.trigger('click')
+      expect(useThisMac).toHaveBeenCalledTimes(1)
+      // Every other control that starts something is off meanwhile, as before.
+      expect(wrapper.get('.disconnect > button').attributes('disabled')).toBeDefined()
+
+      // This Mac relays: the button goes, and the row that says so has the focus at once.
+      wa.serverAccount = ACCOUNT
+      await flushPromises()
+      const relay = row(wrapper, 'Relaying Mac')
+      expect(relay.element.find('button').exists()).toBe(false)
+      expect(relay.value).toBe("Kim's MacBook Pro, this Mac")
+      expect(document.activeElement).toBe(relay.element.get('.value').element)
+      task.finish(true)
+      await flushPromises()
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+    })
+
+    it('keeps it on Use this Mac while it takes over, and gives it to the relay row once the question closes', async () => {
+      const task = held('take-over')
+      const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(task.run)
+      wa.config = { ...CONFIG, mode: 'all', includeGroups: false }
+      wa.serverAccount = { ...OTHER_RELAY, includeGroups: true }
+      const wrapper = open()
+      await row(wrapper, 'Relaying Mac').element.get('button').trigger('click')
+      await flushPromises()
+      const yes = button(wrapper, 'Use this Mac')
+      await press(yes)
+      expect(busyState(yes)).toEqual(BUSY)
+      expect(document.activeElement).toBe(yes.element)
+      await yes.trigger('click')
+      expect(useThisMac).toHaveBeenCalledTimes(1)
+      expect(useThisMac).toHaveBeenCalledWith({ keepGroups: false })
+
+      wa.serverAccount = { ...ACCOUNT, includeGroups: true }
+      task.finish(true)
+      await flushPromises()
+      expect(wrapper.find('[aria-labelledby="wa-takeover-title"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+    })
+
+    it('keeps it on Try again while WhatsApp starts, then gives it to the row that says how it goes', async () => {
+      const task = held('start')
+      const start = vi.spyOn(wa, 'start').mockImplementation(task.run)
+      wa.bridge = STOPPED
+      const wrapper = open()
+      const tryAgain = row(wrapper, 'On this Mac').element.get('button')
+      await press(tryAgain)
+      expect(busyState(tryAgain)).toEqual(BUSY)
+      expect(document.activeElement).toBe(tryAgain.element)
+      await tryAgain.trigger('click')
+      expect(start).toHaveBeenCalledTimes(1)
+      expect(start).toHaveBeenLastCalledWith()
+
+      wa.bridge = { ...LINKED, port: null, link: 'unknown' }
+      await flushPromises()
+      const status = row(wrapper, 'On this Mac')
+      expect(status.element.find('button').exists()).toBe(false)
+      expect(status.value).toBe('Starting')
+      expect(document.activeElement).toBe(status.element.get('.value').element)
+      task.finish(true)
+      await flushPromises()
+    })
+
+    it('keeps it on Take back in while the chat comes back, then on the next chat, and on Messages after the last', async () => {
+      const first = held('take-back')
+      const takeBackIn = vi.spyOn(wa, 'takeBackIn').mockImplementation(first.run)
+      wa.config = { ...CONFIG, leftOut: ['31612345678@s.whatsapp.net', '31687654321@s.whatsapp.net'] }
+      const wrapper = open()
+      await flushPromises()
+      const buttons = () => wrapper.get('[aria-labelledby="wa-left-out"]').findAll('button')
+      await press(buttons()[0]!)
+      expect(busyState(buttons()[0]!)).toEqual(BUSY)
+      // The other chat's button is locked meanwhile, not off, so the focus can go to it.
+      expect(busyState(buttons()[1]!)).toEqual({ disabled: undefined, ariaDisabled: 'true', ariaBusy: undefined })
+      expect(document.activeElement).toBe(buttons()[0]!.element)
+      await buttons()[1]!.trigger('click')
+      await buttons()[0]!.trigger('click')
+      expect(takeBackIn).toHaveBeenCalledTimes(1)
+      expect(takeBackIn).toHaveBeenCalledWith('31612345678@s.whatsapp.net')
+
+      // Back in: its row goes, and the next chat's button has the focus.
+      wa.config = { ...CONFIG, leftOut: ['31687654321@s.whatsapp.net'] }
+      await flushPromises()
+      expect(buttons()).toHaveLength(1)
+      expect(document.activeElement).toBe(buttons()[0]!.element)
+      first.finish(true)
+      await flushPromises()
+      expect(busyState(buttons()[0]!)).toEqual(FREE)
+
+      // The last one: the list goes, and Messages above it has the focus.
+      const last = held('take-back')
+      takeBackIn.mockImplementation(last.run)
+      await buttons()[0]!.trigger('click')
+      wa.config = { ...CONFIG, leftOut: [] }
+      await flushPromises()
+      expect(wrapper.find('[aria-labelledby="wa-left-out"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(wrapper.get('#wa-messages').element)
+      last.finish(true)
+      await flushPromises()
+    })
+
+    it('keeps it on Stay on Only this Mac while the switch is undone, then gives it to the place', async () => {
+      const task = held('mode')
+      const stayLocal = vi.spyOn(wa, 'stayLocal').mockImplementation(task.run)
+      wa.modeSwitch = { to: 'all', accountId: null, copy: true }
+      wa.switchFailing = true
+      const wrapper = open()
+      const stay = button(wrapper, 'Stay on Only this Mac')
+      await press(stay)
+      expect(busyState(stay)).toEqual(BUSY)
+      expect(document.activeElement).toBe(stay.element)
+      await stay.trigger('click')
+      expect(stayLocal).toHaveBeenCalledTimes(1)
+
+      // Undone: the notice goes, and the place, Only this Mac, has the focus.
+      wa.modeSwitch = null
+      wa.switchFailing = false
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('did not take the switch yet')
+      expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
+      expect(wrapper.get<HTMLSelectElement>('#wa-place').element.value).toBe('local')
+      task.finish(true)
+      await flushPromises()
+      expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
+    })
+
+    it('keeps it on Cancel them while the replies are cancelled, then gives it to the switch, else the relay row', async () => {
+      const task = held('cancel')
+      const cancelCarried = vi.spyOn(wa, 'cancelCarried').mockImplementation(task.run)
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = ACCOUNT
+      wa.modeSwitch = { to: 'all', accountId: null, copy: true }
+      wa.carried = [{ jid: '31612345678@s.whatsapp.net', text: 'Secret', id: null }]
+      const wrapper = open()
+      const cancel = button(wrapper, 'Cancel them')
+      await press(cancel)
+      expect(busyState(cancel)).toEqual(BUSY)
+      expect(document.activeElement).toBe(cancel.element)
+      await cancel.trigger('click')
+      expect(cancelCarried).toHaveBeenCalledTimes(1)
+
+      wa.carried = []
+      await flushPromises()
+      expect(document.activeElement).toBe(wrapper.get('#wa-switching').element)
+      expect(wrapper.get('#wa-switching').text()).toBe('Moving your WhatsApp chats to your Tresso server.')
+      task.finish(true)
+      await flushPromises()
+
+      // No switch under way any more: the row of the Mac that relays.
+      const again = held('cancel')
+      cancelCarried.mockImplementation(again.run)
+      wa.modeSwitch = null
+      wa.carried = [{ jid: '31612345678@s.whatsapp.net', text: 'Secret', id: null }]
+      await flushPromises()
+      await press(button(wrapper, 'Cancel them'))
+      wa.carried = []
+      await flushPromises()
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+      again.finish(true)
+      await flushPromises()
+    })
+
+    it('keeps it on Disconnect while WhatsApp is disconnected, then gives it to the line that says Not connected', async () => {
+      const task = held('disconnect')
+      const disconnect = vi.spyOn(wa, 'disconnect').mockImplementation(task.run)
+      const wrapper = open()
+      await wrapper.get('.disconnect > button').trigger('click')
+      await flushPromises()
+      const yes = wrapper.get('[aria-labelledby="wa-disconnect-title"] .button-danger')
+      await press(yes)
+      expect(yes.text()).toBe('Disconnecting…')
+      expect(busyState(yes)).toEqual(BUSY)
+      expect(document.activeElement).toBe(yes.element)
+      expect(wrapper.get('[aria-labelledby="wa-disconnect-title"] .waiting').text()).toBe('Disconnecting… A reply being sent goes out first; this can take up to two minutes.')
+      await yes.trigger('click')
+      expect(disconnect).toHaveBeenCalledTimes(1)
+
+      wa.config = null
+      await flushPromises()
+      expect(wrapper.get('.line').text()).toBe('Not connected')
+      expect(document.activeElement).toBe(wrapper.get('.line').element)
+      task.finish(true)
+      await flushPromises()
+      expect(document.activeElement).toBe(wrapper.get('.line').element)
+    })
+
+    it('gives it to what goes on once Relay from this Mac answers the number question: the relay row, or the place', async () => {
+      const takeOver = held('take-over')
+      const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(takeOver.run)
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = OTHER_RELAY
+      wa.askNumber = 'take-over'
+      wa.error = NUMBER_QUESTION
+      const wrapper = open()
+      await press(button(wrapper, 'Relay from this Mac'))
+      await flushPromises()
+      expect(useThisMac).toHaveBeenCalledWith({ number: true, keepGroups: false })
+      expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+      takeOver.finish(true)
+      await flushPromises()
+
+      const place = held('mode')
+      const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(place.run)
+      wa.config = CONFIG
+      wa.serverAccount = OTHER_RELAY
+      wa.askNumber = 'mode'
+      wa.error = NUMBER_QUESTION
+      await flushPromises()
+      await press(button(wrapper, 'Relay from this Mac'))
+      await flushPromises()
+      expect(switchMode).toHaveBeenCalledWith('all', { copy: true, number: true, keepGroups: false })
+      expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
+      expect(wrapper.get('#wa-place').attributes('aria-disabled')).toBe('true')
+      place.finish(true)
+      await flushPromises()
+    })
+
+    it('gives it back to the step the number question stopped when it is answered Cancel', async () => {
+      wa.config = { ...CONFIG, mode: 'all' }
+      wa.serverAccount = OTHER_RELAY
+      wa.askNumber = 'take-over'
+      wa.error = NUMBER_QUESTION
+      const wrapper = open()
+      await press(wrapper.get('[aria-labelledby="wa-number-title"]').findAll('button')[1]!)
+      await flushPromises()
+      expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
+      expect(wa.error).toBeNull()
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('button').element)
+
+      wa.askNumber = 'mode'
+      wa.error = NUMBER_QUESTION
+      await flushPromises()
+      await press(wrapper.get('[aria-labelledby="wa-number-title"]').findAll('button')[1]!)
+      await flushPromises()
+      expect(document.activeElement).toBe(wrapper.get('#wa-place').element)
     })
   })
 })

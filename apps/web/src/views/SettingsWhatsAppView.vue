@@ -64,14 +64,84 @@ const modeSelect = ref<HTMLSelectElement | null>(null)
 const modeCancel = ref<HTMLButtonElement | null>(null)
 const disconnectButton = ref<HTMLButtonElement | null>(null)
 const disconnectCancel = ref<HTMLButtonElement | null>(null)
+const disconnectYes = ref<HTMLButtonElement | null>(null)
 const groupsSelect = ref<HTMLSelectElement | null>(null)
 const groupsCancel = ref<HTMLButtonElement | null>(null)
+const stayButton = ref<HTMLButtonElement | null>(null)
+const cancelCarriedButton = ref<HTMLButtonElement | null>(null)
+const tryAgainButton = ref<HTMLButtonElement | null>(null)
+const relayAnywayButton = ref<HTMLButtonElement | null>(null)
+const numberCancel = ref<HTMLButtonElement | null>(null)
+/** What says how a task ended, for the focus to go to when the control that had it went (tabindex -1). */
+const relayValue = ref<HTMLElement | null>(null)
+const statusValue = ref<HTMLElement | null>(null)
+const switchingLine = ref<HTMLElement | null>(null)
+const messagesTitle = ref<HTMLElement | null>(null)
+const notConnectedLine = ref<HTMLElement | null>(null)
+/** The Take back in buttons by chat. */
+const takeBackButtons = new Map<string, HTMLButtonElement>()
+
+function keepTakeBack(jid: string, element: unknown): void {
+  if (element instanceof HTMLButtonElement) {
+    takeBackButtons.set(jid, element)
+  } else {
+    takeBackButtons.delete(jid)
+  }
+}
+
+/**
+ * The control on this page whose task runs now. It keeps the focus while the task runs, as the round's busy buttons do:
+ * aria-disabled and aria-busy, and a press does nothing. Every other control that starts a task is off (disabled)
+ * meanwhile, as all of them are while a task started elsewhere runs.
+ */
+const pressed = ref<string | null>(null)
+
+/** Runs the task `control` starts; nothing while any task runs. */
+async function pressOn<T>(control: string, task: () => Promise<T>): Promise<T | undefined> {
+  if (wa.busy !== null || pressed.value !== null) {
+    return undefined
+  }
+  pressed.value = control
+  try {
+    return await task()
+  } finally {
+    pressed.value = null
+  }
+}
+
+/** 'true' while the task of `control` runs: its aria-disabled and aria-busy. */
+function busyOn(control: string): 'true' | undefined {
+  return pressed.value === control ? 'true' : undefined
+}
+
+/** Off while a task of another control runs. */
+function offFor(control: string): boolean {
+  return (wa.busy !== null || pressed.value !== null) && pressed.value !== control
+}
+
+/** While a chat is taken back in the other chats' buttons stay focusable (locked), for the focus to move to one of them. */
+const takingBack = computed(() => pressed.value?.startsWith('take-back:') === true)
 
 // A confirmation takes focus on its safe answer when it opens, and gives it back to what asked for it when it closes.
 function focusAround(open: () => boolean, inside: () => HTMLElement | null, outside: () => HTMLElement | null): void {
   watch(open, async (isOpen) => {
     await nextTick()
     ;(isOpen ? inside() : outside())?.focus()
+  })
+}
+
+/**
+ * When a control that has the focus goes because its task is done (its notice, row or question goes with it), the focus
+ * goes at once to what now says how it ended, never to the page. The watcher runs before the page updates, while the
+ * control still has the focus.
+ */
+function handOver(shown: () => boolean, controls: () => (HTMLElement | null)[], next: () => HTMLElement | null): void {
+  watch(shown, async (isShown, wasShown) => {
+    if (isShown || !wasShown || !controls().some((control) => control !== null && control === document.activeElement)) {
+      return
+    }
+    await nextTick()
+    next()?.focus()
   })
 }
 focusAround(
@@ -86,10 +156,11 @@ focusAround(
 )
 const takeoverButton = ref<HTMLButtonElement | null>(null)
 const takeoverCancel = ref<HTMLButtonElement | null>(null)
+// Closed after this Mac took the relay over, Use this Mac instead is gone: the Relaying Mac row says how it ended.
 focusAround(
   () => confirmingTakeover.value,
   () => takeoverCancel.value,
-  () => takeoverButton.value,
+  () => takeoverButton.value ?? relayValue.value,
 )
 focusAround(
   () => confirmingMode.value !== null,
@@ -258,19 +329,22 @@ async function savePlace(to: 'local' | 'all', consent: RelayConsent): Promise<bo
 /** The answer Copy or Remove: the yes to copying is passed on, the store refuses "All my devices" without it. */
 async function switchMode(): Promise<void> {
   const to = confirmingMode.value
-  if (to !== null && (await savePlace(to, { copy: to === 'all', keepGroups: keepGroups.value }))) {
+  if (to !== null && (await pressOn('place-yes', () => savePlace(to, { copy: to === 'all', keepGroups: keepGroups.value })))) {
     confirmingMode.value = null
   }
 }
 
 /** "Use this Mac instead": in "All my devices" this Mac takes the relay over; in "Only this Mac" it switches (asked first). */
 function takeOver(kind: 'relay' | 'switch'): void {
+  if (wa.busy !== null || pressed.value !== null) {
+    return
+  }
   if (kind === 'relay') {
     if (wa.groupsWouldGo) {
       keepGroups.value = false
       confirmingTakeover.value = true
     } else {
-      void wa.useThisMac()
+      void pressOn('take-over', () => wa.useThisMac())
     }
   } else {
     void askMode('all')
@@ -278,7 +352,7 @@ function takeOver(kind: 'relay' | 'switch'): void {
 }
 
 async function confirmTakeover(): Promise<void> {
-  if (await wa.useThisMac({ keepGroups: keepGroups.value })) {
+  if (await pressOn('take-over-yes', () => wa.useThisMac({ keepGroups: keepGroups.value }))) {
     confirmingTakeover.value = false
   }
 }
@@ -287,12 +361,18 @@ async function confirmTakeover(): Promise<void> {
 async function relayAnyway(): Promise<void> {
   const task = wa.askNumber
   if (task === 'take-over') {
-    await wa.useThisMac({ number: true, keepGroups: keepGroups.value })
+    await pressOn('relay-anyway', () => wa.useThisMac({ number: true, keepGroups: keepGroups.value }))
   } else if (task === 'mode') {
-    if (await savePlace('all', { copy: true, number: true, keepGroups: keepGroups.value })) {
+    if (await pressOn('relay-anyway', () => savePlace('all', { copy: true, number: true, keepGroups: keepGroups.value }))) {
       confirmingMode.value = null
     }
   }
+}
+
+/** The question about an unknown number was answered no: nothing is done again. */
+function keepNumber(): void {
+  wa.error = null
+  wa.askNumber = null
 }
 
 /** In "All my devices" the server's account says what comes in and Notify me, for every device; else this Mac's config. */
@@ -327,15 +407,31 @@ async function saveGroups(value: 'all' | 'direct'): Promise<boolean> {
 }
 
 async function removeGroups(): Promise<void> {
-  if (await saveGroups('direct')) {
+  if (await pressOn('groups-yes', () => saveGroups('direct'))) {
     confirmingGroups.value = false
   }
 }
 
 async function disconnect(): Promise<void> {
-  if (await wa.disconnect()) {
+  if (await pressOn('disconnect-yes', () => wa.disconnect())) {
     confirmingDisconnect.value = false
   }
+}
+
+function stayLocal(): Promise<boolean | undefined> {
+  return pressOn('stay-local', () => wa.stayLocal())
+}
+
+function cancelCarried(): Promise<boolean | undefined> {
+  return pressOn('cancel-carried', () => wa.cancelCarried())
+}
+
+function tryAgain(): Promise<boolean | undefined> {
+  return pressOn('try-again', () => wa.start())
+}
+
+function takeBackIn(jid: string): Promise<boolean | undefined> {
+  return pressOn(`take-back:${jid}`, () => chats.takeBackIn(jid))
 }
 
 async function closeConnect(): Promise<void> {
@@ -366,6 +462,70 @@ const leftOutRows = computed(() =>
       }),
 )
 
+// Where the focus goes when the control that had it went with what its task changed.
+// Stay on Only this Mac: the switch is undone, and the place says so.
+handOver(
+  () => wa.switchFailing && wa.modeSwitch?.to === 'all',
+  () => [stayButton.value],
+  () => modeSelect.value,
+)
+// Cancel them: the switch the replies belonged to, else the row of the Mac that relays.
+handOver(
+  () => Boolean(carriedLine.value),
+  () => [cancelCarriedButton.value],
+  () => switchingLine.value ?? relayValue.value,
+)
+// Use this Mac instead: this Mac relays now, as its row says.
+handOver(
+  () => relayRow.value.takeOver !== null,
+  () => [takeoverButton.value],
+  () => relayValue.value,
+)
+// Try again: WhatsApp starts on this Mac, as its row says.
+handOver(
+  () => statusRow.value.action,
+  () => [tryAgainButton.value],
+  () => statusValue.value,
+)
+// Disconnect: the page says Not connected.
+handOver(
+  () => wa.connected,
+  () => [disconnectYes.value],
+  () => notConnectedLine.value,
+)
+/** The step the number question stopped, for the focus to go where that step shows once the question goes. */
+const numberStep = ref<string | null>(null)
+watch(
+  () => wa.askNumber,
+  (task) => {
+    if (task !== null) {
+      numberStep.value = task
+    }
+  },
+  { immediate: true },
+)
+// The number question goes when it is answered (Relay from this Mac starts the step again at once): the place, or the
+// Mac that relays, says how it goes on; after No the step's own button is there again.
+handOver(
+  () => Boolean(wa.askNumber) && !connecting.value,
+  () => [relayAnywayButton.value, numberCancel.value],
+  () => (numberStep.value === 'mode' ? modeSelect.value : takeoverButton.value !== null && !takeoverButton.value.disabled ? takeoverButton.value : relayValue.value),
+)
+// A chat taken back in leaves the list: the next chat's button, else the one before, else the Messages above the list.
+watch(
+  () => leftOutRows.value.map((row) => row.jid),
+  async (now, before) => {
+    const focused = before.find((jid) => takeBackButtons.get(jid) === document.activeElement)
+    if (focused === undefined || now.includes(focused)) {
+      return
+    }
+    const at = before.indexOf(focused)
+    const target = [...before.slice(at + 1), ...before.slice(0, at).reverse()].find((jid) => now.includes(jid))
+    await nextTick()
+    ;((target === undefined ? null : takeBackButtons.get(target)) ?? messagesTitle.value)?.focus()
+  },
+)
+
 /** Notify me, shown as just switched while it saves: the switch moves at once, as the checkbox it replaced did. */
 async function setNotify(on: boolean): Promise<void> {
   notifyWanted.value = on
@@ -394,7 +554,7 @@ onBeforeUnmount(() => {
         <ProviderMark kind="whatsapp" :size="40" />
         <div class="who">
           <h2>WhatsApp</h2>
-          <span class="line">Not connected</span>
+          <span ref="notConnectedLine" class="line" tabindex="-1">Not connected</span>
         </div>
       </header>
       <p v-if="wa.notice" class="notice" role="status">{{ wa.notice }}</p>
@@ -427,7 +587,7 @@ onBeforeUnmount(() => {
       </header>
 
       <p class="visually-hidden" role="status">{{ readsHere ? importAnnouncement : '' }}</p>
-      <p v-if="switching" id="wa-switching" class="import" role="status">{{ switching }}</p>
+      <p v-if="switching" id="wa-switching" ref="switchingLine" class="import" role="status" tabindex="-1">{{ switching }}</p>
       <div v-if="readsHere && (wa.importState === 'reading' || wa.importState === 'stuck')" class="import" :class="{ stuck: wa.importState === 'stuck' }">
         <strong>{{ wa.importState === 'stuck' ? 'Bringing in your chats is stuck.' : `Bringing in your chats since ${importSince}.` }}</strong>
         <span v-if="importView.detail">{{ importView.detail }}</span>
@@ -436,13 +596,33 @@ onBeforeUnmount(() => {
       <div v-if="wa.switchFailing && wa.modeSwitch?.to === 'all'" class="import stuck">
         <span>Your Tresso server did not take the switch yet; Tresso keeps trying.</span>
         <div class="actions">
-          <button type="button" class="button button-quiet outline" :disabled="wa.busy !== null" @click="wa.stayLocal()">Stay on Only this Mac</button>
+          <button
+            ref="stayButton"
+            type="button"
+            class="button button-quiet outline"
+            :disabled="offFor('stay-local')"
+            :aria-disabled="busyOn('stay-local')"
+            :aria-busy="busyOn('stay-local')"
+            @click="stayLocal"
+          >
+            Stay on Only this Mac
+          </button>
         </div>
       </div>
       <p v-if="refusedLine" class="import-failing">{{ refusedLine }}</p>
       <div v-if="carriedLine" class="waiting">
         <span>{{ carriedLine }}</span>
-        <button type="button" class="button button-quiet outline" :disabled="wa.busy !== null" @click="wa.cancelCarried()">Cancel them</button>
+        <button
+          ref="cancelCarriedButton"
+          type="button"
+          class="button button-quiet outline"
+          :disabled="offFor('cancel-carried')"
+          :aria-disabled="busyOn('cancel-carried')"
+          :aria-busy="busyOn('cancel-carried')"
+          @click="cancelCarried"
+        >
+          Cancel them
+        </button>
       </div>
       <div v-if="countsLine" class="waiting">
         <span>{{ countsLine }}</span>
@@ -452,13 +632,15 @@ onBeforeUnmount(() => {
       <section class="panel rows" aria-label="Connection">
         <div class="row">
           <span class="label">Relaying Mac</span>
-          <span class="value" dir="auto"><span class="dot" :class="{ ok: relayRow.ok }" aria-hidden="true" />{{ relayRow.value }}</span>
+          <span ref="relayValue" class="value" dir="auto" tabindex="-1"><span class="dot" :class="{ ok: relayRow.ok }" aria-hidden="true" />{{ relayRow.value }}</span>
           <button
             v-if="relayRow.takeOver"
             ref="takeoverButton"
             type="button"
             class="button button-quiet outline"
-            :disabled="wa.busy !== null || wa.modeSwitch !== null"
+            :disabled="offFor('take-over') || wa.modeSwitch !== null"
+            :aria-disabled="busyOn('take-over')"
+            :aria-busy="busyOn('take-over')"
             @click="takeOver(relayRow.takeOver)"
           >
             {{ wa.busy === 'take-over' ? 'Taking over…' : 'Use this Mac instead' }}
@@ -468,15 +650,35 @@ onBeforeUnmount(() => {
             <p id="wa-takeover-title"><strong>{{ GROUPS_WOULD_GO }}</strong></p>
             <label class="keep-groups"><input v-model="keepGroups" type="checkbox" /> Keep group chats on instead</label>
             <div class="actions">
-              <button type="button" class="button button-primary" :disabled="wa.busy !== null" @click="confirmTakeover">Use this Mac</button>
+              <button
+                type="button"
+                class="button button-primary"
+                :disabled="offFor('take-over-yes')"
+                :aria-disabled="busyOn('take-over-yes')"
+                :aria-busy="busyOn('take-over-yes')"
+                @click="confirmTakeover"
+              >
+                Use this Mac
+              </button>
               <button ref="takeoverCancel" type="button" class="button button-quiet" :disabled="wa.busy !== null" @click="confirmingTakeover = false">Cancel</button>
             </div>
           </div>
         </div>
         <div class="row">
           <span class="label">On this Mac</span>
-          <span class="value"><span class="dot" :class="{ ok: statusRow.ok }" aria-hidden="true" />{{ statusRow.value }}</span>
-          <button v-if="statusRow.action" type="button" class="button button-quiet outline" :disabled="wa.busy !== null" @click="wa.start()">Try again</button>
+          <span ref="statusValue" class="value" tabindex="-1"><span class="dot" :class="{ ok: statusRow.ok }" aria-hidden="true" />{{ statusRow.value }}</span>
+          <button
+            v-if="statusRow.action"
+            ref="tryAgainButton"
+            type="button"
+            class="button button-quiet outline"
+            :disabled="offFor('try-again')"
+            :aria-disabled="busyOn('try-again')"
+            :aria-busy="busyOn('try-again')"
+            @click="tryAgain"
+          >
+            Try again
+          </button>
           <span v-if="statusRow.detail" class="detail">{{ statusRow.detail }}</span>
         </div>
         <div class="row">
@@ -491,7 +693,7 @@ onBeforeUnmount(() => {
       </section>
 
       <section class="panel options" aria-labelledby="wa-messages">
-        <h3 id="wa-messages">Messages</h3>
+        <h3 id="wa-messages" ref="messagesTitle" tabindex="-1">Messages</h3>
         <!-- Why a control here takes no change while its own change is saved: read with it. -->
         <span :id="SAVING_ID" hidden>Your changes are being saved.</span>
         <div class="option">
@@ -521,7 +723,14 @@ onBeforeUnmount(() => {
             <label class="keep-groups"><input v-model="keepGroups" type="checkbox" /> Keep group chats on instead</label>
           </template>
           <div class="actions">
-            <button type="button" :class="confirmingMode === 'all' ? 'button button-primary' : 'button button-danger'" :disabled="wa.busy !== null" @click="switchMode">
+            <button
+              type="button"
+              :class="confirmingMode === 'all' ? 'button button-primary' : 'button button-danger'"
+              :disabled="offFor('place-yes')"
+              :aria-disabled="busyOn('place-yes')"
+              :aria-busy="busyOn('place-yes')"
+              @click="switchMode"
+            >
               {{ wa.busy === 'mode' ? (confirmingMode === 'all' ? 'Copying…' : 'Removing…') : confirmingMode === 'all' ? 'Copy' : 'Remove' }}
             </button>
             <button ref="modeCancel" type="button" class="button button-quiet" :disabled="wa.busy === 'mode'" @click="confirmingMode = null">Cancel</button>
@@ -557,7 +766,16 @@ onBeforeUnmount(() => {
             }}
           </p>
           <div class="actions">
-            <button type="button" class="button button-danger" :disabled="wa.busy !== null" @click="removeGroups">Remove</button>
+            <button
+              type="button"
+              class="button button-danger"
+              :disabled="offFor('groups-yes')"
+              :aria-disabled="busyOn('groups-yes')"
+              :aria-busy="busyOn('groups-yes')"
+              @click="removeGroups"
+            >
+              Remove
+            </button>
             <button ref="groupsCancel" type="button" class="button button-quiet" @click="confirmingGroups = false">Cancel</button>
           </div>
         </div>
@@ -589,7 +807,17 @@ onBeforeUnmount(() => {
         <ul class="left-list">
           <li v-for="row in leftOutRows" :key="row.jid" class="left-row">
             <span class="left-name" dir="auto">{{ row.name }}</span>
-            <button type="button" class="button button-quiet outline" :disabled="wa.busy !== null || !readsHere" @click="chats.takeBackIn(row.jid)">Take back in</button>
+            <button
+              :ref="(element) => keepTakeBack(row.jid, element)"
+              type="button"
+              class="button button-quiet outline"
+              :disabled="(offFor(`take-back:${row.jid}`) && !takingBack) || !readsHere"
+              :aria-disabled="takingBack ? 'true' : undefined"
+              :aria-busy="busyOn(`take-back:${row.jid}`)"
+              @click="takeBackIn(row.jid)"
+            >
+              Take back in
+            </button>
           </li>
         </ul>
       </section>
@@ -613,7 +841,17 @@ onBeforeUnmount(() => {
             Tresso unlinks this Mac from your phone, so it leaves Linked devices there, and removes WhatsApp from this Mac: the chats it copied and the messages it kept.
           </p>
           <div class="actions">
-            <button type="button" class="button button-danger" :disabled="wa.busy !== null" @click="disconnect">{{ disconnecting ? 'Disconnecting…' : 'Disconnect' }}</button>
+            <button
+              ref="disconnectYes"
+              type="button"
+              class="button button-danger"
+              :disabled="offFor('disconnect-yes')"
+              :aria-disabled="busyOn('disconnect-yes')"
+              :aria-busy="busyOn('disconnect-yes')"
+              @click="disconnect"
+            >
+              {{ disconnecting ? 'Disconnecting…' : 'Disconnect' }}
+            </button>
             <button ref="disconnectCancel" type="button" class="button button-quiet" :disabled="disconnecting" @click="confirmingDisconnect = false">Cancel</button>
           </div>
           <p class="waiting" role="status">{{ disconnecting ? 'Disconnecting… A reply being sent goes out first; this can take up to two minutes.' : '' }}</p>
@@ -624,8 +862,8 @@ onBeforeUnmount(() => {
     <div v-if="wa.askNumber && !connecting" class="confirm" role="alertdialog" aria-labelledby="wa-number-title">
       <p id="wa-number-title"><strong>{{ wa.error }}</strong></p>
       <div class="actions">
-        <button type="button" class="button button-danger" :disabled="wa.busy !== null" @click="relayAnyway">Relay from this Mac</button>
-        <button type="button" class="button button-quiet" :disabled="wa.busy !== null" @click="wa.error = null; wa.askNumber = null">Cancel</button>
+        <button ref="relayAnywayButton" type="button" class="button button-danger" :disabled="wa.busy !== null || pressed !== null" @click="relayAnyway">Relay from this Mac</button>
+        <button ref="numberCancel" type="button" class="button button-quiet" :disabled="wa.busy !== null || pressed !== null" @click="keepNumber">Cancel</button>
       </div>
     </div>
     <p v-else-if="wa.error && !connecting" class="form-error" role="alert">{{ wa.error }}</p>
@@ -764,6 +1002,30 @@ h2 {
 .button.outline {
   border: 1px solid var(--line-strong);
   color: var(--ink);
+}
+/*
+ * A button whose own task runs (or a Take back in while another chat is taken back in): busy and locked, so it keeps the
+ * focus, at the one dim value of an unavailable control, without a hover or a press of its own.
+ */
+.button[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.button[aria-disabled='true']:active {
+  transform: none;
+}
+.button-primary[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.button-quiet[aria-disabled='true']:hover {
+  background: transparent;
+}
+/* A line the focus goes to when the control that had it went: read, not pressed, so no ring of its own. */
+.value:focus,
+.line:focus,
+.import:focus,
+h3:focus {
+  outline: none;
 }
 .detail {
   flex: 1 1 100%;

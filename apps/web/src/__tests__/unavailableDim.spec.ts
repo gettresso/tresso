@@ -41,12 +41,16 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'views/SettingsUpdatesView.vue', selector: ".button[aria-disabled='true']" },
   { file: 'components/connect/AccountImportPaste.vue', selector: ".primary[aria-disabled='true']" },
   { file: 'components/connect/ConnectWhatsApp.vue', selector: '.place:disabled .ring' },
+  { file: 'components/connect/ConnectWhatsApp.vue', selector: ".place[aria-disabled='true'] .ring" },
   { file: 'views/SettingsWhatsAppView.vue', selector: 'select:disabled' },
   { file: 'views/SettingsWhatsAppView.vue', selector: "select[aria-disabled='true']" },
+  { file: 'views/SettingsWhatsAppView.vue', selector: ".button[aria-disabled='true']" },
   { file: 'components/ConversationList.vue', selector: '.check:disabled' },
   { file: 'components/TodoDetail.vue', selector: 'input:disabled' },
   { file: 'components/chat/ChatBubble.vue', selector: 'button.meta:disabled' },
   { file: 'components/AccountCard.vue', selector: '.name-field[readonly]' },
+  { file: 'components/ServerAccountForm.vue', selector: ".save[aria-disabled='true']" },
+  { file: 'components/connect/ImportPasswordForm.vue', selector: ".add[aria-disabled='true']" },
 ]
 
 /**
@@ -132,6 +136,7 @@ function dimmedIn(file: string): string[] {
 const PARTS: Record<string, string[]> = {
   ".item[aria-disabled='true']": ['.mark', '.label'],
   '.place:disabled': ['.ring'],
+  ".place[aria-disabled='true']": ['.ring'],
 }
 
 describe('the one dim value of an unavailable control', () => {
