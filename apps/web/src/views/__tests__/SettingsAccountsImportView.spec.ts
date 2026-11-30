@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h } from 'vue'
 import { RouterView, createMemoryHistory, createRouter } from 'vue-router'
-import type { ImportFailure, MailAccountImport, MailAccountImportEntry, MailCheckStatus, ProviderConnection } from '@tresso/core'
+import type { ImportFailure, MailAccountImport, MailAccountImportEntry, MailCheckStatus, MailServiceProvider, OAuthProviderId, OAuthProviderInfo, ProviderConnection } from '@tresso/core'
 import { abandoned, handOverAndGoOn, isAwaited, markAwaiting } from '@/components/connect/connectChannel'
 import { listTime } from '@/components/connect/importTexts'
+import { PROVIDER_MARKS, type BrandKind } from '@/components/providerMarks'
 import { useAuthStore } from '@/stores/auth'
 import SettingsAccountsImportView from '../SettingsAccountsImportView.vue'
 import SettingsAccountsView from '../SettingsAccountsView.vue'
@@ -50,7 +51,11 @@ class FakeApi {
   expiresAt = new Date(Date.now() + 86_400_000).toISOString()
   connectedAccounts: string[] = []
   requests: { method: string; path: string; body: unknown }[] = []
-  found: Record<string, 'google' | 'm365' | null> = {}
+  found: Record<string, MailServiceProvider | null> = {}
+  /** The lookup finds nothing for these addresses: no large provider and no servers. */
+  unknown: string[] = []
+  /** The providers this server signs in with. */
+  signInWith: OAuthProviderId[] = ['google', 'microsoft']
   /** How long a sign-in started now may take. */
   signInMs = 900_000
   check: { imap: MailCheckStatus; smtp: MailCheckStatus; detail: string | null } = { imap: 'ok', smtp: 'ok', detail: null }
@@ -93,7 +98,10 @@ class FakeApi {
     const authorization = new Headers(init?.headers).get('Authorization') ?? ''
     const path = url.pathname
     this.requests.push({ method, path, body })
-    if (path === '/api/v1/oauth-providers') return Response.json([{ id: 'google', name: 'Google', features: ['mail', 'calendar'] }, { id: 'microsoft', name: 'Microsoft', features: ['mail'] }])
+    if (path === '/api/v1/oauth-providers') {
+      const providers: OAuthProviderInfo[] = [{ id: 'google', name: 'Google', features: ['mail', 'calendar'] }, { id: 'microsoft', name: 'Microsoft', features: ['mail'] }]
+      return Response.json(providers.filter((provider) => this.signInWith.includes(provider.id)))
+    }
     if (path === '/api/v1/server-info') return Response.json({ product: 'tresso-server', apiVersion: 1, billing: false, trialDays: 0, allowUnencryptedMailServers: false })
     if (path === '/api/v1/mail-accounts' && method === 'GET') return Response.json(this.connectedAccounts.map((address, index) => ({ id: `a${index}`, emailAddress: address, displayName: address, provider: 'imap', status: 'active' })))
     if (path === '/api/v1/mail-server-settings' && this.refuseLookup) {
@@ -109,14 +117,16 @@ class FakeApi {
       if (this.heldLookup !== null) await this.heldLookup.promise
       const address = url.searchParams.get('emailAddress') ?? ''
       const provider = this.found[address] ?? null
+      // Without a large provider the lookup finds the address's own mail server, unless it finds nothing at all.
+      const server = provider === null && !this.unknown.includes(address)
       const domain = address.split('@')[1]
       return Response.json({
         emailAddress: address,
-        found: provider === null,
+        found: server,
         source: null,
         username: address,
-        imap: provider === null ? { host: `imap.${domain}`, port: 993, security: 'tls' } : null,
-        smtp: provider === null ? { host: `smtp.${domain}`, port: 465, security: 'tls' } : null,
+        imap: server ? { host: `imap.${domain}`, port: 993, security: 'tls' } : null,
+        smtp: server ? { host: `smtp.${domain}`, port: 465, security: 'tls' } : null,
         authentication: ['password'],
         provider,
       })
@@ -190,6 +200,23 @@ function row(wrapper: VueWrapper, address: string) {
   const found = wrapper.findAll('li.row').find((candidate) => candidate.get('.row-address').text() === address)
   expect(found, `a row for ${address}`).toBeDefined()
   return found!
+}
+
+/** What a mark draws: the brand whose path it holds, else `mail` for the mail icon (`none` when it is neither). */
+function drawn(mark: Omit<DOMWrapper<Element>, 'exists'>): string {
+  const paths = mark.findAll('path').map((path) => path.attributes('d'))
+  const brand = (Object.keys(PROVIDER_MARKS) as BrandKind[]).find((kind) => paths.includes(PROVIDER_MARKS[kind].path))
+  return brand ?? (mark.classes('mail') ? 'mail' : 'none')
+}
+
+/** The mark of every row, by its address. */
+function marks(wrapper: VueWrapper): Record<string, string> {
+  return Object.fromEntries(wrapper.findAll('li.row').map((line) => [line.get('.row-address').text(), drawn(line.get('.provider-mark'))]))
+}
+
+/** Each group: its title, its mark and the addresses of its rows. */
+function groups(wrapper: VueWrapper): [string, string, string[]][] {
+  return wrapper.findAll('section.group').map((group) => [group.get('.group-title').text(), drawn(group.get('.group-head .provider-mark')), group.findAll('.row-address').map((address) => address.text())])
 }
 
 /** A tab the click opened: where it was sent, and whether it still knows its opener. */
@@ -433,8 +460,13 @@ describe('Add several accounts', () => {
       expect(texts(wrapper, '.row-state')).toEqual(['To do', 'To do', 'To do'])
       expect(texts(wrapper, '.row-action button')).toEqual(['Sign in', 'Sign in', 'Enter password'])
       expect(row(wrapper, 'kim@gmail.example').get('button').attributes('aria-label')).toBe('Sign in: kim@gmail.example')
-      expect(wrapper.get('.group-head .provider-mark').attributes('style')).toContain('font-size: 15px')
-      expect(row(wrapper, 'kim@gmail.example').get('.provider-mark').attributes('style')).toContain('font-size: 12px')
+      expect(groups(wrapper).map(([title, mark]) => [title, mark])).toEqual([
+        ['Microsoft 365', 'microsoft'],
+        ['Google', 'google'],
+        ['Other mail with a password', 'mail'],
+      ])
+      expect(marks(wrapper)).toEqual({ 'noor@contoso.example': 'microsoft', 'kim@gmail.example': 'google', 'orders@studio.example': 'mail' })
+      expect(wrapper.findAll('.row-address').map((address) => address.attributes('dir'))).toEqual(['auto', 'auto', 'auto'])
       expect(button(wrapper, 'Next: noor@contoso.example').classes()).toContain('secondary')
       expect(button(wrapper, 'Sign in to all, one after another').classes()).toContain('primary')
       expect(wrapper.get('.list-note').text()).toBe(`This list is kept for 24 hours, until ${listTime(api.expiresAt)}. You can leave and continue later: choose Add several accounts in Settings, Accounts.`)
@@ -802,6 +834,7 @@ describe('Add several accounts', () => {
       expect(texts(wrapper, '.column-title')).toEqual(['Added', 'Skipped'])
       expect(texts(wrapper, '.added')).toEqual(['Google1'])
       expect(texts(wrapper, '.skipped')).toEqual(['team@gmail.example', 'orders@studio.example'])
+      expect(wrapper.findAll('.skipped').map((address) => address.attributes('dir'))).toEqual(['auto', 'auto'])
       expect(wrapper.get('.small-note').text()).toBe(`You can still add the skipped ones until ${listTime(api.expiresAt)}.`)
       expect(document.activeElement?.textContent).toBe('Done')
 
@@ -834,7 +867,8 @@ describe('Add several accounts', () => {
       expect(button(wrapper, 'Use these addresses').classes()).toContain('primary')
       expect(button(wrapper, 'Delete this list').exists()).toBe(true)
       expect(texts(wrapper, '.row-address')).toEqual(['orders@studio.example', 'kim@gmail.example', 'noor@contoso.example'])
-      expect(wrapper.findAll('.row-state, .row-action button, .summary')).toHaveLength(0)
+      expect(wrapper.findAll('.row-address').map((address) => address.attributes('dir'))).toEqual(['auto', 'auto', 'auto'])
+      expect(wrapper.findAll('.row-state, .row-action button, .summary, .provider-mark')).toHaveLength(0)
       expect(api.requests.some((request) => request.path === '/api/v1/mail-server-settings')).toBe(false)
 
       await button(wrapper, 'Use these addresses').trigger('click')
@@ -1118,6 +1152,114 @@ describe('Add several accounts', () => {
       expect(desktop.opened).toEqual([`${MICROSOFT}?state=state-1`, `${GOOGLE}?state=state-2`])
       expect(opened).not.toHaveBeenCalled()
       expect(row(wrapper, 'noor@contoso.example').get('.row-state').text()).toBe('Connected')
+    })
+  })
+
+  describe('step 2, the marks', () => {
+    it('draws the mark of the provider the server reports for each address, and how each group signs in, at the sizes of the board', async () => {
+      api.setList([
+        { id: 'a', address: 'kim@company.example' },
+        { id: 'b', address: 'kim@outlook.example' },
+        { id: 'c', address: 'noor@contoso.example' },
+        { id: 'd', address: 'kim@icloud.example' },
+        { id: 'e', address: 'kim@yahoo.example' },
+        { id: 'f', address: 'orders@studio.example' },
+      ])
+      api.found = { 'kim@company.example': 'google', 'kim@outlook.example': 'outlook', 'noor@contoso.example': 'm365', 'kim@icloud.example': 'icloud', 'kim@yahoo.example': 'yahoo' }
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      expect(marks(wrapper)).toEqual({
+        'kim@company.example': 'google',
+        'kim@outlook.example': 'microsoft',
+        'noor@contoso.example': 'microsoft',
+        'kim@icloud.example': 'mail',
+        'kim@yahoo.example': 'mail',
+        'orders@studio.example': 'mail',
+      })
+      expect(groups(wrapper)).toEqual([
+        ['Microsoft 365', 'microsoft', ['kim@outlook.example', 'noor@contoso.example']],
+        ['Google', 'google', ['kim@company.example']],
+        ['Other mail with a password', 'mail', ['kim@icloud.example', 'kim@yahoo.example', 'orders@studio.example']],
+      ])
+      const head = wrapper.get('.group-head .provider-mark')
+      expect(head.classes()).toContain('tile')
+      expect(head.attributes('style')).toContain('width: 32px')
+      expect(head.attributes('style')).toContain('height: 32px')
+      for (const line of wrapper.findAll('li.row')) {
+        const mark = line.get('.provider-mark')
+        expect(mark.classes()).toContain('tile')
+        expect(mark.attributes('aria-hidden')).toBe('true')
+        expect(mark.attributes('style')).toContain('width: 24px')
+        expect(mark.attributes('style')).toContain('height: 24px')
+      }
+    })
+
+    it('draws the mail icon for a row the server gave no provider for, whatever the app that made the list said', async () => {
+      api.setList(
+        [
+          { id: 'a', address: 'ceo@lookup-failed.example', provider: 'google' },
+          { id: 'b', address: 'ceo@nothing-found.example', provider: 'microsoft' },
+          { id: 'c', address: 'kim@company.example', provider: 'google' },
+        ],
+        'Claude',
+      )
+      api.failLookup = 'ceo@lookup-failed.example'
+      api.unknown = ['ceo@nothing-found.example']
+      api.found = { 'kim@company.example': 'google' }
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+      await button(wrapper, 'Use these addresses').trigger('click')
+      await settle()
+
+      // The app's word still decides where those rows sign in, but not their mark: only the server's answer gives one.
+      expect(groups(wrapper)).toEqual([
+        ['Microsoft 365', 'microsoft', ['ceo@nothing-found.example']],
+        ['Google', 'google', ['ceo@lookup-failed.example', 'kim@company.example']],
+      ])
+      expect(marks(wrapper)).toEqual({ 'ceo@nothing-found.example': 'mail', 'ceo@lookup-failed.example': 'mail', 'kim@company.example': 'google' })
+      expect(row(wrapper, 'ceo@lookup-failed.example').get('.row-hint').text()).toBe('Lookup failed.')
+    })
+
+    it('draws the mail icon for an address at gmail.com that the server answers as a mail server', async () => {
+      api.setList([{ id: 'a', address: 'kim@gmail.com' }])
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      expect(groups(wrapper)).toEqual([['Other mail with a password', 'mail', ['kim@gmail.com']]])
+      expect(marks(wrapper)).toEqual({ 'kim@gmail.com': 'mail' })
+    })
+
+    it('takes the brand away from a row that signs in with a password because this server cannot sign in with its provider', async () => {
+      api.setList([
+        { id: 'a', address: 'kim@company.example' },
+        { id: 'b', address: 'noor@contoso.example' },
+      ])
+      api.found = { 'kim@company.example': 'google', 'noor@contoso.example': 'm365' }
+      api.signInWith = ['microsoft']
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      expect(groups(wrapper)).toEqual([
+        ['Microsoft 365', 'microsoft', ['noor@contoso.example']],
+        ['Other mail with a password', 'mail', ['kim@company.example']],
+      ])
+      expect(marks(wrapper)).toEqual({ 'noor@contoso.example': 'microsoft', 'kim@company.example': 'mail' })
+    })
+
+    it('draws the mark of the answer a lookup tried again gives', async () => {
+      api.setList([{ id: 'a', address: 'kim@company.example' }])
+      api.failLookup = 'kim@company.example'
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      expect(groups(wrapper)).toEqual([['Other mail with a password', 'mail', ['kim@company.example']]])
+      expect(marks(wrapper)).toEqual({ 'kim@company.example': 'mail' })
+      expect(row(wrapper, 'kim@company.example').get('.row-action button').text()).toBe('Try again')
+
+      api.failLookup = null
+      api.found = { 'kim@company.example': 'google' }
+      await row(wrapper, 'kim@company.example').get('.row-action button').trigger('click')
+      await settle()
+
+      expect(groups(wrapper)).toEqual([['Google', 'google', ['kim@company.example']]])
+      expect(marks(wrapper)).toEqual({ 'kim@company.example': 'google' })
+      expect(row(wrapper, 'kim@company.example').get('.row-action button').text()).toBe('Sign in')
     })
   })
 
