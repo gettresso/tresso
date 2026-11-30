@@ -152,10 +152,21 @@ export const useMailStore = defineStore('mail', () => {
     online: typeof navigator === 'undefined' ? true : navigator.onLine,
   })
   /**
-   * Pulls of the delta that completed: a conversation opened from a notification waits for one after it opened
-   * before it says the conversation is not there (it may not have reached the copy yet).
+   * Pulls of the delta that completed, counted as they end. A pull under way at a given moment may end after it and
+   * still hold only what the server had before it: to know the copy is current since a moment, compare pulledAsOf.
    */
   const pulls = ref(0)
+  /** Requests for a page of the delta sent so far, numbered in the order they went out (see pulledAsOf). */
+  let deltaRequests = 0
+  /** The newest of those requests that the current engine got its page for. */
+  let lastAnswered = 0
+  /**
+   * The request (see deltaRequests) that ended the newest pull that worked: the copy holds every change the server had
+   * when it went out. A conversation opened from a notification that is not in the copy is gone only once this passes
+   * the requests sent before it opened (deltaRequestsSent): a pull already under way then may have been answered before
+   * the conversation reached the server.
+   */
+  const pulledAsOf = ref(0)
   /**
    * Pages of the delta applied that carried chat rows or removed some: the chat screens and the WhatsApp relay read the
    * copy's chats again on it (in the "All my devices" mode every chat row comes this way).
@@ -355,7 +366,14 @@ export const useMailStore = defineStore('mail', () => {
     const current = new SyncEngine({
       store: database,
       pageSize: PAGE_SIZE,
-      fetchPage: (since, limit) => auth.api<ChangePage>(`/api/v1/sync/changes?since=${since}&limit=${limit}`),
+      fetchPage: async (since, limit) => {
+        const request = ++deltaRequests
+        const page = await auth.api<ChangePage>(`/api/v1/sync/changes?since=${since}&limit=${limit}`)
+        if (engine === current) {
+          lastAnswered = request
+        }
+        return page
+      },
       // A failed pull is tried again by the engine, shown as any other pull ("Sync stopped" until one works).
       retry: (run) => void pull(run),
       onProgress: (progress) => {
@@ -452,6 +470,8 @@ export const useMailStore = defineStore('mail', () => {
       syncError.value = null
       if (mine === generation) {
         status.synced()
+        // Pulls never overlap, so the last page answered is the one that ended this pull (or the one it joined).
+        pulledAsOf.value = Math.max(pulledAsOf.value, lastAnswered)
       }
       pulls.value += 1
       if (failedBefore || options.uploadDrafts === true) {
@@ -477,6 +497,11 @@ export const useMailStore = defineStore('mail', () => {
         status.failed(syncError.value)
       }
     }
+  }
+
+  /** The requests for a page of the delta sent so far: a mark of this moment, to compare pulledAsOf with later. */
+  function deltaRequestsSent(): number {
+    return deltaRequests
   }
 
   /** Pulls changes now, e.g. right after a write or when the user asks, instead of waiting for realtime. */
@@ -1212,6 +1237,8 @@ export const useMailStore = defineStore('mail', () => {
     hasMore,
     syncState,
     pulls,
+    pulledAsOf,
+    deltaRequestsSent,
     syncError,
     updatedElsewhere,
     live,
