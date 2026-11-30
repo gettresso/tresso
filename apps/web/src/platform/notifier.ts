@@ -48,7 +48,8 @@ export function clickedPath(extra: Record<string, unknown> | undefined): string 
 
 /**
  * The desktop app: a click on a notification brings the window to the front and opens what the notification is about
- * (the conversation). Notifications shown before this listener existed are not reported (see the plugin's onAction).
+ * (a conversation, an event). Notifications shown before this listener existed are not reported (see the plugin's
+ * onAction).
  */
 export async function onNotificationClick(open: (path: string) => void): Promise<void> {
   if (!isDesktop) {

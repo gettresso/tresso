@@ -187,6 +187,44 @@ function closeDetail(): void {
   requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-key="${CSS.escape(key ?? '')}"]`)?.focus())
 }
 
+/**
+ * The occurrence a link names: where a calendar notification leads (/calendar/events/{id}?occurrence={key}, which the
+ * router hands this view as `event` and `occurrence` in its query). The view moves to its day and opens it once the copy
+ * on this device has it; when the copy synced without it, the view stays where it is and says so.
+ */
+const link = computed(() => {
+  const { event, occurrence } = route.query
+  if (typeof event !== 'string' || event === '') return null
+  return { eventId: event, recurrenceId: typeof occurrence === 'string' && occurrence !== '' ? occurrence : null }
+})
+/** Raised by every look for a linked occurrence, so only the newest one acts. */
+let linking = 0
+async function openLink(): Promise<void> {
+  const wanted = link.value
+  if (wanted === null || !mail.ready) return
+  const mine = ++linking
+  let found: Occurrence | null
+  try {
+    found = await calendar.named(wanted.eventId, wanted.recurrenceId)
+  } catch (error) {
+    // The copy could not be read (it is closing, say); the next change of the copy looks again.
+    console.error('Reading the linked event from the copy on this device failed', error)
+    if (mine === linking) status.value = 'This event could not be opened.'
+    return
+  }
+  const still = link.value
+  if (mine !== linking || still === null || still.eventId !== wanted.eventId || still.recurrenceId !== wanted.recurrenceId) return
+  if (found !== null) {
+    go(calendar.view, toWall(found.start, calendar.zone))
+    open(found)
+  } else if (mail.synced) {
+    status.value = 'This event is no longer in your calendar, or its calendar is hidden.'
+    void router.replace({ name: 'calendar', params: route.params })
+  }
+}
+// Again as the copy opens, syncs and changes: a link may come before the copy on this device has its event.
+watch([link, () => mail.ready, () => mail.synced, () => mail.calendarRevision], () => void openLink(), { immediate: true })
+
 // Editor
 const editor = ref<EditorTarget | null>(null)
 /** An editor the user left for Settings, opened again with its values. */

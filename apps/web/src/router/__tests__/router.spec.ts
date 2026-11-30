@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { mailNotificationPath } from '@tresso/core'
+import { calendarNotificationTarget, mailNotificationPath } from '@tresso/core'
 import { useAuthStore } from '@/stores/auth'
 import AuthCallbackView from '@/views/AuthCallbackView.vue'
 import SignInView from '@/views/SignInView.vue'
@@ -55,6 +55,28 @@ describe('router', () => {
 
     expect(router.currentRoute.value.name).toBe('unified-thread')
     expect(router.currentRoute.value.params.threadId).toBe('t1')
+  })
+
+  it('opens the event a calendar notification leads to in the calendar, at its occurrence', async () => {
+    useAuthStore().tokens = { accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 }
+
+    await router.push(calendarNotificationTarget({ eventId: 'e1', recurrenceId: '20261020T093000Z' }))
+    expect(router.currentRoute.value.name).toBe('calendar')
+    expect(router.currentRoute.value.query).toEqual({ event: 'e1', occurrence: '20261020T093000Z' })
+
+    await router.push(calendarNotificationTarget({ eventId: 'e2', recurrenceId: null }))
+    expect(router.currentRoute.value.name).toBe('calendar')
+    expect(router.currentRoute.value.query).toEqual({ event: 'e2' })
+  })
+
+  it('opens the event a calendar notification led to once the visitor signed in', async () => {
+    await router.push(calendarNotificationTarget({ eventId: 'e1', recurrenceId: '20261020T093000Z' }))
+    expect(router.currentRoute.value.name).toBe('unified')
+
+    await signInHere()
+
+    expect(router.currentRoute.value.name).toBe('calendar')
+    expect(router.currentRoute.value.query).toEqual({ event: 'e1', occurrence: '20261020T093000Z' })
   })
 
   it("keeps a provider's one-time code out of the address bar and the return path when it meets a signed-out tab", async () => {
