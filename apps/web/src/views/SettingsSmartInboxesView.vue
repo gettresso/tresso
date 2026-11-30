@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { verdictLabel, type SenderRule, type SyncedSmartInbox } from '@tresso/core'
-import { errorMessage } from '@/api/errors'
+import { serverSaid } from '@/api/errors'
 import { useBatchesStore } from '@/stores/batches'
 import { useMailStore } from '@/stores/mail'
 import { useSmartInboxesStore } from '@/stores/smartInboxes'
@@ -73,6 +73,11 @@ async function loadRules(): Promise<void> {
   }
 }
 
+/** The row of a remembered sender, found by its rule id. */
+function ruleRow(id: string): HTMLElement | undefined {
+  return Array.from(remembered.value?.querySelectorAll<HTMLElement>('[data-rule-id]') ?? []).find((row) => row.dataset.ruleId === id)
+}
+
 /**
  * Once a row is gone, focus moves to the Forget button that took its place (or the one above it when it was the last),
  * and to the empty list when nothing is left, so it never drops to the page.
@@ -88,6 +93,11 @@ async function focusAfterForget(index: number): Promise<void> {
   remembered.value?.querySelector<HTMLElement>('.empty')?.focus()
 }
 
+/** Why a Forget failed: the server's own words when its answer carried them, otherwise one plain sentence. */
+function forgetFailure(error: unknown): string {
+  return serverSaid(error) ?? 'This sender could not be forgotten. Try again in a moment.'
+}
+
 async function forget(rule: SenderRule): Promise<void> {
   if (forgetting.has(rule.id)) {
     return
@@ -97,10 +107,14 @@ async function forget(rule: SenderRule): Promise<void> {
   try {
     await store.forgetSenderRule(rule.id)
     const index = rules.value?.findIndex((candidate) => candidate.id === rule.id) ?? -1
+    // Focus follows only when it is still on this row: a user who moved on while the request ran keeps their place.
+    const hadFocus = ruleRow(rule.id)?.contains(document.activeElement) ?? false
     rules.value = rules.value?.filter((candidate) => candidate.id !== rule.id) ?? null
-    await focusAfterForget(Math.max(index, 0))
+    if (hadFocus) {
+      await focusAfterForget(Math.max(index, 0))
+    }
   } catch (e) {
-    forgetErrors.set(rule.id, errorMessage(e))
+    forgetErrors.set(rule.id, forgetFailure(e))
   } finally {
     forgetting.delete(rule.id)
   }
@@ -160,7 +174,7 @@ onMounted(() => {
           <p class="empty" tabindex="-1">Nothing remembered yet.</p>
         </div>
         <div v-else role="list" class="card">
-          <ListRow v-for="rule in rules" :key="rule.id">
+          <ListRow v-for="rule in rules" :key="rule.id" :data-rule-id="rule.id">
             <template #title><span dir="auto">{{ rule.sender }}</span></template>
             <template #line><span dir="auto">{{ target(rule) }}</span></template>
             <template #action>

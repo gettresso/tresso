@@ -29,7 +29,10 @@ async function settle(): Promise<void> {
 describe('SettingsSmartInboxesView', () => {
   let router: Router
   let rules: SenderRule[] | 'fail'
-  let failForget: boolean
+  /** How a Forget fails: with a problem detail, with a body that has none, or not at all. */
+  let failForget: 'detail' | 'bare' | false
+  /** While set, a Forget waits for it before the server answers. */
+  let forgetHeld: Promise<void> | null
   let times: string[]
   const requests: { method: string; path: string }[] = []
   let wrapper: VueWrapper | null = null
@@ -40,6 +43,7 @@ describe('SettingsSmartInboxesView', () => {
     requests.length = 0
     rules = [rule('r1', 'billing@vendor.example', 'invoices', 'do'), rule('r2', '@airline.example', 'travel', null)]
     failForget = false
+    forgetHeld = null
     times = ['08:00', '12:00', '17:00']
     const mail = useMailStore()
     mail.ready = true
@@ -64,7 +68,14 @@ describe('SettingsSmartInboxesView', () => {
           return rules === 'fail' ? new Response(JSON.stringify({ detail: 'Server error' }), { status: 500 }) : new Response(JSON.stringify(rules))
         }
         if (url.pathname.startsWith('/api/v1/sender-rules/') && method === 'DELETE') {
-          return failForget ? new Response(JSON.stringify({ detail: 'The sender could not be forgotten.' }), { status: 500 }) : new Response(null, { status: 204 })
+          await forgetHeld
+          if (failForget === 'detail') {
+            return new Response(JSON.stringify({ detail: 'This rule belongs to a smart inbox that is being deleted.' }), { status: 409 })
+          }
+          if (failForget === 'bare') {
+            return new Response('upstream timeout', { status: 502 })
+          }
+          return new Response(null, { status: 204 })
         }
         return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 })
       }),
@@ -218,7 +229,9 @@ describe('SettingsSmartInboxesView', () => {
     rules = [rule('r1', 'billing@vendor.example', 'invoices', 'do')]
     const view = await mountView()
 
-    await rows(view, 'Remembered senders')[0]!.get('button').trigger('click')
+    const button = rows(view, 'Remembered senders')[0]!.get('button')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
     await settle()
 
     const empty = view.get('.empty')
@@ -226,8 +239,8 @@ describe('SettingsSmartInboxesView', () => {
     expect(document.activeElement).toBe(empty.element)
   })
 
-  it('keeps a sender that could not be forgotten and says why on its row', async () => {
-    failForget = true
+  it('keeps a sender that could not be forgotten and gives the server\'s reason on its row', async () => {
+    failForget = 'detail'
     const view = await mountView()
 
     const button = rows(view, 'Remembered senders')[0]!.get('button')
@@ -239,7 +252,7 @@ describe('SettingsSmartInboxesView', () => {
     expect(remembered).toHaveLength(2)
     const attention = remembered[0]!.get('.attention')
     expect(attention.attributes('role')).toBe('status')
-    expect(attention.text()).toBe('The sender could not be forgotten.')
+    expect(attention.text()).toBe('This rule belongs to a smart inbox that is being deleted.')
     expect(remembered[1]!.find('.attention').exists()).toBe(false)
     expect(document.activeElement).toBe(button.element)
 
@@ -249,6 +262,76 @@ describe('SettingsSmartInboxesView', () => {
     await settle()
     expect(rows(view, 'Remembered senders').map((row) => row.find('.title').text())).toEqual(['@airline.example'])
     expect(view.find('.attention').exists()).toBe(false)
+  })
+
+  it('says plainly that a sender could not be forgotten when the server gave no reason', async () => {
+    failForget = 'bare'
+    const view = await mountView()
+
+    await rows(view, 'Remembered senders')[0]!.get('button').trigger('click')
+    await settle()
+
+    const attention = rows(view, 'Remembered senders')[0]!.get('.attention')
+    expect(attention.text()).toBe('This sender could not be forgotten. Try again in a moment.')
+    expect(view.text()).not.toContain('Request to')
+  })
+
+  it('says plainly that a sender could not be forgotten when the request did not reach the server', async () => {
+    const view = await mountView()
+    const original = globalThis.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'DELETE') {
+          throw new TypeError('Failed to fetch')
+        }
+        return original(input, init)
+      }),
+    )
+
+    await rows(view, 'Remembered senders')[0]!.get('button').trigger('click')
+    await settle()
+
+    expect(rows(view, 'Remembered senders')[0]!.get('.attention').text()).toBe('This sender could not be forgotten. Try again in a moment.')
+  })
+
+  it('leaves focus where the user moved it while a Forget was on its way', async () => {
+    let release: () => void = () => {}
+    forgetHeld = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const view = await mountView()
+
+    const button = rows(view, 'Remembered senders')[0]!.get('button')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
+    const elsewhere = view.get('.batches a').element as HTMLAnchorElement
+    elsewhere.focus()
+    release()
+    await settle()
+
+    expect(rows(view, 'Remembered senders').map((row) => row.find('.title').text())).toEqual(['@airline.example'])
+    expect(document.activeElement).toBe(elsewhere)
+  })
+
+  it('moves focus on when it stayed on the row while a Forget was on its way', async () => {
+    let release: () => void = () => {}
+    forgetHeld = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const view = await mountView()
+
+    const button = rows(view, 'Remembered senders')[0]!.get('button')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
+    await settle()
+    expect(document.activeElement).toBe(button.element)
+    release()
+    await settle()
+
+    const left = rows(view, 'Remembered senders')
+    expect(left.map((row) => row.find('.title').text())).toEqual(['@airline.example'])
+    expect(document.activeElement).toBe(left[0]!.get('button').element)
   })
 
   it('does not send a second Forget while the first is busy', async () => {
