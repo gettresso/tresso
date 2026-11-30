@@ -18,7 +18,25 @@ import ServerAccountForm from '@/components/ServerAccountForm.vue'
  * only when the user has to act (see accountAttention). Rename edits the name in place; Server settings opens the
  * server form of a mail-server account under the row; Remove account asks first.
  */
-const props = defineProps<{ account: MailAccount }>()
+const props = withDefaults(
+  defineProps<{
+    account: MailAccount
+    /**
+     * Whether Save changes in this account's Server settings is the page's one ink button. False while the page gives
+     * the ink to the Server settings of another account, used after these.
+     */
+    primarySave?: boolean
+  }>(),
+  { primarySave: true },
+)
+
+const emit = defineEmits<{
+  /**
+   * true when the Server settings open, and again whenever the focus or a click goes into them; false when they close,
+   * also when the row goes while they are open. The page gives its one ink button to the settings used last.
+   */
+  serverSettings: [open: boolean]
+}>()
 
 const accounts = useAccountsStore()
 const id = useId()
@@ -59,6 +77,18 @@ const message = ref<string | null>(null)
 const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
 const serverSettingsOpen = ref(false)
+
+/** The Server settings as the row shows them: open, for an account with servers. */
+const serverSettingsShown = computed(() => serverSettingsOpen.value && servers.value !== null)
+// Every way they open or close (the menu, the attention line, Close, Rename, Remove account) passes here.
+watch(serverSettingsShown, (shown) => emit('serverSettings', shown))
+onBeforeUnmount(() => {
+  if (serverSettingsShown.value) emit('serverSettings', false)
+})
+/** The focus or a click went into the open Server settings: the user is at them now. */
+function serverSettingsUsed(): void {
+  emit('serverSettings', true)
+}
 
 const renaming = ref(false)
 const draft = ref('')
@@ -299,13 +329,13 @@ function remove(): Promise<void> {
 
     <ProviderAccountForm v-if="provider !== null" ref="signIn" :account="account" :provider="provider" />
 
-    <section v-if="serverSettingsOpen && servers !== null" class="server" :aria-labelledby="`${id}-server`">
+    <section v-if="serverSettingsOpen && servers !== null" class="server" :aria-labelledby="`${id}-server`" @focusin="serverSettingsUsed" @pointerdown="serverSettingsUsed">
       <div class="server-head">
         <h3 :id="`${id}-server`">Server settings</h3>
         <button type="button" class="button button-quiet row-button" @click="closeServerSettings">Close</button>
       </div>
       <p v-if="!oneClickUnsubscribeAvailable(account)" class="note">{{ NO_UNSUBSCRIBE_ON_IMAP }}</p>
-      <ServerAccountForm :account="account" :servers="servers" />
+      <ServerAccountForm :account="account" :servers="servers" :primary="primarySave" />
     </section>
 
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>

@@ -343,6 +343,69 @@ describe('AccountCard', () => {
     })
   })
 
+  describe("the page's one ink button", () => {
+    /** The row, with what it tells the page about its Server settings collected in order, as the page hears it. */
+    function rowTelling(value: MailAccount): { w: VueWrapper; told: boolean[] } {
+      const told: boolean[] = []
+      wrapper = mount(AccountCard, { props: { account: value, onServerSettings: (open: boolean) => told.push(open) }, attachTo: document.body })
+      return { w: wrapper, told }
+    }
+
+    function saveChanges(w: VueWrapper) {
+      return w.get('.server button[type="submit"]')
+    }
+
+    it('tells the page when its Server settings open, are used and close, and draws their Save changes as the page says', async () => {
+      const { w, told } = rowTelling(account('imap'))
+      expect(told).toEqual([])
+
+      await choose(w, 'Server settings')
+
+      expect(told.length).toBeGreaterThan(0)
+      expect(told).not.toContain(false)
+      // Alone, or the settings used last on the page: their Save changes is the ink button.
+      expect(saveChanges(w).classes()).toContain('button-primary')
+      await w.setProps({ primarySave: false })
+      expect(saveChanges(w).classes()).toContain('button-quiet')
+      expect(saveChanges(w).classes()).not.toContain('button-primary')
+
+      // The focus or a click goes back into them: the page hears they are in use again.
+      told.length = 0
+      w.get<HTMLInputElement>('.server input[type="password"]').element.focus()
+      await w.get('.server').trigger('pointerdown')
+      expect(told).toEqual([true, true])
+
+      await w.get('.server').findAll('button').find((b) => b.text() === 'Close')!.trigger('click')
+      await flushPromises()
+      expect(told.slice(-1)).toEqual([false])
+    })
+
+    it('tells the page they closed when Rename closes them, and when the row goes while they are open', async () => {
+      const renamed = rowTelling(account('imap'))
+      await choose(renamed.w, 'Server settings')
+      await choose(renamed.w, 'Rename')
+      expect(renamed.w.find('.server').exists()).toBe(false)
+      expect(renamed.told.slice(-1)).toEqual([false])
+      renamed.w.unmount()
+
+      const gone = rowTelling(account('imap'))
+      await choose(gone.w, 'Server settings')
+      gone.told.length = 0
+      gone.w.unmount()
+      wrapper = null
+      expect(gone.told).toEqual([false])
+    })
+
+    it('says nothing to the page about Server settings it never opened', async () => {
+      const { w, told } = rowTelling(account('imap'))
+      await choose(w, 'Pause syncing')
+      w.unmount()
+      wrapper = null
+
+      expect(told).toEqual([])
+    })
+  })
+
   describe('rename', () => {
     async function renaming(): Promise<{ w: VueWrapper; field: ReturnType<VueWrapper['get']> }> {
       const w = row(account('microsoft'))

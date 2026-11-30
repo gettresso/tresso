@@ -47,6 +47,7 @@ function later<T>() {
 class FakeApi {
   entries: MailAccountImportEntry[] = []
   createdBy: string | null = null
+  createdWithToken = false
   confirmed = true
   expiresAt = new Date(Date.now() + 86_400_000).toISOString()
   connectedAccounts: string[] = []
@@ -86,7 +87,7 @@ class FakeApi {
   list(): MailAccountImport {
     const progress = { todo: 0, connected: 0, already_connected: 0, failed: 0, skipped: 0 }
     for (const entry of this.entries) progress[entry.state]++
-    return { id: LIST_ID, entries: this.entries.map((entry) => ({ ...entry })), progress, createdBy: this.createdBy, createdWithToken: false, confirmed: this.confirmed, pageUrl: '', createdAt: '2026-11-24T10:12:00+00:00', expiresAt: this.expiresAt, leftOut: this.leftOut }
+    return { id: LIST_ID, entries: this.entries.map((entry) => ({ ...entry })), progress, createdBy: this.createdBy, createdWithToken: this.createdWithToken, confirmed: this.confirmed, pageUrl: '', createdAt: '2026-11-24T10:12:00+00:00', expiresAt: this.expiresAt, leftOut: this.leftOut }
   }
 
   entry(address: string): MailAccountImportEntry {
@@ -203,6 +204,11 @@ function row(wrapper: VueWrapper, address: string) {
   const found = wrapper.findAll('li.row').find((candidate) => candidate.get('.row-address').text() === address)
   expect(found, `a row for ${address}`).toBeDefined()
   return found!
+}
+
+/** An element's own children as name and text, empty text left out: what a <bdi> holds and what stays around it. */
+function parts(element: Element): [string, string][] {
+  return [...element.childNodes].filter((node) => node.textContent !== '').map((node) => [node.nodeName, node.textContent ?? ''])
 }
 
 /** What a mark draws: the brand whose path it holds, else `mail` for the mail icon (`none` when it is neither). */
@@ -925,6 +931,64 @@ describe('Add several accounts', () => {
       await settle()
       expect(api.requests.some((request) => request.method === 'DELETE' && request.path === `/api/v1/mail-account-imports/${LIST_ID}`)).toBe(true)
       expect(wrapper.router.currentRoute.value.name).toBe('settings-accounts')
+    })
+
+    it("sets the app's name apart in its own direction, so a right-to-left name keeps its brackets in order", async () => {
+      threeRows()
+      api.createdBy = 'مساعد البريد (2)'
+      api.confirmed = false
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      const notice = wrapper.get('.assistant-text')
+      expect(notice.text()).toBe('This list was made by مساعد البريد (2). Check the addresses before you sign in.')
+      expect(parts(notice.element)).toEqual([
+        ['#text', 'This list was made by '],
+        ['BDI', 'مساعد البريد (2)'],
+        ['#text', '. Check the addresses before you sign in.'],
+      ])
+    })
+
+    it('says a list made with a personal access token was made with it, its name set apart as well', async () => {
+      threeRows()
+      api.createdBy = 'سكربت (2)'
+      api.createdWithToken = true
+      api.confirmed = false
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      expect(parts(wrapper.get('.assistant-text').element)).toEqual([
+        ['#text', 'This list was made with '],
+        ['BDI', 'سكربت (2)'],
+        ['#text', '. Check the addresses before you sign in.'],
+      ])
+    })
+
+    it('sets the address apart in Next and in Stopped at, so a right-to-left address keeps its own direction', async () => {
+      api.setList([
+        { id: 'm1', address: 'نور@contoso.example' },
+        { id: 'g1', address: 'kim@gmail.example' },
+      ])
+      api.found = { 'نور@contoso.example': 'm365', 'kim@gmail.example': 'google' }
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+
+      const next = wrapper.get('.next-button')
+      expect(next.text()).toBe('Next: نور@contoso.example')
+      // One span inside the button, so the space after "Next:" stays: its children are laid out as flex items.
+      expect(parts(next.element).map(([name]) => name)).toEqual(['SPAN'])
+      expect(parts(next.get('span').element)).toEqual([
+        ['#text', 'Next: '],
+        ['BDI', 'نور@contoso.example'],
+      ])
+
+      await button(wrapper, 'Sign in to all, one after another').trigger('click')
+      await settle()
+      await answer('state-1', 'denied')
+
+      const title = wrapper.get('.stopped-title')
+      expect(title.text()).toBe('Stopped at نور@contoso.example')
+      expect(parts(title.element)).toEqual([
+        ['#text', 'Stopped at '],
+        ['BDI', 'نور@contoso.example'],
+      ])
     })
 
     it('shows another user nothing of the list', async () => {

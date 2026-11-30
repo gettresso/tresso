@@ -472,6 +472,78 @@ describe('ServerAccountForm fields to fix', () => {
     expect(document.activeElement).toBe(button.element)
   })
 
+  /**
+   * As browsers do and jsdom does not: a button that turns disabled while it has the focus gives the focus up to the
+   * page. With this, a button disabled during a save loses the focus here as it would in the app.
+   */
+  function dropFocusWhenDisabled(): MutationObserver {
+    const observer = new MutationObserver(() => {
+      const focused = document.activeElement
+      if (focused instanceof HTMLButtonElement && focused.disabled) focused.blur()
+    })
+    observer.observe(document.body, { attributes: true, attributeFilter: ['disabled'], subtree: true })
+    return observer
+  }
+
+  it('keeps the focus on Undo changes when a save starts while it has it, and a press on it while the save runs does nothing', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    answer = async () => {
+      await held
+      return Response.json({ ...account(), displayName: 'Kim at work' })
+    }
+    const observer = dropFocusWhenDisabled()
+    const wrapper = mountForm()
+    const name = field(wrapper, 'Display name')
+    await name.setValue('Kim at work')
+    const undo = wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!
+    ;(undo.element as HTMLButtonElement).focus()
+
+    // A click on Save changes leaves the focus where it was in Safari and the macOS app: on Undo changes.
+    await save(wrapper)
+
+    expect(undo.attributes('aria-disabled')).toBe('true')
+    expect(undo.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(undo.element)
+    await undo.trigger('click')
+    await settle()
+    expect((name.element as HTMLInputElement).value).toBe('Kim at work')
+
+    release()
+    await settle()
+
+    expect(wrapper.get('.done').text()).toBe('Saved.')
+    expect(undo.attributes('aria-disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(undo.element)
+    observer.disconnect()
+  })
+
+  it('draws Save changes quiet while the page gives its ink to another form, and saves with it all the same', async () => {
+    const value = account()
+    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! }, primary: false }, attachTo: document.body })
+    const button = mounted.get('button[type="submit"]')
+    expect(button.text()).toBe('Save changes')
+    expect(button.classes()).toContain('button-quiet')
+    expect(button.classes()).not.toContain('button-primary')
+
+    await field(mounted, 'Display name').setValue('Kim at work')
+    await save(mounted)
+    expect(requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([{ displayName: 'Kim at work' }])
+    expect(mounted.get('.done').text()).toBe('Saved.')
+
+    // The ink back: the page's one ink button again.
+    await mounted.setProps({ primary: true })
+    expect(button.classes()).toContain('button-primary')
+    expect(button.classes()).not.toContain('button-quiet')
+  })
+
+  it('has Save changes as the ink button by default, on a page with no other form', () => {
+    const button = mountForm().get('button[type="submit"]')
+
+    expect(button.classes()).toContain('button-primary')
+    expect(button.classes()).not.toContain('button-quiet')
+  })
+
   describe('a new attempt', () => {
     it('drops the red line and "Saved." of the last one when the form refuses this one', async () => {
       answer = () => Promise.reject(new TypeError('Failed to fetch'))
@@ -513,13 +585,16 @@ describe('ServerAccountForm fields to fix', () => {
     })
   })
 
-  it('sizes the hints and messages under its fields as content text, 13/19, and dims Save changes while it saves', () => {
+  it('sizes the hints and messages under its fields as content text, 13/19, and dims Save changes and Undo changes while it saves', () => {
     const css = source.slice(source.indexOf('<style'))
 
     // Only the <small>s under the fields: the calendar line takes the class "error" in that state and keeps its size.
     expect(css).toMatch(/small\.hint,\s*small\.error \{\s*font-size: 13px;\s*line-height: 19px;/)
     expect(css).not.toMatch(/(^|\n)\.hint,\s*\.error \{/)
-    expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).toMatch(/\.save\[aria-disabled='true'\],\s*\.undo\[aria-disabled='true'\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    // A press does nothing then, so no hover shows: the ink Save changes stays ink, the quiet buttons stay clear.
+    expect(css).toMatch(/\.save\.button-primary\[aria-disabled='true'\]:hover \{\s*background: var\(--ink\);/)
+    expect(css).toMatch(/\.save\.button-quiet\[aria-disabled='true'\]:hover,\s*\.undo\[aria-disabled='true'\]:hover \{\s*background: transparent;/)
   })
 
   it('leaves the focus where it is after a save that worked or changed nothing', async () => {

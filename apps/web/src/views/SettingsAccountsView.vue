@@ -44,6 +44,25 @@ const whatsappLine = computed(() => {
   return number ? `${phoneNumber(number)}, via this Mac` : 'Via this Mac'
 })
 const error = ref<string | null>(null)
+
+/**
+ * The accounts whose Server settings are open, the ones used last at the end. While one is open, saving it is the most
+ * important action of the moment: its Save changes is the page's one ink button and Add account is quiet, until the
+ * last one closes. Several accounts can have theirs open at once, and nothing closes one by itself, so nothing typed
+ * there is lost; each Save changes works, but only that of the settings used last (opened, focused or clicked last) is
+ * ink, the others are quiet.
+ */
+const serverSettingsInUse = ref<string[]>([])
+function serverSettings(accountId: string, open: boolean): void {
+  const inUse = serverSettingsInUse.value
+  // Already the settings used last (a second focus in the same form): nothing changes.
+  if (open && inUse[inUse.length - 1] === accountId) return
+  const others = inUse.filter((id) => id !== accountId)
+  serverSettingsInUse.value = open ? [...others, accountId] : others
+}
+/** The account whose Save changes is the ink button, or null while no Server settings are open (Add account is ink). */
+const inkSave = computed(() => serverSettingsInUse.value[serverSettingsInUse.value.length - 1] ?? null)
+
 const route = useRoute()
 const router = useRouter()
 /**
@@ -133,8 +152,8 @@ watch(() => mail.accounts.map((a) => `${a.id}:${a.status}:${a.statusDetail}:${a.
         <h2>Accounts</h2>
         <p>Mail stays with your provider. Sign-ins are stored encrypted.</p>
       </div>
-      <RouterLink :to="severalTarget" class="button button-quiet several">Add several</RouterLink>
-      <RouterLink :to="{ name: 'settings-accounts-new' }" class="button button-primary">Add account</RouterLink>
+      <RouterLink :to="severalTarget" class="button button-quiet">Add several</RouterLink>
+      <RouterLink :to="{ name: 'settings-accounts-new' }" class="button" :class="inkSave === null ? 'button-primary' : 'button-quiet'">Add account</RouterLink>
     </header>
 
     <template v-if="signInResult">
@@ -153,7 +172,13 @@ watch(() => mail.accounts.map((a) => `${a.id}:${a.status}:${a.statusDetail}:${a.
       WhatsApp is turned on there, and the browser while a Mac relays the chats.
     -->
     <div v-if="accounts.accounts.length > 0 || showWhatsApp" role="list" aria-label="Accounts" class="card">
-      <AccountCard v-for="account in accounts.accounts" :key="account.id" :account="account" />
+      <AccountCard
+        v-for="account in accounts.accounts"
+        :key="account.id"
+        :account="account"
+        :primary-save="inkSave === account.id"
+        @server-settings="(open) => serverSettings(account.id, open)"
+      />
       <ListRow v-if="showWhatsApp" aria-label="WhatsApp" :class="{ 'after-accounts': accounts.accounts.length > 0 }">
         <template #mark><ProviderMark kind="whatsapp" /></template>
         <template #title>WhatsApp</template>
@@ -208,8 +233,11 @@ h2 {
 .header .button {
   flex-shrink: 0;
 }
-/* The quiet second action of the head, in the ink as the board draws it. */
-.several {
+/*
+ * The quiet actions of the head, in the ink as the board draws them: Add several, and Add account while an account's
+ * Server settings hold the page's ink button.
+ */
+.header .button-quiet {
   padding: 0 12px;
   color: var(--ink);
 }
