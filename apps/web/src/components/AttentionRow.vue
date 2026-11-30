@@ -11,16 +11,34 @@ import AppIcon from '@/components/AppIcon.vue'
  *
  * `actionLabel`: the button's accessible name when several rows share the same button text ("Allow calendar access
  * for kim@company.example"). It starts with the visible text, so speech input finds the button by what it shows.
+ *
+ * `busy`: the button's action is running (a "Try again" while it reads). The button is drawn dimmed and carries
+ * `aria-busy` and `aria-disabled`, never the `disabled` attribute, so it keeps focus; a press does nothing meanwhile.
  */
-const props = defineProps<{ tone: 'warning' | 'danger'; text: string; action?: string; actionLabel?: string }>()
+const props = withDefaults(defineProps<{ tone: 'warning' | 'danger'; text: string; action?: string; actionLabel?: string; busy?: boolean }>(), { busy: false })
 const emit = defineEmits<{ act: [] }>()
+
+function act(): void {
+  if (props.busy) return
+  emit('act')
+}
 </script>
 
 <template>
   <div class="attention" :class="[props.tone, { bare: !props.action }]" role="status">
     <AppIcon class="icon" :name="props.tone === 'danger' ? 'error' : 'alert'" :size="16" />
     <span class="text">{{ props.text }}</span>
-    <button v-if="props.action" type="button" class="button act" :aria-label="props.actionLabel" @click="emit('act')">{{ props.action }}</button>
+    <button
+      v-if="props.action"
+      type="button"
+      class="button act"
+      :aria-label="props.actionLabel"
+      :aria-busy="props.busy ? 'true' : undefined"
+      :aria-disabled="props.busy ? 'true' : undefined"
+      @click="act"
+    >
+      {{ props.action }}
+    </button>
   </div>
 </template>
 
@@ -75,7 +93,15 @@ const emit = defineEmits<{ act: [] }>()
   color: var(--ink);
   white-space: nowrap;
 }
-.act:hover {
+.act:hover:not([aria-disabled='true']) {
   background: color-mix(in srgb, var(--ink) 4.5%, var(--paper));
+}
+/* Busy: dimmed like the other aria-disabled buttons of the settings pages, and it does not press in. */
+.act[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.act[aria-disabled='true']:active {
+  transform: none;
 }
 </style>

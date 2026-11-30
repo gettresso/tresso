@@ -43,6 +43,56 @@ describe('AttentionRow', () => {
     expect(view.emitted('act')).toEqual([[]])
   })
 
+  it('marks its button busy and aria-disabled while the action runs, without the disabled attribute', () => {
+    const view = mount(AttentionRow, { props: { tone: 'danger', text: 'Your batch times could not be loaded.', action: 'Try again', busy: true } })
+
+    const button = view.get('button')
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(button.attributes('aria-disabled')).toBe('true')
+    expect(button.attributes('disabled')).toBeUndefined()
+  })
+
+  it('ignores a press while busy and keeps the focus on its button', async () => {
+    const view = mount(AttentionRow, {
+      props: { tone: 'danger', text: 'Your batch times could not be loaded.', action: 'Try again', busy: true },
+      attachTo: document.body,
+    })
+
+    const button = view.get('button')
+    ;(button.element as HTMLButtonElement).focus()
+    await button.trigger('click')
+
+    expect(view.emitted('act')).toBeUndefined()
+    expect(document.activeElement).toBe(button.element)
+    view.unmount()
+  })
+
+  it('emits again and drops both attributes once it is no longer busy', async () => {
+    const view = mount(AttentionRow, { props: { tone: 'danger', text: 'Your batch times could not be loaded.', action: 'Try again', busy: true } })
+
+    await view.setProps({ busy: false })
+    const button = view.get('button')
+    expect(button.attributes('aria-busy')).toBeUndefined()
+    expect(button.attributes('aria-disabled')).toBeUndefined()
+
+    await button.trigger('click')
+    expect(view.emitted('act')).toEqual([[]])
+  })
+
+  it('is not busy unless told so', () => {
+    const view = mount(AttentionRow, { props: { tone: 'warning', text: 'Calendar access is off', action: 'Allow' } })
+
+    expect(view.get('button').attributes('aria-busy')).toBeUndefined()
+    expect(view.get('button').attributes('aria-disabled')).toBeUndefined()
+  })
+
+  it('draws a busy button dimmed, as the other aria-disabled buttons', () => {
+    const css = source.slice(source.indexOf('<style'))
+
+    expect(css).toMatch(/\.act\[aria-disabled='true'\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).toMatch(/\.act\[aria-disabled='true'\]:active \{\s*transform: none;/)
+  })
+
   it('names its button for a screen reader when the caller gives a fuller name, and by its text otherwise', () => {
     const named = mount(AttentionRow, { props: { tone: 'warning', text: 'Calendar access is off', action: 'Allow', actionLabel: 'Allow calendar access for kim@company.example' } })
     const plain = mount(AttentionRow, { props: { tone: 'warning', text: 'Calendar access is off', action: 'Allow' } })
