@@ -827,7 +827,8 @@ describe('SettingsSignaturesView', () => {
         }
         const more = w.get('button[aria-haspopup="menu"]')
         expect(more.attributes('disabled')).toBeUndefined()
-        expect(w.get('.more').classes()).toContain('unavailable')
+        expect(more.attributes('aria-disabled')).toBe('true')
+        expect(more.attributes('aria-describedby')).toBe('signature-saving')
 
         await button(w, 'New signature').trigger('click')
         await button(w, 'Discard changes').trigger('click')
@@ -840,13 +841,13 @@ describe('SettingsSignaturesView', () => {
         release()
         await settle()
         expect(button(w, 'New signature').attributes('aria-disabled')).toBeUndefined()
-        expect(w.get('.more').classes()).not.toContain('unavailable')
+        expect(w.get('button[aria-haspopup="menu"]').attributes('aria-disabled')).toBeUndefined()
       })
 
       it('dims those buttons as Save, at 0.4', () => {
         const css = source.slice(source.indexOf('<style'))
 
-        expect(css).toMatch(/\.header \.button\[aria-disabled='true'\],\s*\.more\.unavailable \{\s*opacity: 0\.4;/)
+        expect(css).toMatch(/\.header \.button\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
         expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
       })
 
@@ -908,6 +909,19 @@ describe('SettingsSignaturesView', () => {
       })
     })
 
+    it('keeps the Delete question and the focus when a sync brings a new copy, and follows the new copy', async () => {
+      const w = await mountView()
+      await chooseDelete(w)
+      expect(document.activeElement?.textContent?.trim()).toBe('Keep it')
+
+      mail.signatures = mail.signatures.map((s) => (s.id === 'sig-support' ? { ...s, html: '<p>From the phone</p>' } : { ...s }))
+      await settle()
+
+      expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+      expect(document.activeElement?.textContent?.trim()).toBe('Keep it')
+      expect(textarea(w).value).toBe('<p>From the phone</p>')
+    })
+
     describe('while a delete is on its way', () => {
       async function startHeldDelete(w: VueWrapper): Promise<() => void> {
         await chooseDelete(w)
@@ -922,6 +936,36 @@ describe('SettingsSignaturesView', () => {
 
       beforeEach(() => {
         mail.signatures = [...mail.signatures, signature('sig-home', 'Home', '<p>Home</p>')]
+      })
+
+      it('locks More with the reason of a delete, not of a save', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+
+        const more = w.get('button[aria-haspopup="menu"]')
+        expect(more.attributes('aria-disabled')).toBe('true')
+        expect(more.attributes('aria-describedby')).toBeUndefined()
+        release()
+        await settle()
+      })
+
+      it('keeps the delete question and the focus when a sync brings a new copy during the delete', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+        const remove = w.get('[role="alertdialog"] button.button-danger').element as HTMLButtonElement
+        remove.focus()
+
+        mail.signatures = mail.signatures.map((s) => ({ ...s, html: s.id === 'sig-support' ? '<p>From the phone</p>' : s.html }))
+        await settle()
+
+        expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+        expect(document.activeElement).toBe(remove)
+        expect(textarea(w).value).toBe('<p>Support team</p>')
+        offline = true
+        release()
+        await settle()
+        expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+        expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
       })
 
       it('opens the signature picked meanwhile once the delete is done, instead of the next one', async () => {

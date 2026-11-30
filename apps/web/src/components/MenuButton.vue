@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { useAnchoredMenu } from '@/components/anchoredMenu'
 
@@ -14,6 +14,11 @@ export interface MenuItem {
  * A button that opens a menu of choices: browsing them with the keyboard does nothing; choosing one does. The `more`
  * variant is the three-dot More button of a row: it shows no text, so `label` is its accessible name ("More for
  * kim@company.example"), and its menu lines up with the button's end edge.
+ *
+ * `disabled` makes the trigger a disabled button: it leaves the tab order. `locked` keeps it in the tab order and
+ * readable but refuses to open (aria-disabled), for a moment the page explains, such as a save on its way; pass the id
+ * of that reason in `describedby`. Both dim alike, as every unavailable control. A menu that is open when the trigger
+ * locks closes, with the focus back on the trigger.
  */
 const props = defineProps<{
   label: string
@@ -21,6 +26,8 @@ const props = defineProps<{
   items: MenuItem[]
   icon?: InstanceType<typeof AppIcon>['$props']['name']
   disabled?: boolean
+  locked?: boolean
+  describedby?: string
   variant?: 'text' | 'more'
 }>()
 const emit = defineEmits<{ choose: [id: string] }>()
@@ -38,7 +45,7 @@ defineExpose({ open, show })
 
 /** Opens the menu with the focus on its first choice; nothing while the button is disabled or has no choices. */
 async function show(): Promise<void> {
-  if (props.disabled || props.items.length === 0) {
+  if (props.disabled || props.locked || props.items.length === 0) {
     return
   }
   open.value = true
@@ -50,6 +57,15 @@ function close(): void {
   open.value = false
   button.value?.focus()
 }
+
+watch(
+  () => props.locked,
+  (locked) => {
+    if (locked && open.value) {
+      close()
+    }
+  },
+)
 
 // Escape closes the menu, and goes no further (the list would otherwise let go of a selection too).
 function escape(event: KeyboardEvent): void {
@@ -114,6 +130,8 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
       class="tool more"
       :aria-label="label"
       :disabled="props.disabled || items.length === 0"
+      :aria-disabled="props.locked && !props.disabled && items.length > 0 ? 'true' : undefined"
+      :aria-describedby="props.describedby"
       aria-haspopup="menu"
       :aria-expanded="open"
       @click="open ? close() : show()"
@@ -122,7 +140,18 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
         <path d="M5 12h.01 M12 12h.01 M19 12h.01" />
       </svg>
     </button>
-    <button v-else ref="button" type="button" class="tool" :disabled="props.disabled || items.length === 0" aria-haspopup="menu" :aria-expanded="open" @click="open ? close() : show()">
+    <button
+      v-else
+      ref="button"
+      type="button"
+      class="tool"
+      :disabled="props.disabled || items.length === 0"
+      :aria-disabled="props.locked && !props.disabled && items.length > 0 ? 'true' : undefined"
+      :aria-describedby="props.describedby"
+      aria-haspopup="menu"
+      :aria-expanded="open"
+      @click="open ? close() : show()"
+    >
       <AppIcon v-if="icon" :name="icon" /> {{ label }}
     </button>
     <!-- On the body: a glass panel around the button would otherwise become the frame of this fixed menu and cut it off. -->
@@ -156,7 +185,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
   font: inherit;
   cursor: pointer;
 }
-.tool:hover:not(:disabled) {
+.tool:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--ground);
   color: var(--ink);
 }
@@ -165,8 +194,10 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', outside, true))
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
-.tool:disabled {
-  opacity: 0.5;
+/* Unavailable, disabled or locked: dimmed as every unavailable control. */
+.tool:disabled,
+.tool[aria-disabled='true'] {
+  opacity: 0.4;
   cursor: default;
 }
 /* The three-dot More button of a row: 32 square, the open one on the tile (the Actions board). */
