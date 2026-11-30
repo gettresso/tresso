@@ -2,6 +2,7 @@ mod accessibility;
 mod glass;
 mod mcp_install;
 mod menu;
+mod quit;
 mod sql;
 mod tokens;
 mod updates;
@@ -17,17 +18,26 @@ pub fn run() {
     .plugin(tauri_plugin_dialog::init())
     .manage(sql::Databases::default())
     .manage(updates::UpdateListener::default())
+    // Quitting, the restart for an update and Reload ask first while a settings page holds unsaved changes (quit.rs).
+    .manage(quit::QuitGuard::default())
     .manage(whatsapp::Bridge::default())
     // Filled on macOS once the menu bar is built (menu.rs); empty where the app has none.
     .manage(<menu::MenuItems>::default())
     // The Liquid Glass views behind the sidebar card (glass.rs, macOS 26 and later).
     .manage(glass::GlassViews::default())
-    // A new page in the main window does not listen for Sparkle's relaunch question until it says so (updates.rs).
+    // A new page in the main window does not listen for Sparkle's relaunch question (updates.rs), nor answer whether it
+    // holds unsaved changes before the app quits (quit.rs, macOS), until it says so.
     .on_page_load(|webview, payload| {
       use tauri::Manager;
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
         webview.state::<updates::UpdateListener>().page_loading();
         glass::page_loading(webview);
+        // Quitting asks the page from its first load on: the app has launched by then (quit.rs).
+        #[cfg(target_os = "macos")]
+        {
+          webview.state::<quit::QuitGuard>().page_loading();
+          quit::install(webview.app_handle());
+        }
       }
     })
     .invoke_handler(tauri::generate_handler![
@@ -37,6 +47,9 @@ pub fn run() {
       updates::check_for_updates_natively,
       updates::update_listening,
       updates::update_relaunch,
+      quit::unsaved_changes_listening,
+      quit::unsaved_changes_answer,
+      quit::ask_before_leaving,
       menu::menu_state,
       menu::show_main_window_command,
       mcp_install::open_cursor_install,
