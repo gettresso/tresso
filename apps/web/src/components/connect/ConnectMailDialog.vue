@@ -851,19 +851,14 @@ const problem = computed<{ title: string; text: string; tone: 'neutral' | 'dange
   }
 })
 
-/** What the live region says: busy and failed steps, once each, when the dialog gets there. */
+/**
+ * What the live region says, once, when the dialog gets to a step: only what the heading (which takes focus and is read)
+ * does not say. A failed sign-in: its sentence. Waiting: who it waits for. Finding the provider and connecting say it
+ * in their heading, so nothing more.
+ */
 const announcement = computed(() => {
-  if (problem.value !== null) return `${problem.value.title}. ${problem.value.text}`
-  switch (step.value) {
-    case 'detecting':
-      return 'Finding your provider.'
-    case 'oauth-waiting':
-      return `Waiting for ${description.value.company}.`
-    case 'checking':
-      return `Connecting ${address.value ?? 'your account'}.`
-    default:
-      return ''
-  }
+  if (problem.value !== null) return problem.value.text
+  return step.value === 'oauth-waiting' ? `Waiting for ${description.value.company}.` : ''
 })
 
 // Every step change puts focus on the step's heading: the button that was pressed may be gone. A heading takes focus
