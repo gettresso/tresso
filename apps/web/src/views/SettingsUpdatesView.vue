@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useUpdatesStore } from '@/stores/updates'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
@@ -11,7 +11,8 @@ import ListRow from '@/components/ListRow.vue'
  * opens it. A build that does not update itself only says so.
  *
  * The ink button is the action that matters most at the moment: "Install and relaunch" or "Restart to update" in the
- * row while a release is on offer or downloaded, "Check for updates" in the header otherwise, the other one quiet.
+ * row while a release is on offer or downloaded and while what it started is under way, "Check for updates" in the
+ * header otherwise, the other one quiet.
  * Buttons that are busy stay in place with aria-disabled, so the focus of the one just pressed never drops to the
  * page, and a press while busy does nothing.
  */
@@ -90,8 +91,26 @@ const action = computed<{ label: string; on: boolean } | null>(() => {
   }
 })
 
-/** The row's button is the ink one while a release waits for the user: on offer (again, after a failure) or downloaded. */
-const actionInk = computed(() => action.value !== null && (updates.phase === 'available' || updates.phase === 'failed' || updates.phase === 'ready'))
+/**
+ * The row's button is the ink one whenever it is drawn: a release on offer (again, after a failure) or downloaded, and
+ * while what it started is under way, so the ink does not jump away from the button just pressed.
+ */
+const actionInk = computed(() => action.value !== null)
+
+const section = ref<HTMLElement | null>(null)
+const heading = ref<HTMLElement | null>(null)
+
+// The installed state has no buttons: the one that had focus goes, so focus moves to the heading instead of the page.
+watch(
+  () => updates.installed,
+  async (now, before) => {
+    if (now === null || before !== null || section.value === null || !section.value.contains(document.activeElement)) {
+      return
+    }
+    await nextTick()
+    heading.value?.focus()
+  },
+)
 
 const checkBusy = computed(
   () =>
@@ -148,10 +167,10 @@ async function install(): Promise<void> {
 </script>
 
 <template>
-  <section class="updates">
+  <section ref="section" class="updates">
     <header class="header">
       <div class="heading">
-        <h2>Updates</h2>
+        <h2 ref="heading" tabindex="-1">Updates</h2>
         <p v-if="updates.version">You have Tresso {{ updates.version }}.</p>
       </div>
       <button

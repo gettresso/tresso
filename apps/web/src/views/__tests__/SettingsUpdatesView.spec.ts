@@ -328,7 +328,7 @@ describe('SettingsUpdatesView', () => {
     expect(rowButton(view).text()).toBe('Restart to update')
     expect(rowButton(view).attributes('aria-disabled')).toBe('true')
     expect(checkButton(view).attributes('aria-disabled')).toBe('true')
-    expect(inkButtons(view)).toEqual(['Check for updates'])
+    expect(inkButtons(view)).toEqual(['Restart to update'])
     await rowButton(view).trigger('click')
     expect(install).not.toHaveBeenCalled()
   })
@@ -356,10 +356,11 @@ describe('SettingsUpdatesView', () => {
     ['latest', false, 'Check for updates'],
     ['available', true, 'Install and relaunch'],
     ['failed', true, 'Install and relaunch'],
-    ['downloading', true, 'Check for updates'],
+    ['downloading', true, 'Install and relaunch'],
     ['ready', true, 'Restart to update'],
-    ['waiting', true, 'Check for updates'],
-    ['installing', true, 'Check for updates'],
+    ['waiting', true, 'Restart to update'],
+    ['installing', true, 'Restart to update'],
+    ['waiting', false, 'Check for updates'],
   ] as const)('in phase %s (a release on offer: %s) draws only %s in ink', (phase, offered, ink) => {
     const updates = useUpdatesStore()
     updates.channel = 'tauri'
@@ -379,5 +380,60 @@ describe('SettingsUpdatesView', () => {
     const view = mount(SettingsUpdatesView)
 
     expect(inkButtons(view)).toEqual(['Check for updates'])
+  })
+
+  it('keeps the ink on the button just pressed while what it started is under way', async () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'available'
+    updates.update = release('6.0.163')
+    vi.spyOn(updates, 'install').mockImplementation(async () => {
+      updates.phase = 'downloading'
+    })
+    const view = mount(SettingsUpdatesView)
+
+    await rowButton(view).trigger('click')
+    await nextTick()
+
+    expect(inkButtons(view)).toEqual(['Install and relaunch'])
+    expect(rowButton(view).attributes('aria-disabled')).toBe('true')
+    expect(checkButton(view).classes()).toContain('button-quiet')
+  })
+
+  it('moves focus to the heading when the installed state takes away the button that had it', async () => {
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'installing'
+    updates.update = release('6.0.163')
+    const view = mount(SettingsUpdatesView, { attachTo: document.body })
+    ;(rowButton(view).element as HTMLButtonElement).focus()
+
+    updates.installed = '6.0.163'
+    updates.error = 'Tresso 6.0.163 is installed. Quit and open Tresso to start it (no permission).'
+    updates.errorKind = 'restart'
+    await vi.waitFor(() => expect(document.activeElement).toBe(view.get('h2').element))
+
+    expect(view.get('h2').attributes('tabindex')).toBe('-1')
+    expect(view.find('button').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('leaves focus alone when it was elsewhere as the installed state appears', async () => {
+    const outside = document.createElement('button')
+    document.body.append(outside)
+    const updates = useUpdatesStore()
+    updates.channel = 'tauri'
+    updates.phase = 'installing'
+    updates.update = release('6.0.163')
+    const view = mount(SettingsUpdatesView, { attachTo: document.body })
+    outside.focus()
+
+    updates.installed = '6.0.163'
+    await nextTick()
+    await nextTick()
+
+    expect(document.activeElement).toBe(outside)
+    view.unmount()
+    outside.remove()
   })
 })
