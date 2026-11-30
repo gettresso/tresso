@@ -20,27 +20,31 @@ import ToggleSwitch from '@/components/ToggleSwitch.vue'
 const chats = useChatsStore()
 const router = useRouter()
 
-/**
- * The server's account as last seen. The page is drawn from it, so after a removal it stays as it was (Remove busy, with
- * the focus) until the route leaves for Accounts; "Loading WhatsApp…" shows only before an account was seen at all.
- */
-const account = ref<SyncedChatAccount | null>(chats.serverAccount)
-watch(
-  () => chats.serverAccount,
-  (current) => {
-    if (current !== null) {
-      account.value = current
-    }
-  },
-)
-/** For "offline, last heard from 2 hours ago" and "Linked 3 days ago"; moves once a minute. */
-const now = ref(Date.now())
-let clock: ReturnType<typeof setInterval> | null = null
 const saving = ref(false)
 const error = ref<string | null>(null)
 const confirmingRemove = ref(false)
 const removing = ref(false)
 const removeError = ref<string | null>(null)
+
+/** The server's account as last seen. */
+const lastSeen = ref<SyncedChatAccount | null>(chats.serverAccount)
+watch(
+  () => chats.serverAccount,
+  (current) => {
+    if (current !== null) {
+      lastSeen.value = current
+    }
+  },
+)
+/**
+ * The account the page shows: the copy's, or while a removal runs the one it removes, so the page stays as it was (Remove
+ * busy, with the focus) until the route leaves for Accounts. Without one (the copy is closed or opening) the page says
+ * "Loading WhatsApp…".
+ */
+const account = computed(() => chats.serverAccount ?? (removing.value ? lastSeen.value : null))
+/** For "offline, last heard from 2 hours ago" and "Linked 3 days ago"; moves once a minute. */
+const now = ref(Date.now())
+let clock: ReturnType<typeof setInterval> | null = null
 const removeButton = ref<HTMLButtonElement | null>(null)
 const removeCancel = ref<HTMLButtonElement | null>(null)
 
@@ -52,10 +56,11 @@ watch(confirmingRemove, async (open) => {
 
 /**
  * Remove, in the confirmation: busy and locked while the server removes (aria-disabled and aria-busy, a press does
- * nothing), so it keeps the focus; after a refusal the focus is still on it, next to the reason.
+ * nothing), so it keeps the focus; after a refusal the focus is still on it, next to the reason. Nothing happens while
+ * the copy has no account to remove (it is closed or opening).
  */
 async function remove(): Promise<void> {
-  if (removing.value) {
+  if (removing.value || chats.serverAccount === null) {
     return
   }
   removing.value = true
