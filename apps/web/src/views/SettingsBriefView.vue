@@ -1,27 +1,36 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { DailyBriefSettings, NotificationChannel } from '@tresso/core'
-import { ApiError, errorMessage } from '@/api/errors'
-import FieldLabel from '@/forms/FieldLabel.vue'
+import { ApiError, serverSaid } from '@/api/errors'
 import { briefSettingsSchema, type BriefSettingsValues } from '@/forms/brief'
-import { provideRequiredFields } from '@/forms/required'
 import { useBriefStore } from '@/stores/brief'
+import AppIcon from '@/components/AppIcon.vue'
+import AttentionRow from '@/components/AttentionRow.vue'
+import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
-
-provideRequiredFields(briefSettingsSchema)
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 
 const store = useBriefStore()
 const loading = ref(true)
+/** The settings could not be read: the rows stay away, so nothing can overwrite what is stored with defaults. */
+const loadFailed = ref(false)
+/** Try again is reading the settings; a press meanwhile does nothing. */
+const retrying = ref(false)
+/** Try again failed as well: the row says so in other words, so the outcome is announced. */
+const retryFailed = ref(false)
 const saving = ref(false)
-const error = ref<string | null>(null)
+/** Why a save failed when no field shows it (the connection, the server); null when nothing failed. */
+const saveFailure = ref<string | null>(null)
+/** The result beside Save after a save; gone once the form changes again. */
 const savedNotice = ref(false)
 
-const CHANNELS: { value: NotificationChannel; label: string; hint: string }[] = [
-  { value: 'phone', label: 'Phone', hint: 'A push to the Tresso app on your phone.' },
-  { value: 'desktop', label: 'Desktop and browser', hint: 'A notification on the computers where you allowed them.' },
-  { value: 'email', label: 'Email digest', hint: 'The brief by email, per smart inbox. Noting happens in the app.' },
+/** The email digest's line names the address it goes to; the template writes it out with that address. */
+const CHANNELS: { value: NotificationChannel; label: string; icon: 'phone' | 'monitor' | 'mail'; line: string | null }[] = [
+  { value: 'phone', label: 'Phone', icon: 'phone', line: 'A push to the Tresso app on your phone.' },
+  { value: 'desktop', label: 'Desktop and browser', icon: 'monitor', line: 'A notification on the computers where you allowed them.' },
+  { value: 'email', label: 'Email digest', icon: 'mail', line: null },
 ]
 
 const { defineField, handleSubmit, errors, meta, resetForm, setErrors } = useForm<BriefSettingsValues>({
@@ -33,106 +42,249 @@ const [deliverAt] = defineField('deliverAt')
 const [channels] = defineField('channels')
 
 const zone = computed(() => store.settings?.timeZone.split('_').join(' ') ?? '')
-const next = computed(() => {
+
+/** The next brief as stored, in the user's locale; null while the brief is off. */
+const nextBrief = computed(() => {
   const at = store.settings?.nextBriefAt
   if (at === null || at === undefined) {
     return null
   }
-  return new Date(at).toLocaleString(undefined, { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })
+  const date = new Date(at)
+  return `${date.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}, ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`
 })
+/** After a save: the result and, with the brief on, when the next one comes, so a new time is confirmed at once. */
+const savedText = computed(() => {
+  if (!savedNotice.value) return ''
+  return nextBrief.value === null ? 'Saved.' : `Saved. Next brief ${nextBrief.value}.`
+})
+/** The next brief beside Save while the brief is on and nothing waits to be saved. */
+const nextLabel = computed(() => (nextBrief.value !== null && enabled.value && !meta.value.dirty && !saving.value && !savedNotice.value ? nextBrief.value : null))
+/** What is wrong with the time; the time cannot be reached while the brief is off, so nothing shows then. */
+const timeError = computed(() => (enabled.value ? errors.value.deliverAt : undefined))
+/** Where the email digest goes; the row names it only once the settings say. */
+const emailAddress = computed(() => store.settings?.emailAddress ?? '')
 
-function formValues(settings: DailyBriefSettings): BriefSettingsValues {
-  return { enabled: settings.enabled, deliverAt: settings.deliverAt, channels: [...settings.channels] }
+/** The ids that describe a channel's switch: its line, why it is locked, what the server refused. */
+function channelDescribedBy(channel: NotificationChannel): string | undefined {
+  const ids = [
+    ...(channel !== 'email' || emailAddress.value !== '' ? [`brief-channel-${channel}-line`] : []),
+    ...(enabled.value ? [] : ['brief-channels-locked']),
+    ...(errors.value.channels ? ['brief-channels-error'] : []),
+  ]
+  return ids.length > 0 ? ids.join(' ') : undefined
 }
 
-onMounted(async () => {
+/** Save is on once something differs from what is stored, and off while a save is on its way. */
+const canSave = computed(() => !loading.value && !loadFailed.value && !saving.value && meta.value.dirty)
+
+/** Channels in the order of the page, so the same choice never reads as a change. */
+function ordered(list: readonly NotificationChannel[]): NotificationChannel[] {
+  return CHANNELS.map((channel) => channel.value).filter((value) => list.includes(value))
+}
+
+function formValues(settings: DailyBriefSettings): BriefSettingsValues {
+  return { enabled: settings.enabled, deliverAt: settings.deliverAt, channels: ordered(settings.channels) }
+}
+
+function setChannel(channel: NotificationChannel, on: boolean): void {
+  const rest = channels.value.filter((value) => value !== channel)
+  channels.value = ordered(on ? [...rest, channel] : rest)
+}
+
+watch(
+  () => meta.value.dirty,
+  (dirty) => {
+    if (dirty) {
+      savedNotice.value = false
+    }
+  },
+)
+
+async function load(): Promise<boolean> {
   try {
     resetForm({ values: formValues(await store.load()) })
-  } catch (e) {
-    error.value = errorMessage(e)
+    loadFailed.value = false
+    return true
+  } catch {
+    loadFailed.value = true
+    return false
   } finally {
     loading.value = false
   }
-})
+}
 
-/** The API reports a refused channel as channels[0]; the form shows it for the whole group. */
-function fieldErrors(violations: Record<string, string>): Partial<Record<keyof BriefSettingsValues, string>> {
-  const mapped: Partial<Record<keyof BriefSettingsValues, string>> = {}
+onMounted(load)
+
+/**
+ * Reads the settings again; a press while it reads does nothing. Once they are there, focus goes to the first switch,
+ * as Try again is gone; when it fails again, the row says so in other words, which is announced.
+ */
+async function retry(): Promise<void> {
+  if (retrying.value) return
+  retrying.value = true
+  try {
+    if (await load()) {
+      retryFailed.value = false
+      await nextTick()
+      document.getElementById('brief-enabled')?.focus()
+    } else {
+      retryFailed.value = true
+    }
+  } finally {
+    retrying.value = false
+  }
+}
+
+/**
+ * What the server refused on a field the page can show it on. The API reports a refused channel as channels[0]; the
+ * page shows it under the whole group. A refused switch for the brief itself has no field to show it: it goes to the
+ * red row.
+ */
+function fieldErrors(violations: Record<string, string>): Partial<Record<'deliverAt' | 'channels', string>> {
+  const mapped: Partial<Record<'deliverAt' | 'channels', string>> = {}
   for (const [path, message] of Object.entries(violations)) {
     if (path.startsWith('channels')) mapped.channels = message
-    else if (path === 'enabled' || path === 'deliverAt') mapped[path] = message
+    else if (path === 'deliverAt') mapped.deliverAt = message
   }
   return mapped
 }
 
-const save = handleSubmit(async (current) => {
+/** Moves focus to the first field that says what is wrong; false when no field does. */
+async function focusFirstInvalid(): Promise<boolean> {
+  await nextTick()
+  const id = timeError.value ? 'brief-time' : errors.value.channels ? 'brief-channel-phone' : null
+  if (id === null) {
+    return false
+  }
+  document.getElementById(id)?.focus()
+  return true
+}
+
+async function send(values: BriefSettingsValues): Promise<void> {
   saving.value = true
-  error.value = null
+  saveFailure.value = null
   savedNotice.value = false
   try {
-    resetForm({ values: formValues(await store.save({ enabled: current.enabled, deliverAt: current.deliverAt, channels: current.channels })) })
+    resetForm({ values: formValues(await store.save({ enabled: values.enabled, deliverAt: values.deliverAt, channels: values.channels })) })
     savedNotice.value = true
   } catch (e) {
-    error.value = errorMessage(e)
-    if (e instanceof ApiError) setErrors(fieldErrors(e.violations))
+    // What the server refused shows on its field; anything else is the one red row, with the server's words if any.
+    if (e instanceof ApiError) {
+      setErrors(fieldErrors(e.violations))
+    }
+    if (!(await focusFirstInvalid())) {
+      const words = serverSaid(e)
+      saveFailure.value = words === null ? 'Your changes were not saved. Check your connection and save again.' : `Your changes were not saved. ${words}`
+    }
   } finally {
     saving.value = false
   }
-})
+}
+
+const submit = handleSubmit(send, () => void focusFirstInvalid())
+
+/**
+ * A press while Save waits for a change (or for a save on its way) does nothing. With the brief off the time cannot be
+ * changed or reached, so it is not checked: the stored time goes along unchanged.
+ */
+function save(): void {
+  if (!canSave.value) {
+    return
+  }
+  if (enabled.value) {
+    void submit()
+    return
+  }
+  void send({ enabled: false, deliverAt: store.settings?.deliverAt ?? deliverAt.value, channels: channels.value })
+}
 </script>
 
 <template>
   <form class="brief-settings" aria-labelledby="brief-settings-title" novalidate @submit.prevent="save">
     <header class="header">
-      <h2 id="brief-settings-title">Daily brief</h2>
-      <p class="lead">
-        Once a day, the mail that is good to know but asks nothing of you comes together in one brief: per smart inbox, with
-        subject and preview. Note it with one click, and it is read and archived.
-      </p>
+      <div class="heading">
+        <h2 id="brief-settings-title">Daily brief</h2>
+        <p>Once a day, mail that is good to know comes together in one brief. It always shows in the app.</p>
+      </div>
+      <!-- The save result is announced once; the next brief in its place is plain text, so its updates stay quiet. -->
+      <span class="result">
+        <span role="status">{{ savedText }}</span>
+        <template v-if="nextLabel">Next brief {{ nextLabel }}</template>
+      </span>
+      <button type="submit" class="button button-primary save" :aria-disabled="canSave ? undefined : 'true'" :aria-busy="saving ? 'true' : undefined">Save</button>
     </header>
 
-    <p v-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
+    <!-- Busy while Try again reads; a second failure changes the words, so it is announced again. -->
+    <div v-if="loadFailed" :aria-busy="retrying ? 'true' : undefined">
+      <AttentionRow
+        tone="danger"
+        :text="retryFailed ? 'Your daily brief settings still could not be loaded.' : 'Your daily brief settings could not be loaded.'"
+        action="Try again"
+        @act="retry"
+      />
+    </div>
+    <p v-else-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
 
     <template v-else>
-      <label class="toggle">
-        <input v-model="enabled" type="checkbox" />
-        <span>
-          <span class="toggle-label">Make a daily brief</span>
-          <span class="hint">Without it, mail to know stays in its smart inbox until you get to it.</span>
-        </span>
-      </label>
+      <AttentionRow v-if="saveFailure !== null" tone="danger" :text="saveFailure" />
 
-      <fieldset class="when" :disabled="!enabled">
-        <legend class="visually-hidden">When the brief comes</legend>
-        <label class="field">
-          <FieldLabel name="deliverAt">Time</FieldLabel>
-          <input v-model="deliverAt" type="time" step="60" :aria-invalid="errors.deliverAt ? 'true' : undefined" aria-describedby="brief-zone" />
-          <small v-if="errors.deliverAt" class="error">{{ errors.deliverAt }}</small>
-        </label>
-        <p id="brief-zone" class="hint zone">In your time zone, {{ zone }}. Your devices keep it current.</p>
-      </fieldset>
-
-      <fieldset class="channels" :disabled="!enabled">
-        <legend class="legend">Also send it to</legend>
-        <p class="hint">Tresso always shows the brief in the app, under Daily brief.</p>
-        <label v-for="channel in CHANNELS" :key="channel.value" class="toggle">
-          <input v-model="channels" type="checkbox" :value="channel.value" />
-          <span>
-            <span class="toggle-label">{{ channel.label }}</span>
-            <span class="hint">{{ channel.hint }}</span>
-            <span v-if="channel.value === 'email' && store.settings" class="hint">Goes to {{ store.settings.emailAddress }}, the address your notifications go to.</span>
-          </span>
-        </label>
-        <small v-if="errors.channels" class="error">{{ errors.channels }}</small>
-      </fieldset>
-
-      <p v-if="enabled && next && !meta.dirty" class="hint" role="status">The next brief comes {{ next }}.</p>
-      <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-      <p v-if="savedNotice && !meta.dirty" class="saved" role="status">Saved.</p>
-
-      <div class="actions">
-        <button type="submit" class="button button-primary" :disabled="saving || !meta.dirty"><template v-if="saving"><LogoLoader tone="current" /> Saving…</template><template v-else>Save</template></button>
+      <div role="list" aria-label="The brief" class="card">
+        <ListRow wrap>
+          <template #title><span id="brief-enabled-title">Make a daily brief</span></template>
+          <template #line><span id="brief-enabled-line">Without it, mail to know stays in its smart inbox until you get to it.</span></template>
+          <template #action>
+            <ToggleSwitch id="brief-enabled" v-model="enabled" labelledby="brief-enabled-title" describedby="brief-enabled-line" />
+          </template>
+        </ListRow>
+        <ListRow wrap :class="{ dim: !enabled }">
+          <template #title><label for="brief-time">Time</label></template>
+          <template #line>
+            <span v-if="timeError" id="brief-time-note" class="field-error">{{ timeError }}</span>
+            <span v-else id="brief-time-note">In your time zone, {{ zone }}.</span>
+          </template>
+          <template #action>
+            <input
+              id="brief-time"
+              v-model="deliverAt"
+              class="time"
+              type="time"
+              step="60"
+              required
+              :disabled="!enabled"
+              :aria-invalid="timeError ? 'true' : undefined"
+              aria-describedby="brief-time-note"
+            />
+          </template>
+        </ListRow>
       </div>
+
+      <section class="section" :class="{ dim: !enabled }" aria-labelledby="brief-channels-title">
+        <h3 id="brief-channels-title" class="label">Also send it to</h3>
+        <div role="list" aria-labelledby="brief-channels-title" class="card">
+          <ListRow v-for="channel in CHANNELS" :key="channel.value" wrap>
+            <template #mark>
+              <span class="tile"><AppIcon :name="channel.icon" :size="18" /></span>
+            </template>
+            <template #title><span :id="`brief-channel-${channel.value}-title`">{{ channel.label }}</span></template>
+            <template v-if="channel.line !== null || emailAddress !== ''" #line>
+              <span v-if="channel.line !== null" :id="`brief-channel-${channel.value}-line`">{{ channel.line }}</span>
+              <span v-else :id="`brief-channel-${channel.value}-line`">Sent to <bdi>{{ emailAddress }}</bdi>, the address your notifications go to.</span>
+            </template>
+            <template #action>
+              <ToggleSwitch
+                :id="`brief-channel-${channel.value}`"
+                :model-value="channels.includes(channel.value)"
+                :labelledby="`brief-channel-${channel.value}-title`"
+                :describedby="channelDescribedBy(channel.value)"
+                :locked="!enabled"
+                @update:model-value="setChannel(channel.value, $event)"
+              />
+            </template>
+          </ListRow>
+        </div>
+        <p v-if="!enabled" id="brief-channels-locked" class="visually-hidden">Off while the daily brief is off.</p>
+        <p v-if="errors.channels" id="brief-channels-error" class="field-error">{{ errors.channels }}</p>
+      </section>
     </template>
   </form>
 </template>
@@ -141,83 +293,117 @@ const save = handleSubmit(async (current) => {
 .brief-settings {
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  max-width: 640px;
+  gap: 16px;
 }
-.header h2 {
-  margin: 0 0 6px;
-  font: 700 22px/28px var(--font-display);
-}
-.lead,
-.state {
-  margin: 0;
-  color: var(--ink-2);
-  line-height: 21px;
-}
-.toggle {
+.header {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  cursor: pointer;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
 }
-.toggle input {
-  width: 18px;
-  height: 18px;
-  margin: 2px 0 0;
-}
-.toggle > span {
+.heading {
   display: flex;
+  flex: 1 1 260px;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
-.toggle-label {
-  font-weight: 600;
+h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 30px;
+  font-weight: 700;
 }
-.hint {
+.heading p {
   margin: 0;
   font-size: 13px;
+  line-height: 19px;
   color: var(--ink-2);
 }
-.when {
-  display: grid;
-  grid-template-columns: minmax(120px, 160px) minmax(0, 1fr);
-  align-items: end;
-  gap: 16px;
+.state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 0;
-  padding: 0;
-  border: 0;
+  padding: 24px 4px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink-2);
 }
-.channels {
+/* Quiet text left of Save: the result of a save, or when the next brief comes. */
+.result {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-2);
+}
+.save {
+  flex-shrink: 0;
+}
+/* Dimmed until something changed; it stays focusable, so focus is not lost when a save turns it off. */
+.save[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+.save[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.save[aria-disabled='true']:active {
+  transform: none;
+}
+/* The card that holds rows of one kind (the List row board): paper, a hairline edge drawn inside, radius 14. */
+.card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin: 0;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-panel);
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
-.legend {
-  padding: 0 4px;
-  font-weight: 600;
-}
-fieldset:disabled {
-  opacity: 0.55;
-}
-.zone {
-  padding-bottom: 10px;
-}
-.saved {
-  margin: 0;
-  color: var(--know);
-  font-weight: 600;
-}
-.actions {
+.section {
   display: flex;
+  flex-direction: column;
   gap: 8px;
 }
-@media (max-width: 520px) {
-  .when {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.label {
+  margin: 0;
+  padding: 8px 4px 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+/* While the brief is off, its time and channels are drawn dimmed and do nothing. */
+.dim {
+  opacity: 0.5;
+}
+.tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-card);
+  background: var(--tile);
+  color: var(--ink-2);
+}
+.time {
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 14px var(--font-ui);
+}
+.time[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.field-error {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+  color: var(--danger);
 }
 </style>

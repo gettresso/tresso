@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { DailyBriefSettings } from '@tresso/core'
+import ListRow from '@/components/ListRow.vue'
+import { useBriefStore } from '@/stores/brief'
 import SettingsBriefView from '../SettingsBriefView.vue'
 
 /** Form validation runs asynchronously; let it and the requests it starts finish. */
@@ -23,11 +25,21 @@ const stored: DailyBriefSettings = {
 
 describe('SettingsBriefView', () => {
   const requests: { method: string; body: unknown }[] = []
+  /** How the next request answers: as the server would, failed, or not yet. */
+  let failGet: boolean
+  let failPut: 'down' | 'network' | 'enabled' | null
+  let holdGet: ((response: Response) => void) | null
+  let holdPut: ((response: Response) => void) | null
+  let wrapper: VueWrapper | null = null
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
     requests.length = 0
+    failGet = false
+    failPut = null
+    holdGet = null
+    holdPut = null
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -35,74 +47,287 @@ describe('SettingsBriefView', () => {
         const body = init?.body ? (JSON.parse(String(init.body)) as Partial<DailyBriefSettings>) : undefined
         requests.push({ method, body })
         if (method === 'GET') {
-          return new Response(JSON.stringify(stored))
+          const answer = failGet ? new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }) : new Response(JSON.stringify(stored))
+          if (holdGet === null) return answer
+          return new Promise<Response>((resolve) => {
+            holdGet = resolve
+          })
+        }
+        if (failPut === 'down') {
+          return new Response(JSON.stringify({ detail: 'The brief service is down for maintenance.' }), { status: 503 })
+        }
+        if (failPut === 'network') {
+          throw new TypeError('Failed to fetch')
+        }
+        if (failPut === 'enabled') {
+          return new Response(JSON.stringify({ detail: 'Your plan has no daily brief.', violations: [{ propertyPath: 'enabled', message: 'Not on this plan.' }] }), { status: 422 })
         }
         if (body?.deliverAt === '23:59') {
           return new Response(JSON.stringify({ detail: 'deliverAt: no', violations: [{ propertyPath: 'deliverAt', message: 'Use a time of day as HH:MM.' }] }), { status: 422 })
         }
-        return new Response(JSON.stringify({ ...stored, ...body }))
+        const answer = new Response(JSON.stringify({ ...stored, ...body }))
+        if (holdPut === null) {
+          return answer
+        }
+        return new Promise<Response>((resolve) => {
+          holdPut = resolve
+        })
       }),
     )
   })
 
   afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
     vi.unstubAllGlobals()
     sessionStorage.clear()
   })
 
   async function mountView() {
-    const wrapper = mount(SettingsBriefView)
+    wrapper = mount(SettingsBriefView, { attachTo: document.body })
     await settle()
     return wrapper
   }
 
-  it('marks the required fields from the schema', async () => {
-    const wrapper = await mountView()
-
-    const required = wrapper.findAll('.field-label').filter((label) => label.find('.required').exists())
-    expect(required.map((label) => label.text().replace(/\s*\*\s*\(required\)$/, ''))).toEqual(['Time'])
-  })
+  const puts = () => requests.filter((request) => request.method === 'PUT')
 
   it('shows the stored settings, the zone they are read in and when the next brief comes', async () => {
-    const wrapper = await mountView()
+    const view = await mountView()
 
-    expect((wrapper.get('input[type="time"]').element as HTMLInputElement).value).toBe('08:00')
-    expect(wrapper.text()).toContain('In your time zone, Europe/Amsterdam.')
-    expect(wrapper.text()).toContain('Goes to kim@company.example')
-    expect(wrapper.text()).toContain('The next brief comes')
+    expect(view.get('h2').text()).toBe('Daily brief')
+    expect(view.get('#brief-enabled').attributes('aria-checked')).toBe('true')
+    expect((view.get('#brief-time').element as HTMLInputElement).value).toBe('08:00')
+    expect(view.get('#brief-time').attributes('required')).toBeDefined()
+    expect(view.get('#brief-time-note').text()).toBe('In your time zone, Europe/Amsterdam.')
+    expect(view.get('#brief-channel-email-line').text()).toBe('Sent to kim@company.example, the address your notifications go to.')
+    for (const channel of ['phone', 'desktop', 'email']) {
+      expect(view.get(`#brief-channel-${channel}`).attributes('aria-checked')).toBe('false')
+    }
+
+    const date = new Date(stored.nextBriefAt!)
+    const next = `${date.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}, ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`
+    expect(view.get('.result').text()).toBe(`Next brief ${next}`)
   })
 
-  it('saves a new time and the channels besides the app', async () => {
-    const wrapper = await mountView()
+  it('keeps Save dimmed and focusable until something changes, and a press then sends nothing', async () => {
+    const view = await mountView()
+    const save = view.get('button[type="submit"]')
 
-    await wrapper.get('input[type="time"]').setValue('07:30')
-    await wrapper.get('input[value="phone"]').setValue(true)
-    await wrapper.get('input[value="email"]').setValue(true)
-    await wrapper.get('form').trigger('submit')
+    expect(save.attributes('aria-disabled')).toBe('true')
+    expect(save.attributes('disabled')).toBeUndefined()
+
+    await save.trigger('click')
+    await view.get('form').trigger('submit')
     await settle()
 
-    expect(requests[requests.length - 1]).toEqual({ method: 'PUT', body: { enabled: true, deliverAt: '07:30', channels: ['phone', 'email'] } })
-    expect(wrapper.text()).toContain('Saved.')
+    expect(puts()).toEqual([])
+    expect(view.get('[role="status"]').text()).toBe('')
+
+    await view.get('#brief-channel-phone').trigger('click')
+    expect(save.attributes('aria-disabled')).toBeUndefined()
+
+    await view.get('#brief-channel-phone').trigger('click')
+    expect(save.attributes('aria-disabled')).toBe('true')
   })
 
-  it('refuses a time that is no time before asking the server', async () => {
-    const wrapper = await mountView()
+  it('saves a new time and the channels besides the app, and says so beside Save', async () => {
+    const view = await mountView()
 
-    await wrapper.get('input[type="time"]').setValue('')
-    await wrapper.get('form').trigger('submit')
+    await view.get('#brief-time').setValue('07:30')
+    await view.get('#brief-channel-email').trigger('click')
+    await view.get('#brief-channel-phone').trigger('click')
+    expect(view.get('.result').text()).toBe('')
+
+    const save = view.get('button[type="submit"]')
+    ;(save.element as HTMLButtonElement).focus()
+    await view.get('form').trigger('submit')
     await settle()
 
-    expect(requests.filter((request) => request.method === 'PUT')).toEqual([])
-    expect(wrapper.text()).toContain('Pick a time of day.')
+    expect(puts()).toEqual([{ method: 'PUT', body: { enabled: true, deliverAt: '07:30', channels: ['phone', 'email'] } }])
+    const date = new Date(stored.nextBriefAt!)
+    const next = `${date.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}, ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`
+    expect(view.get('.result [role="status"]').text()).toBe(`Saved. Next brief ${next}.`)
+    expect(view.get('.result').text()).toBe(`Saved. Next brief ${next}.`)
+    expect(save.attributes('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(save.element)
   })
 
-  it('shows what the server refused next to the field', async () => {
-    const wrapper = await mountView()
+  it('locks the time and the channels while the brief is off, and saves it off', async () => {
+    const view = await mountView()
 
-    await wrapper.get('input[type="time"]').setValue('23:59')
-    await wrapper.get('form').trigger('submit')
+    await view.get('#brief-enabled').trigger('click')
+    expect(view.get('#brief-enabled').attributes('aria-checked')).toBe('false')
+
+    const phone = view.get('#brief-channel-phone')
+    expect(phone.attributes('aria-disabled')).toBe('true')
+    expect(phone.attributes('disabled')).toBeUndefined()
+    await phone.trigger('click')
+    expect(phone.attributes('aria-checked')).toBe('false')
+    expect(view.get('#brief-time').attributes('disabled')).toBeDefined()
+    expect(view.get('section').classes()).toContain('dim')
+    expect(view.get('#brief-channels-locked').text()).toBe('Off while the daily brief is off.')
+    expect(view.get('#brief-channels-locked').classes()).toContain('visually-hidden')
+    for (const channel of ['phone', 'desktop', 'email']) {
+      expect(view.get(`#brief-channel-${channel}`).attributes('aria-describedby')).toBe(`brief-channel-${channel}-line brief-channels-locked`)
+    }
+
+    await view.get('form').trigger('submit')
     await settle()
 
-    expect(wrapper.text()).toContain('Use a time of day as HH:MM.')
+    expect(puts()).toEqual([{ method: 'PUT', body: { enabled: false, deliverAt: '08:00', channels: [] } }])
+    expect(view.get('.result [role="status"]').text()).toMatch(/^Saved\./)
+
+    await view.get('#brief-enabled').trigger('click')
+    expect(view.find('#brief-channels-locked').exists()).toBe(false)
+    expect(view.get('#brief-channel-phone').attributes('aria-describedby')).toBe('brief-channel-phone-line')
+  })
+
+  it('does not check an emptied time once the brief is off, and sends the stored time', async () => {
+    const view = await mountView()
+
+    await view.get('#brief-time').setValue('')
+    await view.get('form').trigger('submit')
+    await settle()
+    expect(view.get('#brief-time-note').text()).toBe('Pick a time of day.')
+
+    await view.get('#brief-enabled').trigger('click')
+    await settle()
+    expect(view.get('#brief-time-note').text()).toBe('In your time zone, Europe/Amsterdam.')
+    expect(view.get('#brief-time').attributes('aria-invalid')).toBeUndefined()
+
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(puts()).toEqual([{ method: 'PUT', body: { enabled: false, deliverAt: '08:00', channels: [] } }])
+    expect((view.get('#brief-time').element as HTMLInputElement).value).toBe('08:00')
+  })
+
+  it('lets every row with a sentence wrap instead of cutting it', async () => {
+    const view = await mountView()
+
+    const rows = view.findAllComponents(ListRow)
+    expect(rows).toHaveLength(5)
+    expect(rows.every((row) => row.props('wrap') === true)).toBe(true)
+  })
+
+  it('names the email address only once it is known', async () => {
+    const view = await mountView()
+
+    useBriefStore().settings = null
+    await settle()
+
+    expect(view.find('#brief-channel-email-line').exists()).toBe(false)
+    expect(view.text()).not.toContain('Sent to')
+    expect(view.get('#brief-channel-email').attributes('aria-describedby')).toBeUndefined()
+  })
+
+  it('refuses a time that is no time before asking the server, on the field', async () => {
+    const view = await mountView()
+
+    await view.get('#brief-time').setValue('')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(puts()).toEqual([])
+    expect(view.get('#brief-time-note').text()).toBe('Pick a time of day.')
+    expect(view.get('#brief-time').attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(view.get('#brief-time').element)
+    expect(view.find('.attention').exists()).toBe(false)
+  })
+
+  it('shows what the server refused next to the field, not as the red row', async () => {
+    const view = await mountView()
+
+    await view.get('#brief-time').setValue('23:59')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('#brief-time-note').text()).toBe('Use a time of day as HH:MM.')
+    expect(view.find('.attention').exists()).toBe(false)
+  })
+
+  it('says in one red row when the changes were not saved, in the server\'s words, and keeps Save on', async () => {
+    const view = await mountView()
+    failPut = 'down'
+
+    await view.get('#brief-channel-desktop').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.findAll('.attention')).toHaveLength(1)
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. The brief service is down for maintenance.')
+    expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBeUndefined()
+    expect(view.get('.result').text()).toBe('')
+  })
+
+  it('asks to check the connection when the save never reached the server', async () => {
+    const view = await mountView()
+    failPut = 'network'
+
+    await view.get('#brief-channel-desktop').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. Check your connection and save again.')
+  })
+
+  it('shows a refused switch for the brief itself in the red row', async () => {
+    const view = await mountView()
+    failPut = 'enabled'
+
+    await view.get('#brief-enabled').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. Your plan has no daily brief.')
+  })
+
+  it('keeps Save off while a save is on its way', async () => {
+    const view = await mountView()
+    holdPut = () => undefined
+
+    await view.get('#brief-channel-desktop').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    const save = view.get('button[type="submit"]')
+    expect(save.attributes('aria-disabled')).toBe('true')
+    await view.get('form').trigger('submit')
+    await settle()
+    expect(puts()).toHaveLength(1)
+
+    holdPut(new Response(JSON.stringify({ ...stored, channels: ['desktop'] })))
+    await settle()
+    expect(view.get('.result').text()).toMatch(/^Saved\. Next brief .+\.$/)
+  })
+
+  it('shows no rows when the settings cannot be read, and reads them again on Try again', async () => {
+    failGet = true
+    const view = await mountView()
+
+    expect(view.get('.attention').text()).toContain('Your daily brief settings could not be loaded.')
+    expect(view.find('#brief-enabled').exists()).toBe(false)
+    expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
+
+    // Busy while it reads; a second press meanwhile does not read again, and a second failure is said in other words.
+    holdGet = () => undefined
+    await view.get('.attention button').trigger('click')
+    await settle()
+    expect(view.get('[aria-busy="true"]').find('.attention').exists()).toBe(true)
+    await view.get('.attention button').trigger('click')
+    await settle()
+    expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
+    holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
+    await settle()
+    expect(view.get('.attention').text()).toContain('Your daily brief settings still could not be loaded.')
+    expect(view.find('[aria-busy="true"]').exists()).toBe(false)
+
+    failGet = false
+    holdGet = null
+    await view.get('.attention button').trigger('click')
+    await settle()
+
+    expect(view.find('.attention').exists()).toBe(false)
+    expect(document.activeElement).toBe(view.get('#brief-enabled').element)
   })
 })
