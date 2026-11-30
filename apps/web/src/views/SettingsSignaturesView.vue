@@ -27,7 +27,18 @@ const mail = useMailStore()
 
 /** The signature being edited, or NEW for one that is not saved yet. */
 const selectedId = ref<string | null>(null)
+/**
+ * A save of the open signature is on its way. Nothing in the editor changes meanwhile: a successful save fills it with
+ * what the server stored, so an edit made during it would be lost. The name and the HTML are read only, the default
+ * accounts ignore a tick, and each of them says why (SAVING_ID).
+ */
 const saving = ref(false)
+/** A delete of the open signature is on its way. */
+const deleting = ref(false)
+/** A save or a delete is on its way: the actions that would start another one wait for it. */
+const busy = computed(() => saving.value || deleting.value)
+/** The hidden sentence every locked control of the editor adds to its description while a save runs. */
+const SAVING_ID = 'signature-saving'
 const message = ref<string | null>(null)
 const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
@@ -68,9 +79,16 @@ const newIsPrimary = computed(() => store.signatures.length === 0 && selectedId.
  * Save signature waits for a change (the decision on Save buttons): aria-disabled while a saved signature has none and
  * while a save is in flight. A new signature's Save stays pressable, so an empty one says what it still needs.
  */
-const saveUnavailable = computed(() => saving.value || (selectedId.value !== NEW && !dirty.value))
+const saveUnavailable = computed(() => busy.value || (selectedId.value !== NEW && !dirty.value))
+
+/** A control's description: its own ids, and while a save runs why it does not change. */
+function describedWhileSaving(...ids: (string | null | undefined)[]): string | undefined {
+  const all = [...ids.filter((id): id is string => typeof id === 'string' && id !== ''), ...(saving.value ? [SAVING_ID] : [])]
+  return all.length > 0 ? all.join(' ') : undefined
+}
 
 // Picking another signature, New signature and leaving the page inside the app ask first while the draft has changes.
+// While a save is on its way they wait for it: they go ahead once the draft is saved, and ask if the save failed.
 const {
   asking,
   question,
@@ -79,6 +97,7 @@ const {
   keep: keepEditing,
 } = useDiscardGuard({
   dirty,
+  saving,
   name: () => selected.value?.name,
   title: () => (selectedId.value === NEW ? 'Discard this new signature?' : null),
 })
@@ -158,7 +177,7 @@ watch(
       select(store.signatures[0]?.id ?? null)
       return
     }
-    if (selectedId.value !== NEW && !saving.value && !dirty.value) {
+    if (selectedId.value !== NEW && !busy.value && !dirty.value) {
       reset()
     }
   },
@@ -187,10 +206,15 @@ function currentDefault(accountId: string): string | null {
 
 /**
  * Ticks or unticks one account, keeping the accounts' own order (the order the saved list has): unticking and
- * ticking again leaves the form as it was, so it does not count as a change.
+ * ticking again leaves the form as it was, so it does not count as a change. While a save runs the box shows the
+ * draft's choice again.
  */
-function toggleDefault(accountId: string): void {
+function toggleDefault(accountId: string, event: Event): void {
   const ids = draftDefaults.value
+  if (saving.value) {
+    ;(event.target as HTMLInputElement).checked = ids.includes(accountId)
+    return
+  }
   setFieldValue(
     'defaultFor',
     store.accounts.map((a) => a.id).filter((id) => (id === accountId ? !ids.includes(id) : ids.includes(id))),
@@ -221,8 +245,9 @@ function failure(e: unknown, deleting: boolean): string {
   return deleting ? `${lead} Check your connection and try again.` : `${lead} Check your connection and save again.`
 }
 
-async function run(action: () => Promise<void>, done: string, deleting = false): Promise<boolean> {
-  saving.value = true
+async function run(action: () => Promise<void>, done: string, removal = false): Promise<boolean> {
+  const flag = removal ? deleting : saving
+  flag.value = true
   error.value = null
   message.value = null
   try {
@@ -230,11 +255,11 @@ async function run(action: () => Promise<void>, done: string, deleting = false):
     message.value = done
     return true
   } catch (e) {
-    error.value = failure(e, deleting)
+    error.value = failure(e, removal)
     if (e instanceof ApiError) setErrors(e.violations)
     return false
   } finally {
-    saving.value = false
+    flag.value = false
   }
 }
 
@@ -298,7 +323,7 @@ function chooseMore(item: string): void {
 
 async function remove(): Promise<void> {
   const id = selectedId.value
-  if (id === null || id === NEW || saving.value) {
+  if (id === null || id === NEW || busy.value) {
     return
   }
 
@@ -333,13 +358,13 @@ function saveShortcut(event: KeyboardEvent): void {
         <p>Signatures in HTML, the same on every device.</p>
       </div>
       <span class="status" role="status">{{ message }}</span>
-      <button v-if="selectedId !== null && dirty" type="button" class="button button-quiet quiet" :disabled="saving" @click="discard">Discard changes</button>
+      <button v-if="selectedId !== null && dirty" type="button" class="button button-quiet quiet" :disabled="busy" @click="discard">Discard changes</button>
       <button
         ref="newButton"
         type="button"
         class="button new"
         :class="newIsPrimary ? 'button-primary' : 'button-quiet quiet'"
-        :disabled="saving"
+        :disabled="busy"
         @click="startNew"
       >
         New signature
@@ -393,8 +418,9 @@ function saveShortcut(event: KeyboardEvent): void {
               v-model="name"
               maxlength="120"
               dir="auto"
+              :readonly="saving"
               :aria-invalid="errors.name ? 'true' : undefined"
-              :aria-describedby="errors.name ? 'signature-name-error' : undefined"
+              :aria-describedby="describedWhileSaving(errors.name ? 'signature-name-error' : null)"
             />
           </label>
           <MenuButton
@@ -405,11 +431,13 @@ function saveShortcut(event: KeyboardEvent): void {
             :label="moreLabel"
             :menu-label="moreLabel"
             :items="MORE_ITEMS"
-            :disabled="saving"
+            :disabled="busy"
             @choose="chooseMore"
           />
         </div>
         <small v-if="errors.name" id="signature-name-error" class="error" role="alert">{{ errors.name }}</small>
+        <!-- Why the editor does not change while a save runs: read with each of its controls. -->
+        <span :id="SAVING_ID" hidden>Your changes are being saved.</span>
 
         <div v-if="confirmingRemoval" class="confirm" role="alertdialog" aria-labelledby="signature-delete-title" aria-describedby="signature-delete-text">
           <p id="signature-delete-title">
@@ -435,8 +463,9 @@ function saveShortcut(event: KeyboardEvent): void {
             v-model="html"
             spellcheck="false"
             rows="8"
+            :readonly="saving"
             :aria-invalid="errors.html ? 'true' : undefined"
-            :aria-describedby="errors.html ? 'signature-html-error' : undefined"
+            :aria-describedby="describedWhileSaving(errors.html ? 'signature-html-error' : null)"
           />
         </div>
         <small v-if="errors.html" id="signature-html-error" class="error">{{ errors.html }}</small>
@@ -458,9 +487,15 @@ function saveShortcut(event: KeyboardEvent): void {
         <fieldset class="defaults">
           <legend>Default for</legend>
           <p v-if="store.accounts.length === 0" class="hint">Add a mail account to use this signature by default.</p>
-          <div v-else class="checks">
+          <div v-else class="checks" :class="{ locked: saving }">
             <label v-for="account in store.accounts" :key="account.id" class="check">
-              <input type="checkbox" :checked="draftDefaults.includes(account.id)" @change="toggleDefault(account.id)" />
+              <input
+                type="checkbox"
+                :checked="draftDefaults.includes(account.id)"
+                :aria-disabled="saving ? 'true' : undefined"
+                :aria-describedby="describedWhileSaving()"
+                @change="toggleDefault(account.id, $event)"
+              />
               <span dir="auto">{{ account.displayName }}</span>
               <span v-if="currentDefault(account.id)" class="now">(now {{ currentDefault(account.id) }})</span>
             </label>
@@ -523,7 +558,7 @@ h2 {
 }
 /* Save signature waits for a change, and for a save in flight: dimmed, and a press does nothing. */
 .save[aria-disabled='true'] {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 .save[aria-disabled='true']:hover {
@@ -699,6 +734,16 @@ textarea {
   color: var(--ink);
   font: 400 13px/19px var(--font-mono);
   white-space: pre;
+}
+/* Locked while a save runs, dimmed as every control that is unavailable (Save, the settings pages' fields). */
+.field input[readonly],
+textarea[readonly],
+.checks.locked {
+  opacity: 0.4;
+  cursor: default;
+}
+.checks.locked .check {
+  cursor: default;
 }
 .previews {
   display: flex;

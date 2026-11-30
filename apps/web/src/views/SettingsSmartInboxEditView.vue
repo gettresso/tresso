@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter, type RouteLocationNormalized, type RouteLocationRaw } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import { VERDICTS, verdictLabel, type SmartInboxUpdate, type SyncedSmartInbox, type Verdict } from '@tresso/core'
@@ -38,9 +38,18 @@ const existing = computed<SyncedSmartInbox | null>(() => store.smartInboxes.find
 const deletable = computed(() => !isNew.value && existing.value !== null && !existing.value.builtin)
 const loading = computed(() => !isNew.value && !mail.ready)
 
+/**
+ * A save of the form is on its way. Nothing in the form changes meanwhile: a successful save fills the form with what
+ * the server stored, so an edit made during it would be lost. The fields are read only, the verdict and the sender
+ * lists ignore input, the switches are locked, and each of them says why (SAVING_ID).
+ */
 const saving = ref(false)
+/** A delete of the smart inbox is on its way; Save and Delete wait for it. */
+const deleting = ref(false)
 /** Set while this page deletes its smart inbox, so the synced copy losing it does not count as a delete elsewhere. */
 let removing = false
+/** The hidden sentence every locked control of the form adds to its description while a save runs. */
+const SAVING_ID = 'smart-inbox-saving'
 /** What the one red row says after a save or a delete failed for a reason no field shows; null when nothing failed. */
 const failure = ref<string | null>(null)
 const confirmingRemoval = ref(false)
@@ -83,7 +92,31 @@ watch(verdict, (next) => {
  */
 // A new one is checked against the schema here and now: the form's own validity follows a typed key only after its
 // validation ran, and a quick Enter would otherwise find Save still off.
-const canSave = computed(() => !saving.value && !loading.value && (isNew.value ? smartInboxSchema.safeParse(values).success : meta.value.dirty))
+const canSave = computed(() => !saving.value && !deleting.value && !loading.value && (isNew.value ? smartInboxSchema.safeParse(values).success : meta.value.dirty))
+
+/** A control's description: its own ids, and while a save runs why it does not change. */
+function describedWhileSaving(...ids: (string | null | undefined)[]): string | undefined {
+  const all = [...ids.filter((id): id is string => typeof id === 'string' && id !== ''), ...(saving.value ? [SAVING_ID] : [])]
+  return all.length > 0 ? all.join(' ') : undefined
+}
+
+/**
+ * Where the user asked to go while a save ran (a link, the settings menu, Back in the browser). The guard holds that
+ * navigation until the save is over; once the save stored the form, the page goes there instead of back to the list.
+ */
+let leaveAsked: string | null = null
+/** Navigations this page starts itself (back to the list after a save or a delete): they are not the user's. */
+let leavingOnPurpose = 0
+
+function noteLeave(to: RouteLocationNormalized): true {
+  if (saving.value && leavingOnPurpose === 0) {
+    leaveAsked = to.fullPath
+  }
+  return true
+}
+// Registered before the guard, so they see a navigation before the guard holds it.
+onBeforeRouteLeave((to) => noteLeave(to))
+onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : noteLeave(to)))
 
 /**
  * Changes are never thrown away silently: leaving the page (Cancel, Back, the settings menu, any in-app navigation)
@@ -91,6 +124,8 @@ const canSave = computed(() => !saving.value && !loading.value && (isNew.value ?
  */
 const discardGuard = useDiscardGuard({
   dirty: () => !loading.value && meta.value.dirty,
+  // While a save is on its way a leave waits for it: it goes ahead once the form is saved, and asks if the save failed.
+  saving,
   name: () => existing.value?.name,
   title: () => (isNew.value ? 'Discard this new smart inbox?' : null),
 })
@@ -219,6 +254,16 @@ function failureText(start: string, retry: string, e: unknown): string {
   return `${start} Check your connection and ${retry}.`
 }
 
+/** A navigation the page starts itself once the changes are saved, deleted or discarded: the guard does not ask. */
+async function navigateOnPurpose<T>(navigate: () => Promise<T>): Promise<T> {
+  leavingOnPurpose += 1
+  try {
+    return await discardGuard.withoutAsking(navigate)
+  } finally {
+    leavingOnPurpose -= 1
+  }
+}
+
 /**
  * Back to the list. Focus goes to the link that opens what the user was on (the smart inbox's own link, or New smart
  * inbox), and to the Smart inboxes entry of the settings menu when there is none, so it never drops to the page.
@@ -228,8 +273,7 @@ function failureText(start: string, retry: string, e: unknown): string {
 async function leave(focusOn: string | null, how: 'push' | 'replace' = 'push'): Promise<void> {
   const target = focusOn === null ? null : router.resolve({ name: 'settings-smart-inbox', params: { smartInboxId: focusOn } }).href
   const list = router.resolve(LIST).href
-  // Only called once the changes are saved, deleted or discarded: the guard does not ask again.
-  await discardGuard.withoutAsking(() => (how === 'replace' ? router.replace(LIST) : router.push(LIST)))
+  await navigateOnPurpose(() => (how === 'replace' ? router.replace(LIST) : router.push(LIST)))
   if (router.currentRoute.value.name !== 'settings-smart-inboxes') {
     return
   }
@@ -260,6 +304,7 @@ const submit = handleSubmit(
   async (current) => {
     saving.value = true
     failure.value = null
+    leaveAsked = null
     try {
       let target = id.value
       if (isNew.value) {
@@ -272,6 +317,13 @@ const submit = handleSubmit(
       }
       // Saved: the form holds what the server has, so another device's change is followed again.
       resetForm({ values: current })
+      // The user asked to go elsewhere meanwhile: that wins over the way back to the list. When it does not get there
+      // (another guard stopped it), the page still leaves this form.
+      const asked = leaveAsked
+      leaveAsked = null
+      if (asked !== null && (await navigateOnPurpose(() => router.push(asked))) === undefined) {
+        return
+      }
       await leave(target)
     } catch (e) {
       // What the server refused shows on its field; anything else is the one red row.
@@ -282,11 +334,44 @@ const submit = handleSubmit(
         failure.value = failureText('Your changes were not saved.', 'save again', e)
       }
     } finally {
+      // After a failure a leave asked meanwhile is answered by the question about the changes that are left.
+      leaveAsked = null
       saving.value = false
     }
   },
   () => void focusFirstInvalid(),
 )
+
+/**
+ * A sender list while a save runs: it takes no input, so nothing in it changes. Typing, a paste or a drop, Enter, a
+ * comma, Backspace and a chip's Remove do nothing, and leaving the field keeps what was typed there without adding it,
+ * so it can still be added once the save is over. Moving through the list (Tab, the arrow keys) and copying still work.
+ */
+function holdWhileSaving(event: Event): void {
+  if (!saving.value) {
+    return
+  }
+  if (event instanceof KeyboardEvent && !(event.key === 'Enter' || event.key === 'Backspace' || event.key === 'Delete' || (event.key.length === 1 && !event.metaKey && !event.ctrlKey))) {
+    return
+  }
+  if (event.type === 'click' && !(event.target instanceof Element && event.target.closest('button') !== null)) {
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+}
+
+/** The verdict picked in the group; while a save runs the group shows the verdict of the form again. */
+function pickVerdict(option: Verdict, event: Event): void {
+  if (saving.value) {
+    const group = (event.target as HTMLInputElement).closest('.segments')
+    for (const radio of group?.querySelectorAll<HTMLInputElement>('input[type="radio"]') ?? []) {
+      radio.checked = radio.value === verdict.value
+    }
+    return
+  }
+  verdict.value = option
+}
 
 function save(): void {
   if (canSave.value) {
@@ -313,10 +398,10 @@ async function keepSmartInbox(): Promise<void> {
 }
 
 async function remove(): Promise<void> {
-  if (saving.value) {
+  if (saving.value || deleting.value) {
     return
   }
-  saving.value = true
+  deleting.value = true
   failure.value = null
   removing = true
   try {
@@ -327,7 +412,7 @@ async function remove(): Promise<void> {
     // The question stays, with focus on its Delete button, so it can be tried again or kept.
     failure.value = failureText('The smart inbox was not deleted.', 'try again', e)
   } finally {
-    saving.value = false
+    deleting.value = false
   }
 }
 
@@ -387,12 +472,15 @@ function saveShortcut(event: KeyboardEvent): void {
         </p>
         <p id="delete-text">Its mail is sorted again into the other smart inboxes, on every device.</p>
         <div class="confirm-actions">
-          <button type="button" class="button button-danger" :aria-disabled="saving ? 'true' : undefined" :aria-busy="saving ? 'true' : undefined" @click="remove">
+          <button type="button" class="button button-danger" :aria-disabled="saving || deleting ? 'true' : undefined" :aria-busy="deleting ? 'true' : undefined" @click="remove">
             Delete smart inbox
           </button>
           <button ref="keepButton" type="button" class="button button-quiet" @click="keepSmartInbox">Keep it</button>
         </div>
       </div>
+
+      <!-- Why the form does not change while a save runs: read with each of its controls. -->
+      <span :id="SAVING_ID" hidden>Your changes are being saved.</span>
 
       <div class="card padded">
         <div class="field">
@@ -404,8 +492,9 @@ function saveShortcut(event: KeyboardEvent): void {
             dir="auto"
             :maxlength="SMART_INBOX_NAME_MAX"
             autocomplete="off"
+            :readonly="saving"
             :aria-invalid="errors.name ? 'true' : undefined"
-            :aria-describedby="errors.name ? 'smart-inbox-name-error' : undefined"
+            :aria-describedby="describedWhileSaving(errors.name ? 'smart-inbox-name-error' : null)"
           />
           <span v-if="errors.name" id="smart-inbox-name-error" class="error">{{ errors.name }}</span>
         </div>
@@ -419,8 +508,9 @@ function saveShortcut(event: KeyboardEvent): void {
             dir="auto"
             rows="3"
             :maxlength="SMART_INBOX_INSTRUCTIONS_MAX"
+            :readonly="saving"
             :aria-invalid="errors.instructions ? 'true' : undefined"
-            :aria-describedby="errors.instructions ? 'smart-inbox-instructions-error' : 'smart-inbox-instructions-help'"
+            :aria-describedby="describedWhileSaving(errors.instructions ? 'smart-inbox-instructions-error' : 'smart-inbox-instructions-help')"
           />
           <span v-if="errors.instructions" id="smart-inbox-instructions-error" class="error">{{ errors.instructions }}</span>
           <span v-else id="smart-inbox-instructions-help" class="line">Describe in plain words what belongs here. Tresso sorts mail by it.</span>
@@ -430,23 +520,47 @@ function saveShortcut(event: KeyboardEvent): void {
       <div class="card padded lists">
         <div class="field">
           <FieldLabel name="includeSenders" tag="label" for="include-senders">Always include</FieldLabel>
-          <SenderListField
-            id="include-senders"
-            v-model="includeSenders"
-            :described-by="listError('includeSenders') ? 'include-error' : 'include-help'"
-            :invalid="listError('includeSenders') !== null"
-          />
+          <div
+            class="senders-lock"
+            role="group"
+            :aria-disabled="saving ? 'true' : undefined"
+            @keydown.capture="holdWhileSaving"
+            @beforeinput.capture="holdWhileSaving"
+            @paste.capture="holdWhileSaving"
+            @drop.capture="holdWhileSaving"
+            @click.capture="holdWhileSaving"
+            @blur.capture="holdWhileSaving"
+          >
+            <SenderListField
+              id="include-senders"
+              v-model="includeSenders"
+              :described-by="describedWhileSaving(listError('includeSenders') ? 'include-error' : 'include-help')"
+              :invalid="listError('includeSenders') !== null"
+            />
+          </div>
           <span v-if="listError('includeSenders')" id="include-error" class="error">{{ listError('includeSenders') }}</span>
           <span v-else id="include-help" class="line">Mail from these always lands here.</span>
         </div>
         <div class="field">
           <FieldLabel name="excludeSenders" tag="label" for="exclude-senders">Never include</FieldLabel>
-          <SenderListField
-            id="exclude-senders"
-            v-model="excludeSenders"
-            :described-by="listError('excludeSenders') ? 'exclude-error' : 'exclude-help'"
-            :invalid="listError('excludeSenders') !== null"
-          />
+          <div
+            class="senders-lock"
+            role="group"
+            :aria-disabled="saving ? 'true' : undefined"
+            @keydown.capture="holdWhileSaving"
+            @beforeinput.capture="holdWhileSaving"
+            @paste.capture="holdWhileSaving"
+            @drop.capture="holdWhileSaving"
+            @click.capture="holdWhileSaving"
+            @blur.capture="holdWhileSaving"
+          >
+            <SenderListField
+              id="exclude-senders"
+              v-model="excludeSenders"
+              :described-by="describedWhileSaving(listError('excludeSenders') ? 'exclude-error' : 'exclude-help')"
+              :invalid="listError('excludeSenders') !== null"
+            />
+          </div>
           <span v-if="listError('excludeSenders')" id="exclude-error" class="error">{{ listError('excludeSenders') }}</span>
           <span v-else id="exclude-help" class="line">Wins over everything else, the include list too.</span>
         </div>
@@ -455,9 +569,18 @@ function saveShortcut(event: KeyboardEvent): void {
       <div class="card">
         <fieldset class="verdict" aria-describedby="verdict-help">
           <FieldLabel name="verdict" tag="legend">Verdict for matching mail</FieldLabel>
-          <div class="segments">
+          <div class="segments" :class="{ locked: saving }">
             <label v-for="option in VERDICTS" :key="option" class="segment" :class="{ on: verdict === option }">
-              <input v-model="verdict" type="radio" name="verdict" :value="option" class="visually-hidden" />
+              <input
+                type="radio"
+                name="verdict"
+                :value="option"
+                :checked="verdict === option"
+                class="visually-hidden"
+                :aria-disabled="saving ? 'true' : undefined"
+                :aria-describedby="describedWhileSaving()"
+                @change="pickVerdict(option, $event)"
+              />
               <AppIcon :name="option" :size="15" /> {{ verdictLabel(option) }}
             </label>
           </div>
@@ -476,9 +599,8 @@ function saveShortcut(event: KeyboardEvent): void {
                 id="auto-create-todo"
                 v-model="autoCreateTodo"
                 labelledby="auto-create-todo-title"
-                :describedby="errors.autoCreateTodo ? 'auto-create-todo-help auto-create-todo-error' : 'auto-create-todo-help'"
-                :locked="verdict !== 'do'"
-                :class="{ dimmed: verdict !== 'do' }"
+                :describedby="describedWhileSaving('auto-create-todo-help', errors.autoCreateTodo ? 'auto-create-todo-error' : null)"
+                :locked="verdict !== 'do' || saving"
               />
             </template>
             <span v-if="errors.autoCreateTodo" id="auto-create-todo-error" class="error">{{ errors.autoCreateTodo }}</span>
@@ -493,7 +615,7 @@ function saveShortcut(event: KeyboardEvent): void {
               </span>
             </template>
             <template #action>
-              <ToggleSwitch id="batch-delivery" v-model="batchDelivery" labelledby="batch-delivery-title" describedby="batch-delivery-help" />
+              <ToggleSwitch id="batch-delivery" v-model="batchDelivery" labelledby="batch-delivery-title" :describedby="describedWhileSaving('batch-delivery-help')" :locked="saving" />
             </template>
           </ListRow>
         </div>
@@ -620,6 +742,17 @@ textarea {
 textarea[aria-invalid='true'] {
   border-color: var(--danger);
 }
+/* Locked while a save runs, dimmed as every control that is unavailable (Save, the settings pages' fields). */
+.field input[readonly],
+textarea[readonly],
+.senders-lock[aria-disabled='true'],
+.segments.locked {
+  opacity: 0.4;
+  cursor: default;
+}
+.segments.locked .segment {
+  cursor: default;
+}
 /* A fieldset lays its legend out of the flow of a flex box, so this one stacks as blocks with margins. */
 .verdict {
   min-width: 0;
@@ -687,10 +820,6 @@ textarea[aria-invalid='true'] {
 .link:hover {
   text-decoration: underline;
 }
-/* The switch of a row that cannot change now reads as off; the row's line says why, in full contrast. */
-.dimmed {
-  opacity: 0.5;
-}
 .confirm {
   padding: 14px;
   border: 1px solid var(--danger);
@@ -711,7 +840,7 @@ textarea[aria-invalid='true'] {
 }
 /* Delete stays focusable while it works, so focus is not lost; it does nothing until the answer is in. */
 .confirm .button[aria-disabled='true'] {
-  opacity: 0.55;
+  opacity: 0.4;
   cursor: default;
 }
 </style>

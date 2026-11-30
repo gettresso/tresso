@@ -32,6 +32,8 @@ describe('SettingsSignaturesView', () => {
   let afterSync: () => void
   /** Set to make the next write fail without an answer, as fetch does when the connection is gone. */
   let offline: boolean
+  /** While set, every request waits for it before it answers (a save that is on its way). */
+  let held: Promise<void> | null
   let wrapper: VueWrapper | null = null
   let router: Router
 
@@ -41,6 +43,7 @@ describe('SettingsSignaturesView', () => {
     requests.length = 0
     afterSync = () => {}
     offline = false
+    held = null
     mail = useMailStore()
     mail.ready = true
     mail.signatures = [signature('sig-support', 'Support', '<p>Support team</p>'), signature('sig-work', 'Work', '<p>Kim</p>')]
@@ -61,6 +64,9 @@ describe('SettingsSignaturesView', () => {
         const method = init?.method ?? 'GET'
         const body = init?.body ? (JSON.parse(String(init.body)) as Partial<Signature>) : undefined
         requests.push({ method, path: url.pathname, body })
+        if (held !== null) {
+          await held
+        }
         if (offline) {
           throw new TypeError('Failed to fetch')
         }
@@ -708,6 +714,107 @@ describe('SettingsSignaturesView', () => {
 
       expect(question(w).exists()).toBe(true)
       expect(textarea(w).value).toBe('<p>Draft</p>')
+    })
+
+    describe('while a save is on its way', () => {
+      /** Holds the requests from now on; the returned function lets them answer. */
+      function holdRequests(): () => void {
+        let release!: () => void
+        held = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        return () => {
+          held = null
+          release()
+        }
+      }
+
+      /** Saves a changed HTML of Support and holds the save; the synced copy brings the saved HTML once it is done. */
+      async function startHeldSave(w: VueWrapper): Promise<() => void> {
+        await w.get('textarea').setValue('<p>Support desk</p>')
+        afterSync = () => {
+          mail.signatures = [signature('sig-support', 'Support', '<p>Support desk</p>'), mail.signatures[1]!]
+        }
+        const release = holdRequests()
+        await w.get('form').trigger('submit')
+        await settle()
+        return release
+      }
+
+      it('locks the name, the HTML and the default accounts, says why, and an edit tried meanwhile changes nothing', async () => {
+        const w = await mountView()
+        const release = await startHeldSave(w)
+
+        expect(w.get('#signature-saving').text()).toBe('Your changes are being saved.')
+        expect(w.get('#signature-saving').attributes('hidden')).toBeDefined()
+        expect(nameInput(w).readOnly).toBe(true)
+        expect(w.get('input:not([type])').attributes('aria-describedby')).toBe('signature-saving')
+        expect(textarea(w).readOnly).toBe(true)
+        expect(w.get('textarea').attributes('aria-describedby')).toBe('signature-saving')
+        const boxes = w.findAll('.check input')
+        expect(boxes.map((box) => box.attributes('aria-disabled'))).toEqual(['true', 'true', 'true'])
+        expect(boxes.map((box) => box.attributes('aria-describedby'))).toEqual(['signature-saving', 'signature-saving', 'signature-saving'])
+        expect(boxes.map((box) => box.attributes('disabled'))).toEqual([undefined, undefined, undefined])
+
+        // Support is the default for the second account only: tick the third, untick the second.
+        await boxes[2]!.setValue(true)
+        await boxes[1]!.trigger('click')
+        await settle()
+        expect(boxes.map((box) => (box.element as HTMLInputElement).checked)).toEqual([false, true, false])
+
+        release()
+        await settle()
+
+        expect(requests.filter((r) => r.method !== 'GET')).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-support', body: { html: '<p>Support desk</p>' } }])
+        expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+        expect(textarea(w).value).toBe('<p>Support desk</p>')
+        expect(textarea(w).readOnly).toBe(false)
+        expect(nameInput(w).readOnly).toBe(false)
+        expect(w.get('textarea').attributes('aria-describedby')).toBeUndefined()
+        expect(w.findAll('.check input').map((box) => box.attributes('aria-disabled'))).toEqual([undefined, undefined, undefined])
+        expect(w.findAll('.check input').map((box) => (box.element as HTMLInputElement).checked)).toEqual([false, true, false])
+        expect(w.find('#signature-saving').exists()).toBe(true)
+        expect(button(w, 'Save signature').attributes('aria-disabled')).toBe('true')
+      })
+
+      it('lets a leave asked for meanwhile wait for the save, and go without a question once it saved', async () => {
+        const w = await mountView()
+        const release = await startHeldSave(w)
+
+        const left = router.push('/inbox')
+        await settle()
+        expect(question(w).exists()).toBe(false)
+        expect(router.currentRoute.value.path).toBe('/settings/signatures')
+
+        release()
+        await left
+        await settle()
+
+        expect(router.currentRoute.value.path).toBe('/inbox')
+        expect(w.text()).toBe('Inbox')
+        expect(requests.filter((r) => r.method !== 'GET')).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-support', body: { html: '<p>Support desk</p>' } }])
+      })
+
+      it('asks about the changes once the save the leave waited for failed, and keeps them on Keep editing', async () => {
+        const w = await mountView()
+        const release = await startHeldSave(w)
+
+        const stayed = router.push('/inbox')
+        await settle()
+        expect(question(w).exists()).toBe(false)
+
+        offline = true
+        release()
+        await settle()
+
+        expect(title(w)).toBe('Discard your changes to Support?')
+        expect(w.get('.attention').text()).toBe('The signature was not saved. Check your connection and save again.')
+        expect(textarea(w).readOnly).toBe(false)
+        await answer(w, 'Keep editing')
+        await stayed
+        expect(router.currentRoute.value.path).toBe('/settings/signatures')
+        expect(textarea(w).value).toBe('<p>Support desk</p>')
+      })
     })
   })
 })

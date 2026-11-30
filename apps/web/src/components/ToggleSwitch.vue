@@ -11,7 +11,9 @@ import { watch } from 'vue'
  *
  * `disabled` makes it a disabled button: it leaves the tab order, reads as dimmed and does nothing. `locked` keeps it in
  * the tab order and readable but refuses the change (aria-disabled), for a switch whose row explains why it cannot move,
- * as on the Assistants page and the switched-off brief. Other attributes (an id, aria-invalid) land on the button.
+ * as on the Assistants page and the switched-off brief; pass the id of that reason in `describedby`. Both look the same,
+ * dimmed as every control that is unavailable, so a locked switch does not look as if it would move. Other attributes
+ * (an id, aria-invalid) land on the button.
  */
 type Naming = { label: string; labelledby?: undefined } | { label?: undefined; labelledby: string }
 
@@ -88,11 +90,10 @@ function toggle(): void {
 .toggle-switch[aria-checked='true'] {
   background: var(--ink);
 }
-.toggle-switch:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
+/* Unavailable, disabled or locked: dimmed to the value of every unavailable control (the boards' 0.4 for Save). */
+.toggle-switch:disabled,
 .toggle-switch[aria-disabled='true'] {
+  opacity: 0.4;
   cursor: default;
 }
 .knob {
