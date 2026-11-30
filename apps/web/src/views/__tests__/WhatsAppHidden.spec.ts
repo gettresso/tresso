@@ -37,7 +37,7 @@ describe('WhatsApp while it is not turned on', () => {
 
     const on = mount(ConnectPicker, { props: { address: null, signInProviders: ['google', 'microsoft'], whatsapp: true } })
     const row = on.findAll('button.choice').find((button) => button.text().includes('WhatsApp'))!
-    expect(row.text()).toBe('WhatsAppChats next to your mail, in Tresso for Mac. Desktop app only.')
+    expect(row.text()).toBe('WhatsAppChats next to your mail, in Tresso for Mac.')
     // The real WhatsApp mark, not letters.
     expect(row.get('.provider-mark').classes()).toContain('whatsapp')
     await row.trigger('click')

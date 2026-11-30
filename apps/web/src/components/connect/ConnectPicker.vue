@@ -25,8 +25,15 @@ function available(choice: ProviderChoice): boolean {
   return oauth === null || props.signInProviders.includes(oauth)
 }
 
-/** The operator did not set up signing in with Google or Microsoft (or the list could not be loaded). */
-const someUnavailable = computed(() => PICKER_ORDER.some((choice) => !available(choice)))
+/**
+ * The companies whose sign-in this server does not offer (the operator did not set it up, or the list could not be
+ * loaded), each once and in the list's order: Google, Microsoft.
+ */
+const unavailableCompanies = computed(() => [...new Set(PICKER_ORDER.filter((choice) => !available(choice)).map((choice) => PROVIDERS[choice].company))])
+/** Names exactly the companies that are missing. */
+const limitedReason = computed(() =>
+  unavailableCompanies.value.length === 0 ? '' : `Sign-in with ${unavailableCompanies.value.join(' or ')} is not available right now. You can still connect with a password.`,
+)
 
 function pick(choice: ProviderChoice): void {
   if (!available(choice)) return
@@ -70,7 +77,7 @@ function pick(choice: ProviderChoice): void {
       </button>
     </li>
   </ul>
-  <p v-if="someUnavailable" :id="LIMITED_ID" class="cf-info">Signing in with Google or Microsoft is not available right now. You can still connect with a password.</p>
+  <p v-if="limitedReason" :id="LIMITED_ID" class="cf-info">{{ limitedReason }}</p>
   <div class="cf-footer">
     <button type="button" class="button button-quiet" @click="emit('otherAddress')">Use another email address</button>
   </div>

@@ -47,14 +47,14 @@ export const PROVIDERS: Record<ProviderChoice, ProviderDescription> = {
   icloud: described('icloud', 'i', 'iCloud, me.com and mac.com', 'app-password'),
   yahoo: described('yahoo', 'Y', 'Yahoo Mail', 'app-password'),
   exchange: { id: 'exchange', name: 'Exchange', company: 'your company', mark: 'E', note: "Your company's own mail server", kind: 'manual' },
-  manual: { id: 'manual', name: 'Set up manually', company: 'your provider', mark: '@', note: 'Any provider with IMAP and SMTP', kind: 'manual' },
+  manual: { id: 'manual', name: 'Set up manually', company: 'your provider', mark: '@', note: 'Any other mail server', kind: 'manual' },
 }
 
 /**
  * WhatsApp in the provider list (the AddAccount board): not a mail provider, so not in PROVIDERS. Only the desktop app
  * on macOS shows it, and only once WhatsApp was turned on there (stores/whatsappRelay.ts).
  */
-export const WHATSAPP_CARD = { name: 'WhatsApp', note: 'Chats next to your mail, in Tresso for Mac. Desktop app only.' } as const
+export const WHATSAPP_CARD = { name: 'WhatsApp', note: 'Chats next to your mail, in Tresso for Mac.' } as const
 
 export const PICKER_ORDER: ProviderChoice[] = ['google', 'outlook', 'm365', 'icloud', 'yahoo', 'exchange', 'manual']
 
