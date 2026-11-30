@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import { batchTimeLabel, type BatchSchedule, type SyncedMailAccount } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
 import SettingsBatchesView from '../SettingsBatchesView.vue'
@@ -25,7 +27,10 @@ describe('SettingsBatchesView', () => {
   /** How the next PUT fails: refused by the server, or never reaching it. */
   let failSave: 'refuse' | 'network' | null
   let failLoad: boolean
+  /** A load that waits until the test lets it answer. */
+  let holdLoad: Promise<void> | null
   let wrapper: VueWrapper | null = null
+  let router: Router
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
@@ -33,6 +38,7 @@ describe('SettingsBatchesView', () => {
     writes.length = 0
     failSave = null
     failLoad = false
+    holdLoad = null
     schedule = { times: ['09:00', '16:00'], timeZone: SAVED_ZONE, configured: true, nextBatchAt: FIRST_NEXT }
     vi.stubGlobal(
       'fetch',
@@ -42,6 +48,7 @@ describe('SettingsBatchesView', () => {
           return new Response('{}', { status: 404 })
         }
         if ((init?.method ?? 'GET') === 'GET') {
+          await holdLoad
           return failLoad ? new Response(JSON.stringify({ detail: 'Something broke.' }), { status: 500 }) : new Response(JSON.stringify(schedule))
         }
         const body = JSON.parse(String(init?.body)) as { times: string[]; timeZone: string }
@@ -64,8 +71,17 @@ describe('SettingsBatchesView', () => {
     sessionStorage.clear()
   })
 
+  /** The page at its own address, so leaving it goes through the router. */
   async function mountView() {
-    wrapper = mount(SettingsBatchesView, { attachTo: document.body })
+    router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/settings/batches', component: SettingsBatchesView },
+        { path: '/elsewhere', component: { render: () => h('p', 'Elsewhere') } },
+      ],
+    })
+    await router.push('/settings/batches')
+    wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
     await settle()
     return wrapper
   }
@@ -88,6 +104,17 @@ describe('SettingsBatchesView', () => {
   async function clickSave(view: View): Promise<void> {
     await saveButton(view).trigger('click')
     await settle()
+  }
+
+  function button(view: View, text: string) {
+    return view.findAll('button').find((candidate) => candidate.text() === text)!
+  }
+
+  /** Starts leaving the page and lets it ask; `done` is the navigation, which waits for the answer. */
+  async function leave(): Promise<{ done: Promise<unknown> }> {
+    const done = router.push('/elsewhere')
+    await settle()
+    return { done }
   }
 
   function mailAccount(id: string, displayName: string, provider: string): SyncedMailAccount {
@@ -276,5 +303,115 @@ describe('SettingsBatchesView', () => {
 
     expect(view.text()).not.toContain('could not be loaded')
     expect(document.activeElement).toBe(timeInputs(view)[0]!.element)
+  })
+  describe('leaving the page', () => {
+    it('asks while a time is changed, and Keep editing stays with the change', async () => {
+      const view = await mountView()
+      await timeInputs(view)[1]!.setValue('17:00')
+      await settle()
+
+      const leaving = (await leave()).done
+
+      const asked = view.get('[role="alertdialog"]')
+      expect(asked.text()).toContain('Discard your changes?')
+      expect(asked.text()).toContain('They were not saved.')
+      expect(document.activeElement).toBe(button(view, 'Keep editing').element)
+
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/settings/batches')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(timeInputs(view).map((input) => input.element.value)).toEqual(['09:00', '17:00'])
+      expect(saveButton(view).attributes('aria-disabled')).toBeUndefined()
+    })
+
+    it('leaves on Discard changes', async () => {
+      const view = await mountView()
+      await view.get('button[aria-label="Remove batch time 2"]').trigger('click')
+      await settle()
+
+      const leaving = (await leave()).done
+      await button(view, 'Discard changes').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.text()).toContain('Elsewhere')
+      expect(writes).toEqual([])
+    })
+
+    it('leaves without asking when nothing changed', async () => {
+      const view = await mountView()
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+    })
+
+    it('leaves without asking after a save', async () => {
+      const view = await mountView()
+      await timeInputs(view)[1]!.setValue('17:00')
+      await clickSave(view)
+      expect(view.text()).toContain('Saved. Next batch at')
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
+    it('does not ask on a first visit where only the device\'s time zone waits to be saved', async () => {
+      schedule = { ...schedule, configured: false }
+      const view = await mountView()
+      expect(saveButton(view).attributes('aria-disabled')).toBeUndefined()
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(writes).toEqual([])
+    })
+
+    it('asks on a first visit once the user changed something', async () => {
+      schedule = { ...schedule, configured: false }
+      const view = await mountView()
+      await timeInputs(view)[0]!.setValue('08:00')
+      await settle()
+
+      const leaving = (await leave()).done
+
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/batches')
+    })
+  })
+
+  it('keeps Try again busy while it reads, ignores a second press, and says when it failed again', async () => {
+    failLoad = true
+    const view = await mountView()
+    let answer!: () => void
+    holdLoad = new Promise((resolve) => {
+      answer = resolve
+    })
+
+    button(view, 'Try again').element.focus()
+    await button(view, 'Try again').trigger('click')
+    await settle()
+
+    expect(button(view, 'Try again').attributes('aria-busy')).toBe('true')
+    expect(button(view, 'Try again').attributes('aria-disabled')).toBe('true')
+    const reads = vi.mocked(fetch).mock.calls.length
+    await button(view, 'Try again').trigger('click')
+    await settle()
+    expect(vi.mocked(fetch).mock.calls.length).toBe(reads)
+
+    answer()
+    await settle()
+
+    expect(button(view, 'Try again').attributes('aria-busy')).toBeUndefined()
+    expect(view.get('.attention').text()).toContain('Your batch times still could not be loaded.')
+    expect(document.activeElement).toBe(button(view, 'Try again').element)
   })
 })

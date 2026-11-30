@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import type { DailyBriefSettings } from '@tresso/core'
 import ListRow from '@/components/ListRow.vue'
 import { useBriefStore } from '@/stores/brief'
@@ -31,6 +33,7 @@ describe('SettingsBriefView', () => {
   let holdGet: ((response: Response) => void) | null
   let holdPut: ((response: Response) => void) | null
   let wrapper: VueWrapper | null = null
+  let router: Router
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
@@ -83,10 +86,32 @@ describe('SettingsBriefView', () => {
     sessionStorage.clear()
   })
 
+  /** The page at its own address, so leaving it goes through the router. */
   async function mountView() {
-    wrapper = mount(SettingsBriefView, { attachTo: document.body })
+    router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/settings/brief', component: SettingsBriefView },
+        { path: '/elsewhere', component: { render: () => h('p', 'Elsewhere') } },
+      ],
+    })
+    await router.push('/settings/brief')
+    wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
     await settle()
     return wrapper
+  }
+
+  type View = Awaited<ReturnType<typeof mountView>>
+
+  function button(view: View, text: string) {
+    return view.findAll('button').find((candidate) => candidate.text() === text)!
+  }
+
+  /** Starts leaving the page and lets it ask; `done` is the navigation, which waits for the answer. */
+  async function leave(): Promise<{ done: Promise<unknown> }> {
+    const done = router.push('/elsewhere')
+    await settle()
+    return { done }
   }
 
   const puts = () => requests.filter((request) => request.method === 'PUT')
@@ -311,16 +336,19 @@ describe('SettingsBriefView', () => {
 
     // Busy while it reads; a second press meanwhile does not read again, and a second failure is said in other words.
     holdGet = () => undefined
+    view.get<HTMLButtonElement>('.attention button').element.focus()
     await view.get('.attention button').trigger('click')
     await settle()
-    expect(view.get('[aria-busy="true"]').find('.attention').exists()).toBe(true)
+    expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
+    expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
     await view.get('.attention button').trigger('click')
     await settle()
     expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
     holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
     await settle()
     expect(view.get('.attention').text()).toContain('Your daily brief settings still could not be loaded.')
-    expect(view.find('[aria-busy="true"]').exists()).toBe(false)
+    expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
+    expect(document.activeElement).toBe(view.get('.attention button').element)
 
     failGet = false
     holdGet = null
@@ -329,5 +357,72 @@ describe('SettingsBriefView', () => {
 
     expect(view.find('.attention').exists()).toBe(false)
     expect(document.activeElement).toBe(view.get('#brief-enabled').element)
+  })
+  describe('leaving the page', () => {
+    it('asks while a switch is changed, and Keep editing stays with the change', async () => {
+      const view = await mountView()
+      await view.get('#brief-channel-phone').trigger('click')
+
+      const leaving = (await leave()).done
+
+      const asked = view.get('[role="alertdialog"]')
+      expect(asked.text()).toContain('Discard your changes?')
+      expect(asked.text()).toContain('They were not saved.')
+      expect(document.activeElement).toBe(button(view, 'Keep editing').element)
+
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/settings/brief')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(view.get('#brief-channel-phone').attributes('aria-checked')).toBe('true')
+      expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBeUndefined()
+    })
+
+    it('leaves on Discard changes', async () => {
+      const view = await mountView()
+      await view.get('#brief-time').setValue('09:30')
+      await settle()
+
+      const leaving = (await leave()).done
+      await button(view, 'Discard changes').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.text()).toContain('Elsewhere')
+      expect(puts()).toEqual([])
+    })
+
+    it('leaves without asking when nothing changed', async () => {
+      const view = await mountView()
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+    })
+
+    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+      const view = await mountView()
+      await view.get('#brief-channel-phone').trigger('click')
+      holdPut = () => undefined
+      await view.get('form').trigger('submit')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(view, 'Keep editing').trigger('click')
+      await leaving
+
+      holdPut(new Response(JSON.stringify({ ...stored, channels: ['phone'] })))
+      await settle()
+      expect(view.get('.result').text()).toMatch(/^Saved\./)
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
   })
 })

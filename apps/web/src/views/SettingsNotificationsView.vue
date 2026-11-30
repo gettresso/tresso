@@ -10,9 +10,11 @@ import { currentSubscription, disableWebPush, enableWebPush, webPushSupported } 
 import { useAuthStore } from '@/stores/auth'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 type Channel = { value: NotificationChannel; icon: 'phone' | 'monitor' | 'mail'; label: () => string; hint: string }
 
@@ -69,6 +71,11 @@ const changed = computed(() => {
   )
 })
 const canSave = computed(() => changed.value && !saving.value)
+/**
+ * Leaving asks while the switches differ from what is saved, also while a save is on its way. The browser's row acts
+ * at once, so it never holds a change.
+ */
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: changed })
 
 function applySaved(settings: NotificationSettings): void {
   const next = mailNotificationValues(settings)
@@ -175,12 +182,11 @@ const retrying = ref(false)
 const failedRetries = ref(0)
 
 /**
- * Reads the settings again from the attention row, which stays while it reads (busy, a second press ignored, its button
- * keeps the focus). A read that fails again says so in the row; once the settings are read the row goes, and the focus
+ * Reads the settings again from the attention row, which stays while it reads (busy: AttentionRow ignores a second
+ * press, and its button keeps the focus). A read that fails again says so in the row; once the settings are read the row goes, and the focus
  * moves to the first switch, not to the page.
  */
 async function retry(): Promise<void> {
-  if (retrying.value) return
   retrying.value = true
   try {
     await loadSettings()
@@ -236,9 +242,11 @@ onMounted(async () => {
       </button>
     </header>
 
+    <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
+
     <p v-if="loading" class="state" role="status"><LogoLoader /> Loading your settings…</p>
     <template v-else>
-      <AttentionRow v-if="loadFailed" tone="danger" :text="loadFailedText" action="Try again" :aria-busy="retrying ? 'true' : undefined" @act="retry" />
+      <AttentionRow v-if="loadFailed" tone="danger" :text="loadFailedText" action="Try again" :busy="retrying" @act="retry" />
       <AttentionRow v-if="saveError" tone="danger" :text="saveError" />
 
       <template v-if="saved">

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import { ApiError } from '@/api/errors'
 import { useAuthStore } from '@/stores/auth'
 import SettingsNotificationsView from '../SettingsNotificationsView.vue'
@@ -59,6 +61,34 @@ describe('SettingsNotificationsView', () => {
   let getGate: Promise<void> | null
   /** While set, a PATCH waits for it: the save is in flight. */
   let patchGate: Promise<void> | null
+  let router: Router
+  let mounted: VueWrapper[] = []
+
+  /** The page at its own address, so leaving it goes through the router; `attach` puts it in the document for focus. */
+  async function mountPage(attach = false): Promise<VueWrapper> {
+    router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/settings/notifications', component: SettingsNotificationsView },
+        { path: '/elsewhere', component: { render: () => h('p', 'Elsewhere') } },
+      ],
+    })
+    await router.push('/settings/notifications')
+    const wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: attach ? document.body : undefined })
+    mounted.push(wrapper)
+    return wrapper
+  }
+
+  /** Starts leaving the page and lets it ask; `done` is the navigation, which waits for the answer. */
+  async function leave(): Promise<{ done: Promise<unknown> }> {
+    const done = router.push('/elsewhere')
+    await settle()
+    return { done }
+  }
+
+  function button(wrapper: VueWrapper, text: string) {
+    return wrapper.findAll('button').find((candidate) => candidate.text() === text)!
+  }
 
   beforeEach(() => {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
@@ -102,13 +132,15 @@ describe('SettingsNotificationsView', () => {
   })
 
   afterEach(() => {
+    for (const wrapper of mounted) wrapper.unmount()
+    mounted = []
     vi.unstubAllGlobals()
     sessionStorage.clear()
     document.body.innerHTML = ''
   })
 
   it('shows the loading state until the settings arrive', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     expect(wrapper.get('.state[role="status"]').text()).toContain('Loading your settings')
     expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
     await settle()
@@ -116,7 +148,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('shows the default channels for mail as switches and saves the user’s choice for mail only', async () => {
-    const wrapper = mount(SettingsNotificationsView, { attachTo: document.body })
+    const wrapper = await mountPage(true)
     await settle()
 
     expect(wrapper.get('h2').text()).toBe('Notifications')
@@ -143,11 +175,10 @@ describe('SettingsNotificationsView', () => {
     expect(save.attributes('aria-disabled')).toBe('true')
     expect(save.attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(save.element)
-    wrapper.unmount()
   })
 
   it('keeps Save waiting until something differs from what is saved, and a press then does nothing', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     const save = saveButton(wrapper)
@@ -166,7 +197,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('says so when no channel is left', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     await switchFor(wrapper, 'Phone').trigger('click')
@@ -178,7 +209,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('turns message content off in notifications and keeps the privacy note', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     const previews = switchFor(wrapper, 'Show message content')
@@ -195,7 +226,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('saves holding notifications in meetings', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     await switchFor(wrapper, 'Hold notifications while I am in a meeting').trigger('click')
@@ -206,7 +237,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('locks the switches and Save while a save is in flight', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     await switchFor(wrapper, 'Email').trigger('click')
@@ -239,7 +270,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('gives the server’s reason when it refused the save with one', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     refusePatch = new Response(JSON.stringify({ detail: 'Email notifications need a confirmed notification address.' }), { status: 422 })
@@ -253,7 +284,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('says the plain sentence when the server refused the save without a reason', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     refusePatch = new Response('', { status: 500 })
@@ -267,7 +298,7 @@ describe('SettingsNotificationsView', () => {
   })
 
   it('says a failed save plainly and keeps the unsaved choice ready to save again', async () => {
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     failPatch = true
@@ -291,7 +322,7 @@ describe('SettingsNotificationsView', () => {
 
   it('shows no switches when the settings could not be read, and reads them again on Try again', async () => {
     failGet = true
-    const wrapper = mount(SettingsNotificationsView, { attachTo: document.body })
+    const wrapper = await mountPage(true)
     await settle()
 
     const row = wrapper.get('.attention')
@@ -304,8 +335,10 @@ describe('SettingsNotificationsView', () => {
     const before = gets()
     let release: () => void = () => undefined
     getGate = new Promise<void>((resolve) => (release = resolve))
+    row.get<HTMLButtonElement>('button').element.focus()
     await row.get('button').trigger('click')
-    expect(wrapper.get('.attention').attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('.attention button').attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('.attention button').attributes('aria-disabled')).toBe('true')
     await wrapper.get('.attention button').trigger('click')
     getGate = null
     release()
@@ -313,8 +346,9 @@ describe('SettingsNotificationsView', () => {
     expect(gets()).toBe(before + 1)
 
     // A read that fails again keeps the row and its button, and the row says so.
-    expect(wrapper.get('.attention').attributes('aria-busy')).toBeUndefined()
+    expect(wrapper.get('.attention button').attributes('aria-busy')).toBeUndefined()
     expect(wrapper.get('.attention').text()).toContain('Your notification settings could still not be loaded. Check your connection and try again.')
+    expect(document.activeElement).toBe(wrapper.get('.attention button').element)
 
     failGet = false
     await wrapper.get('.attention button').trigger('click')
@@ -323,14 +357,13 @@ describe('SettingsNotificationsView', () => {
     const phone = switchFor(wrapper, 'Phone')
     expect(phone.attributes('aria-checked')).toBe('true')
     expect(document.activeElement).toBe(phone.element)
-    wrapper.unmount()
   })
 
   it('names the channel after this computer in the desktop app and has no browser card there', async () => {
     platform.desktop = true
     // The desktop app keeps its sign-in in the keychain, which a test has not: answer the read directly.
     vi.spyOn(useAuthStore(), 'api').mockResolvedValue(settings as never)
-    const wrapper = mount(SettingsNotificationsView)
+    const wrapper = await mountPage()
     await settle()
 
     expect(switchFor(wrapper, 'This computer and browsers').attributes('aria-checked')).toBe('true')
@@ -343,7 +376,7 @@ describe('SettingsNotificationsView', () => {
     })
 
     it('asks for permission only on Turn on, acts at once without Save, and turns off again', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
 
@@ -373,14 +406,14 @@ describe('SettingsNotificationsView', () => {
     it('shows it on when this browser already has permission and a subscription', async () => {
       vi.stubGlobal('Notification', { permission: 'granted' })
       vi.mocked(webPush.currentSubscription).mockResolvedValue({} as PushSubscription)
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
 
       expect(wrapper.get('[aria-label="This browser"]').get('button').text()).toBe('Turn off')
     })
 
     it('says so in one attention row when the browser blocks notifications', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
       vi.mocked(webPush.enableWebPush).mockImplementation(async () => {
@@ -399,7 +432,7 @@ describe('SettingsNotificationsView', () => {
     })
 
     it('shows what else went wrong while turning it on', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
       vi.mocked(webPush.enableWebPush).mockRejectedValue(new Error('This Tresso server does not send browser notifications (it has no Web Push key).'))
@@ -412,7 +445,7 @@ describe('SettingsNotificationsView', () => {
     })
 
     it('gives the server’s reason when registering this browser was refused with one', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
       vi.mocked(webPush.enableWebPush).mockRejectedValue(await ApiError.fromResponse('/api/v1/notification-devices', new Response(JSON.stringify({ detail: 'You have too many devices.' }), { status: 422 })))
@@ -425,7 +458,7 @@ describe('SettingsNotificationsView', () => {
     })
 
     it('says the plain sentence when this browser could not be set up for another reason', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
       vi.mocked(webPush.enableWebPush).mockRejectedValue(await ApiError.fromResponse('/api/v1/notification-devices', new Response('', { status: 503 })))
@@ -446,7 +479,7 @@ describe('SettingsNotificationsView', () => {
     })
 
     it('ignores a second press while it is busy', async () => {
-      const wrapper = mount(SettingsNotificationsView)
+      const wrapper = await mountPage()
       await settle()
       useAuthStore().me = { id: 'user-1' } as never
       let finish: () => void = () => undefined
@@ -460,6 +493,85 @@ describe('SettingsNotificationsView', () => {
       finish()
       await settle()
       expect(button.attributes('aria-disabled')).toBeUndefined()
+    })
+  })
+  describe('leaving the page', () => {
+    it('asks while a switch is changed, and Keep editing stays with the change', async () => {
+      const wrapper = await mountPage(true)
+      await settle()
+      await switchFor(wrapper, 'Email').trigger('click')
+
+      const leaving = (await leave()).done
+
+      const asked = wrapper.get('[role="alertdialog"]')
+      expect(asked.text()).toContain('Discard your changes?')
+      expect(asked.text()).toContain('They were not saved.')
+      expect(document.activeElement).toBe(button(wrapper, 'Keep editing').element)
+
+      await button(wrapper, 'Keep editing').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/settings/notifications')
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(switchFor(wrapper, 'Email').attributes('aria-checked')).toBe('true')
+      expect(saveButton(wrapper).attributes('aria-disabled')).toBeUndefined()
+    })
+
+    it('leaves on Discard changes', async () => {
+      const wrapper = await mountPage(true)
+      await settle()
+      await switchFor(wrapper, 'Show message content').trigger('click')
+
+      const leaving = (await leave()).done
+      await button(wrapper, 'Discard changes').trigger('click')
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(wrapper.text()).toContain('Elsewhere')
+      expect(requests.filter((request) => request.method === 'PATCH')).toEqual([])
+    })
+
+    it('leaves without asking when nothing changed, also after turning this browser on', async () => {
+      platform.push = true
+      const wrapper = await mountPage(true)
+      await settle()
+      useAuthStore().me = { id: 'user-1' } as never
+      vi.mocked(webPush.currentSubscription).mockResolvedValue({} as PushSubscription)
+      await button(wrapper, 'Turn on').trigger('click')
+      await settle()
+      expect(webPush.enableWebPush).toHaveBeenCalledOnce()
+      expect(button(wrapper, 'Turn off')).toBeDefined()
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+    })
+
+    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+      const wrapper = await mountPage(true)
+      await settle()
+      await switchFor(wrapper, 'Phone').trigger('click')
+      let release: () => void = () => undefined
+      patchGate = new Promise<void>((resolve) => (release = resolve))
+      await saveButton(wrapper).trigger('click')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(wrapper, 'Keep editing').trigger('click')
+      await leaving
+
+      patchGate = null
+      release()
+      await settle()
+      expect(wrapper.get('.result').text()).toBe('Saved.')
+
+      await (await leave()).done
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
     })
   })
 })

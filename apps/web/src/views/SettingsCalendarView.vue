@@ -9,9 +9,11 @@ import { calendarSettingsSchema, type CalendarSettingsValues } from '@/forms/cal
 import { useAuthStore } from '@/stores/auth'
 import { useMeetingAppsStore } from '@/stores/meetingApps'
 import AttentionRow from '@/components/AttentionRow.vue'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ListRow from '@/components/ListRow.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
 import ToggleSwitch from '@/components/ToggleSwitch.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 const PATH = '/api/v1/calendar/scheduling-preferences'
 
@@ -24,7 +26,7 @@ const meetingText = computed(() =>
 const loading = ref(true)
 /** The preferences could not be read: the rows stay away, so nothing can overwrite what is stored with a default. */
 const loadFailed = ref(false)
-/** Try again is reading the preferences; a press meanwhile does nothing. */
+/** Try again is reading the preferences; AttentionRow ignores a press meanwhile. */
 const retrying = ref(false)
 /** Try again failed as well: the row says so in other words, so the outcome is announced. */
 const retryFailed = ref(false)
@@ -42,6 +44,8 @@ const [planTodos] = defineField('planTodos')
 
 /** Save is on once the switch differs from what is stored, and off while a save is on its way. */
 const canSave = computed(() => !loading.value && !loadFailed.value && !saving.value && meta.value.dirty)
+/** Leaving asks while the form differs from what is stored, also while a save is on its way. */
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty })
 
 const savedText = computed(() => {
   if (savedPlan.value === null) return ''
@@ -78,11 +82,10 @@ onMounted(() => {
 })
 
 /**
- * Reads the preferences again; a press while it reads does nothing. Once they are there, focus goes to the switch, as
+ * Reads the preferences again; the row is busy meanwhile. Once they are there, focus goes to the switch, as
  * Try again is gone; when it fails again, the row says so in other words, which is announced.
  */
 async function retry(): Promise<void> {
-  if (retrying.value) return
   retrying.value = true
   try {
     if (await load()) {
@@ -149,15 +152,17 @@ function save(): void {
       <button type="submit" class="button button-primary save" :aria-disabled="canSave ? undefined : 'true'" :aria-busy="saving ? 'true' : undefined">Save</button>
     </header>
 
+    <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
+
     <!-- Busy while Try again reads; a second failure changes the words, so it is announced again. -->
-    <div v-if="loadFailed" :aria-busy="retrying ? 'true' : undefined">
-      <AttentionRow
-        tone="danger"
-        :text="retryFailed ? 'Your calendar settings still could not be loaded.' : 'Your calendar settings could not be loaded.'"
-        action="Try again"
-        @act="retry"
-      />
-    </div>
+    <AttentionRow
+      v-if="loadFailed"
+      tone="danger"
+      :text="retryFailed ? 'Your calendar settings still could not be loaded.' : 'Your calendar settings could not be loaded.'"
+      action="Try again"
+      :busy="retrying"
+      @act="retry"
+    />
     <p v-else-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
 
     <template v-else>
