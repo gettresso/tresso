@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { calendarEvent } from '../store/contract'
-import { eventSpan, expandOccurrences, expandRange, neverMatches, ruleParts, type Occurrence } from './occurrences'
+import { eventSpan, expandOccurrences, expandRange, namedOccurrence, namedOccurrenceNear, neverMatches, ruleParts, type Occurrence } from './occurrences'
 import type { SyncedCalendarEvent } from './types'
 import { formatDateTime, toWall } from './zones'
 
@@ -255,5 +255,52 @@ describe('event spans', () => {
     const span = eventSpan(calendarEvent('d', 'cal', { allDay: true, start: { date: '2026-10-21' }, end: { date: '2026-10-22' } }))
     expect(span.startsAt).toBeLessThanOrEqual(Date.UTC(2026, 9, 20, 10))
     expect(span.endsAt).toBeGreaterThanOrEqual(Date.UTC(2026, 9, 22, 14))
+  })
+})
+
+// A calendar notification names the row its occurrence takes its fields from and the occurrence's recurrence id
+// (NotificationPlanner, NotificationDeliverer::message).
+describe('the occurrence a link names', () => {
+  const moved = calendarEvent('moved', 'cal', {
+    uid: 'series@tresso.test',
+    recurrenceId: '20261012T070000Z',
+    start: { dateTime: '2026-10-13T14:00:00', timeZone: AMS },
+    end: { dateTime: '2026-10-13T15:00:00', timeZone: AMS },
+  })
+
+  it('finds an event that does not repeat, and an occurrence of a series, near where it starts', () => {
+    const single = calendarEvent('e', 'cal')
+    const occurrences = expandOccurrences([single, weekly()], from, to, AMS)
+
+    expect(namedOccurrence(occurrences, 'e', null)?.key).toBe('e:')
+    expect(namedOccurrenceNear(single, null, AMS)).toBe(Date.UTC(2026, 9, 20, 8))
+    expect(namedOccurrence(occurrences, 'series', '20261019T070000Z')).toMatchObject({ key: 'series:20261019T070000Z', start: Date.UTC(2026, 9, 19, 7) })
+    expect(namedOccurrenceNear(weekly(), '20261019T070000Z', AMS)).toBe(Date.UTC(2026, 9, 19, 7))
+  })
+
+  it('finds an occurrence with a row of its own by that row, and by its series once it got one', () => {
+    const occurrences = expandOccurrences([weekly(), moved], from, to, AMS)
+
+    expect(namedOccurrence(occurrences, 'moved', '20261012T070000Z')).toMatchObject({ key: 'moved:20261012T070000Z', start: Date.UTC(2026, 9, 13, 12) })
+    expect(namedOccurrenceNear(moved, '20261012T070000Z', AMS)).toBe(Date.UTC(2026, 9, 13, 12))
+    // Named before it was moved: the link has the series.
+    expect(namedOccurrence(occurrences, 'series', '20261012T070000Z')?.event.id).toBe('moved')
+  })
+
+  it('finds a later occurrence by the row changing this and later ones, moved as far as that row moved its own', () => {
+    const series = calendarEvent('g', 'cal', { uid: 'g@test', start: { dateTime: '2026-10-19T09:00:00', timeZone: 'UTC' }, end: { dateTime: '2026-10-19T09:30:00', timeZone: 'UTC' }, recurrence: 'FREQ=WEEKLY;COUNT=4' })
+    const later = calendarEvent('g-later', 'cal', { uid: 'g@test', recurrenceId: '20261026T090000Z', thisAndFuture: true, start: { dateTime: '2026-10-26T11:00:00', timeZone: 'UTC' }, end: { dateTime: '2026-10-26T12:00:00', timeZone: 'UTC' } })
+    const occurrences = expandOccurrences([series, later], from, Date.UTC(2026, 11, 1), 'UTC')
+
+    expect(namedOccurrence(occurrences, 'g-later', '20261102T090000Z')).toMatchObject({ key: 'g:20261102T090000Z', start: Date.UTC(2026, 10, 2, 11) })
+    expect(namedOccurrenceNear(later, '20261102T090000Z', 'UTC')).toBe(Date.UTC(2026, 10, 2, 11))
+  })
+
+  it('finds nothing for an occurrence the series does not have, nor near a recurrence id that is not one', () => {
+    const occurrences = expandOccurrences([weekly({ exdates: ['20261019T070000Z'] })], from, to, AMS)
+
+    expect(namedOccurrence(occurrences, 'series', '20261019T070000Z')).toBeNull()
+    expect(namedOccurrence(occurrences, 'other', '20261012T070000Z')).toBeNull()
+    expect(namedOccurrenceNear(weekly(), 'tomorrow', AMS)).toBeNull()
   })
 })

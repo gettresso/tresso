@@ -1,6 +1,6 @@
 /**
  * Wire format of notifications: /api/v1/notifications, /notification-devices, /notification-settings,
- * /reminder-rules, and the `notifications` and `mailNotifications` of the delta.
+ * /reminder-rules, and the `notifications` (calendar) and `mailNotifications` of the delta.
  */
 
 export type NotificationKind = 'reminder' | 'leave_now' | 'brief' | 'follow_up' | 'mail'
@@ -8,7 +8,10 @@ export type NotificationKind = 'reminder' | 'leave_now' | 'brief' | 'follow_up' 
 export type NotificationChannel = 'phone' | 'desktop' | 'email'
 export type DeviceKind = 'web_push' | 'expo' | 'desktop'
 
-/** A delivered notification as the delta carries it; every device shows it and clears it once dismissed. */
+/**
+ * A delivered calendar notification (a reminder, leave now, a brief, a follow-up) as the delta carries it; every device
+ * shows it and clears it once dismissed. The desktop app shows the ones sent to the desktop.
+ */
 export interface SyncedNotification {
   id: string
   kind: NotificationKind
@@ -26,6 +29,26 @@ export interface SyncedNotification {
   round: number
   /** When a snoozed notification comes again; null otherwise. */
   snoozedUntil: string | null
+  /**
+   * Where it goes: the reminder's own channels, else the user's for its kind. Absent from servers made before the delta
+   * carried them, which leaves it unknown whether one was meant for the desktop.
+   */
+  channels?: NotificationChannel[]
+}
+
+/** Where a tap on a calendar notification whose event is gone leads; mirrors NotificationDeliverer::message. */
+export const CALENDAR_PATH = '/calendar'
+
+/**
+ * Where a tap on a calendar notification leads, in every client: its event, at its occurrence for one of a series, or
+ * the calendar once the event is gone. Mirrors the path NotificationDeliverer::message gives its push.
+ */
+export function calendarNotificationTarget(notification: Pick<SyncedNotification, 'eventId' | 'recurrenceId'>): string {
+  if (notification.eventId === null) {
+    return CALENDAR_PATH
+  }
+  const path = `${CALENDAR_PATH}/events/${encodeURIComponent(notification.eventId)}`
+  return notification.recurrenceId === null ? path : `${path}?occurrence=${encodeURIComponent(notification.recurrenceId)}`
 }
 
 /**
