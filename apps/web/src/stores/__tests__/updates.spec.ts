@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h, ref } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 type Event = { event: 'Started'; data: { contentLength?: number } } | { event: 'Progress'; data: { chunkLength: number } } | { event: 'Finished' }
 
@@ -16,6 +20,13 @@ const platform = vi.hoisted(() => ({
   /** What answerRelaunch resolves: false when Sparkle no longer holds the relaunch. */
   relaunchHeld: true,
   relaunchRequested: null as null | (() => void),
+  /**
+   * The user's answer to the shell's question before a restart or a reload: true for "Restart anyway" or "Reload
+   * anyway", false for "Cancel"; an error when the shell gives no answer at all.
+   */
+  leaveAnswer: true as boolean | Error,
+  /** Each question the shell was asked: what for, and the store's phase then. */
+  questions: [] as string[],
 }))
 
 vi.mock('@/platform/updates', () => ({
@@ -40,6 +51,14 @@ vi.mock('@/platform/updates', () => ({
   answerRelaunch: async (proceed: boolean) => {
     platform.answers.push(proceed)
     return proceed && platform.relaunchHeld
+  },
+  askBeforeLeaving: async (leave: 'restart' | 'reload') => {
+    const { useUpdatesStore } = await import('../updates')
+    platform.questions.push(`${leave} ${useUpdatesStore().phase}`)
+    if (platform.leaveAnswer instanceof Error) {
+      throw platform.leaveAnswer
+    }
+    return platform.leaveAnswer
   },
   restart: async () => {
     platform.restarts += 1
@@ -79,6 +98,21 @@ const closed: string[] = []
 const installed: string[] = []
 const downloads: string[] = []
 
+/** A settings page on screen, with its form guarded as the settings pages guard theirs (useDiscardGuard). */
+const form = { dirty: ref(false), saving: ref(false) }
+async function openSettingsPage(): Promise<void> {
+  const page = defineComponent({
+    setup() {
+      useDiscardGuard({ dirty: form.dirty, saving: form.saving, name: 'Notifications' })
+      return () => h('h2', 'Notifications')
+    },
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/settings/notifications', component: page }] })
+  await router.push('/settings/notifications')
+  mount({ render: () => h(RouterView) }, { global: { plugins: [router] } })
+  await flushPromises()
+}
+
 function release(version: string, download: (onEvent: (event: Event) => void) => Promise<void> = async () => undefined, install: () => Promise<void> = async () => undefined) {
   return {
     version,
@@ -98,8 +132,11 @@ function release(version: string, download: (onEvent: (event: Event) => void) =>
 }
 
 describe('updates store', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     setActivePinia(createPinia())
+    form.dirty.value = false
+    form.saving.value = false
+    await openSettingsPage()
     platform.channel = 'tauri'
     platform.found = null
     platform.checks = 0
@@ -110,6 +147,8 @@ describe('updates store', () => {
     platform.answers = []
     platform.relaunchHeld = true
     platform.relaunchRequested = null
+    platform.leaveAnswer = true
+    platform.questions = []
     closed.length = 0
     installed.length = 0
     downloads.length = 0
@@ -206,6 +245,85 @@ describe('updates store', () => {
     expect(compose.saves).toBe(1)
     expect(installed).toEqual(['0.3.0'])
     expect(platform.restarts).toBe(1)
+    // No settings page held unsaved changes: nothing to ask.
+    expect(platform.questions).toEqual([])
+  })
+
+  it('asks before restarting while a settings page holds unsaved changes, and installs on "Restart anyway"', async () => {
+    platform.found = release('0.3.0')
+    form.dirty.value = true
+    const updates = useUpdatesStore()
+    await updates.start(false)
+    await updates.checkNow(true)
+
+    await updates.install()
+
+    // Asked last, after the draft was saved, before anything was replaced.
+    expect(platform.questions).toEqual(['restart ready'])
+    expect(compose.saves).toBe(1)
+    expect(installed).toEqual(['0.3.0'])
+    expect(platform.restarts).toBe(1)
+  })
+
+  it('asks before restarting while a settings page saves its changes', async () => {
+    platform.found = release('0.3.0')
+    form.saving.value = true
+    platform.leaveAnswer = false
+    const updates = useUpdatesStore()
+    await updates.start(false)
+    await updates.checkNow(true)
+
+    await updates.install()
+
+    expect(platform.questions).toEqual(['restart ready'])
+    expect(installed).toEqual([])
+  })
+
+  it('keeps the download on "Cancel" with the card still offering the restart, and asks again on the next try', async () => {
+    platform.found = release('0.3.0')
+    form.dirty.value = true
+    platform.leaveAnswer = false
+    const updates = useUpdatesStore()
+    await updates.start(false)
+    await updates.checkNow(true)
+
+    await updates.install()
+
+    expect(platform.questions).toEqual(['restart ready'])
+    expect(updates.phase).toBe('ready')
+    // Unlike "Later", "Cancel" does not put the release aside.
+    expect(updates.dismissed).toBeNull()
+    expect(updates.error).toBeNull()
+    expect(installed).toEqual([])
+    expect(platform.restarts).toBe(0)
+
+    platform.leaveAnswer = true
+    await updates.install()
+    expect(platform.questions).toEqual(['restart ready', 'restart ready'])
+    expect(downloads).toEqual(['0.3.0'])
+    expect(installed).toEqual(['0.3.0'])
+    expect(platform.restarts).toBe(1)
+  })
+
+  it('asks about unsaved settings only once the files on their way are attached, with the card back on the download', async () => {
+    platform.found = release('0.3.0')
+    form.dirty.value = true
+    platform.leaveAnswer = false
+    compose.unfinished = 'files'
+    const updates = useUpdatesStore()
+    await updates.start(false)
+    await updates.checkNow(true)
+
+    const installing = updates.install()
+    await vi.waitFor(() => expect(updates.phase).toBe('waiting'))
+    expect(platform.questions).toEqual([])
+    compose.unfinished = null
+    await installing
+
+    expect(platform.questions).toEqual(['restart ready'])
+    // "Cancel" leaves the card on the download, not on the wait that is over.
+    expect(updates.phase).toBe('ready')
+    expect(installed).toEqual([])
   })
 
   it('reports a failed download and does not restart', async () => {
@@ -374,6 +492,90 @@ describe('updates store', () => {
     }
   })
 
+  describe('Reload in the menu bar, with a settings page on screen', () => {
+    const reload = vi.fn<() => void>()
+
+    beforeEach(() => {
+      reload.mockClear()
+      vi.stubGlobal('location', { ...window.location, reload })
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    it('reloads without asking while the page holds no unsaved changes', async () => {
+      await useUpdatesStore().reloadApp()
+
+      expect(platform.questions).toEqual([])
+      expect(reload).toHaveBeenCalledOnce()
+    })
+
+    it('asks while the page holds unsaved changes, and reloads on "Reload anyway"', async () => {
+      form.dirty.value = true
+
+      await useUpdatesStore().reloadApp()
+
+      expect(platform.questions).toEqual(['reload idle'])
+      expect(reload).toHaveBeenCalledOnce()
+    })
+
+    it('keeps the page as it is on "Cancel"', async () => {
+      form.dirty.value = true
+      platform.leaveAnswer = false
+      const updates = useUpdatesStore()
+
+      await updates.reloadApp()
+
+      expect(platform.questions).toEqual(['reload idle'])
+      expect(reload).not.toHaveBeenCalled()
+      expect(updates.phase).toBe('idle')
+      expect(updates.error).toBeNull()
+    })
+
+    it('asks while a save of the page is on its way, which a reload would cut off', async () => {
+      form.saving.value = true
+      platform.leaveAnswer = false
+
+      await useUpdatesStore().reloadApp()
+
+      expect(platform.questions).toEqual(['reload idle'])
+      expect(reload).not.toHaveBeenCalled()
+    })
+
+    it('reloads as before when the question cannot be asked at all, and says so', async () => {
+      form.dirty.value = true
+      platform.leaveAnswer = new Error('not allowed')
+      const printed = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      try {
+        await useUpdatesStore().reloadApp()
+
+        expect(reload).toHaveBeenCalledOnce()
+        expect(printed).toHaveBeenCalledOnce()
+        expect(printed.mock.calls[0]![1]).toEqual(new Error('not allowed'))
+      } finally {
+        printed.mockRestore()
+      }
+    })
+
+    it('asks only once the files on their way are attached, with the card back where it was', async () => {
+      form.dirty.value = true
+      platform.leaveAnswer = false
+      compose.unfinished = 'files'
+      const updates = useUpdatesStore()
+
+      const reloading = updates.reloadApp()
+      await vi.waitFor(() => expect(updates.phase).toBe('waiting'))
+      expect(platform.questions).toEqual([])
+      compose.unfinished = null
+      await reloading
+
+      expect(platform.questions).toEqual(['reload idle'])
+      expect(reload).not.toHaveBeenCalled()
+      expect(updates.phase).toBe('idle')
+    })
+  })
+
   it('does not reload when the draft cannot be saved, and says why', async () => {
     const reload = vi.fn<() => void>()
     vi.stubGlobal('location', { ...window.location, reload })
@@ -426,6 +628,58 @@ describe('updates store', () => {
     compose.unfinished = null
     platform.relaunchRequested?.()
     await vi.waitFor(() => expect(platform.answers).toEqual([false, true]))
+  })
+
+  it('asks before letting Sparkle relaunch while a settings page holds unsaved changes, and lets it go on "Restart anyway" (macOS)', async () => {
+    platform.channel = 'sparkle'
+    form.dirty.value = true
+    const updates = useUpdatesStore()
+    await updates.start(true)
+
+    platform.relaunchRequested?.()
+
+    await vi.waitFor(() => expect(platform.answers).toEqual([true]))
+    expect(platform.questions).toEqual(['restart idle'])
+    expect(compose.saves).toBe(1)
+  })
+
+  it('keeps Sparkle\'s relaunch held on "Cancel", as after "Later" (macOS)', async () => {
+    platform.channel = 'sparkle'
+    form.dirty.value = true
+    platform.leaveAnswer = false
+    compose.unfinished = 'files'
+    const updates = useUpdatesStore()
+    await updates.start(true)
+
+    platform.relaunchRequested?.()
+    await vi.waitFor(() => expect(updates.phase).toBe('waiting'))
+    expect(platform.questions).toEqual([])
+    compose.unfinished = null
+
+    await vi.waitFor(() => expect(platform.answers).toEqual([false]))
+    // Asked once the wait was over, with the card back where it was.
+    expect(platform.questions).toEqual(['restart idle'])
+    expect(updates.phase).toBe('idle')
+    expect(updates.error).toBeNull()
+
+    // Offered again ("Check for Updates…"): asked again.
+    platform.leaveAnswer = true
+    platform.relaunchRequested?.()
+    await vi.waitFor(() => expect(platform.answers).toEqual([false, true]))
+    expect(platform.questions).toEqual(['restart idle', 'restart idle'])
+  })
+
+  it('does not ask about unsaved settings when the relaunch is held for the draft already (macOS)', async () => {
+    platform.channel = 'sparkle'
+    form.dirty.value = true
+    compose.saveFails = true
+    const updates = useUpdatesStore()
+    await updates.start(true)
+
+    platform.relaunchRequested?.()
+
+    await vi.waitFor(() => expect(platform.answers).toEqual([false]))
+    expect(platform.questions).toEqual([])
   })
 
   it('goes back when Sparkle gave the relaunch up meanwhile (macOS)', async () => {

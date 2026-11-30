@@ -1,8 +1,10 @@
 import { ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
+import { hasUnsavedChanges } from '@/components/useDiscardGuard'
 import {
   answerRelaunch,
   appVersion,
+  askBeforeLeaving,
   checkNatively,
   findUpdate,
   onRelaunchRequested,
@@ -40,7 +42,11 @@ export type UpdateErrorKind = 'check' | 'download' | 'install' | 'save' | 'reloa
  *
  * Either way the restart comes after the open draft is saved on this device, and waits for files on their way to a
  * draft and for a message being sent, whose contents would otherwise be lost. The card says so, with "Restart now"
- * to go anyway and "Later" to keep working.
+ * to go anyway and "Later" to keep working. A settings page with unsaved changes, or a save of them on its way, is
+ * asked about last, in the system's own question ("Restart anyway" or "Cancel"). "Cancel" does not restart: on
+ * Windows and Linux the download stays and the card keeps offering the restart (unlike "Later", which puts the release
+ * aside); on macOS Sparkle's relaunch stays held, as after "Later". Reload in the menu bar asks the same way ("Reload
+ * anyway" or "Cancel").
  */
 export const useUpdatesStore = defineStore('updates', () => {
   const channel = ref<UpdateChannel>('none')
@@ -208,6 +214,15 @@ export const useUpdatesStore = defineStore('updates', () => {
     return true
   }
 
+  /**
+   * Whether the restart or the reload may go ahead as far as the settings pages are concerned: at once while none holds
+   * unsaved changes or saves them, otherwise once the user said "Restart anyway" or "Reload anyway" in the system's
+   * question.
+   */
+  async function settingsLetGo(leave: 'restart' | 'reload'): Promise<boolean> {
+    return !hasUnsavedChanges() || (await askBeforeLeaving(leave))
+  }
+
   /** Saves the open draft on this device; throws when that fails or hangs, so the restart does not lose the edits. */
   async function saveDraft(): Promise<void> {
     let timeout: ReturnType<typeof setTimeout> | undefined
@@ -225,8 +240,10 @@ export const useUpdatesStore = defineStore('updates', () => {
 
   /**
    * Reload in the desktop app's menu bar: loads the app again as a restart does, once the draft is saved and no files
-   * or send are on their way (the user can say "Later"). When the draft cannot be saved it stays, and the card says
-   * why.
+   * or send are on their way (the user can say "Later"), and, while a settings page holds unsaved changes or saves them,
+   * once the user said "Reload anyway" in the system's question ("Cancel" keeps the page as it is). It starts here, not
+   * in the shell, which only passes the menu's click on: so the question comes last, after the wait, and reads the
+   * pages' state as it is then. When the draft cannot be saved it stays, and the card says why.
    */
   async function reloadApp(): Promise<void> {
     // One at a time, as a restart: a second Reload while the first waits is the same one, so "Later" ends both.
@@ -234,10 +251,16 @@ export const useUpdatesStore = defineStore('updates', () => {
       return
     }
     preparing = true
+    const before = phase.value === 'waiting' ? 'idle' : phase.value
     clearError()
     let ready = false
     try {
       ready = await readyToRestart()
+      if (ready) {
+        // Asked last, with the card back where it was (the wait for files is over).
+        phase.value = before
+        ready = await settingsLetReload()
+      }
     } catch (cause) {
       fail('reload', `The draft could not be saved, so Tresso did not reload: ${cause instanceof Error ? cause.message : String(cause)}`)
     } finally {
@@ -245,6 +268,19 @@ export const useUpdatesStore = defineStore('updates', () => {
     }
     if (ready) {
       window.location.reload()
+    }
+  }
+
+  /**
+   * The question before a reload. When it cannot be asked at all (the shell gives no answer), the reload goes ahead as
+   * it did before there was a question.
+   */
+  async function settingsLetReload(): Promise<boolean> {
+    try {
+      return await settingsLetGo('reload')
+    } catch (cause) {
+      console.error('Asking about unsaved settings before the reload failed, so Tresso reloads as before', cause)
+      return true
     }
   }
 
@@ -273,9 +309,12 @@ export const useUpdatesStore = defineStore('updates', () => {
       fail('save', `The draft could not be saved, so Tresso did not restart for the update: ${cause instanceof Error ? cause.message : String(cause)}`)
     }
     try {
-      // Sparkle quits the app when it goes ahead. When it does not (it gave the relaunch up, or the install fails
-      // later), it asks again with its next offer, and this store is back where it was.
-      await answerRelaunch(proceed)
+      // Unsaved settings are asked about last, once nothing else holds the relaunch, with the card back where it was
+      // (the wait for files is over); "Cancel" keeps Sparkle's relaunch held, as after "Later". Sparkle quits the app
+      // when it goes ahead. When it does not (it gave the relaunch up, or the install fails later), it asks again with
+      // its next offer, and this store is back where it was.
+      phase.value = before
+      await answerRelaunch(proceed && (await settingsLetGo('restart')))
     } catch (cause) {
       console.error('Answering Sparkle failed', cause)
     } finally {
@@ -331,6 +370,13 @@ export const useUpdatesStore = defineStore('updates', () => {
       return
     }
     if (!ready || update.value !== found) {
+      return
+    }
+    // Unsaved settings are asked about last, before anything is replaced, with the card back on the download (the wait
+    // for files is over). "Cancel" keeps the download, and the card keeps offering the restart; unlike "Later", it does
+    // not put the release aside.
+    phase.value = 'ready'
+    if (!(await settingsLetGo('restart')) || update.value !== found) {
       return
     }
     phase.value = 'installing'

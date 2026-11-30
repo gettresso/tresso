@@ -13,7 +13,8 @@ import router from './router'
 import { config } from './config'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { isDesktop, onDeepLinks } from './platform/desktop'
+import { hasUnsavedChanges } from './components/useDiscardGuard'
+import { answerUnsavedChangesQuestions, isDesktop, onDeepLinks } from './platform/desktop'
 import { followPageVisibility, startMenuBridge } from './platform/menu'
 import { followEditing, recheckEditingOnNavigation } from './platform/editing'
 import { openConversation } from './mail/openConversation'
@@ -22,7 +23,7 @@ import { framed } from './platform/frame'
 import { useFrameStore } from './stores/frame'
 import { startNotificationClicks } from './platform/notifier'
 import { onPushClick } from './platform/webPush'
-import { desktopLinkRoute } from './platform/signInLinks'
+import { desktopLinkRoute, openLinks } from './platform/signInLinks'
 import { useAuthStore } from './stores/auth'
 import { useComposeStore } from './stores/compose'
 import { useMailStore } from './stores/mail'
@@ -47,14 +48,23 @@ const auth = useAuthStore()
 await auth.restore()
 app.use(router)
 
-// The desktop app takes sign-in results from the system browser as `tresso://` links.
+// The desktop app takes sign-in results from the system browser as `tresso://` links. Each carries a one-time answer:
+// a page with unsaved changes asks before it is left, and "Keep editing" keeps the link for when the user leaves that
+// page (openLinks). The answer belongs to the session that asked for it.
 if (isDesktop) {
+  const links = openLinks(router)
+  auth.onSessionEnd(() => links.forget())
   await onDeepLinks((link) => {
     const route = desktopLinkRoute(link, config.redirectUri, auth.hasPendingSignIn())
     if (route !== null) {
-      void router.replace(route)
+      // A navigation that throws is printed once, by the router itself (router/index.ts).
+      links.open(route).catch(() => undefined)
     }
   })
+  // Before the app quits (macOS), the shell asks this page whether a settings page holds unsaved changes, and then the
+  // user (apps/desktop/src-tauri/src/quit.rs; the restart for an update asks in stores/updates.ts). When the page cannot
+  // listen, quitting does not ask.
+  answerUnsavedChangesQuestions(hasUnsavedChanges).catch((error: unknown) => console.error('Quitting will not ask about unsaved changes', error))
   // The menu bar (macOS): its actions run here, and its items act only while someone is signed in (the Message menu's
   // while a conversation is open). It does not hold up the first screen; when it cannot start, the items that act in
   // the app stay disabled.

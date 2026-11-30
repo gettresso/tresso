@@ -5,13 +5,22 @@ const shell = vi.hoisted(() => ({
   answers: [] as { resolve: (value: unknown) => void; reject: (error: Error) => void }[],
   current: null as string[] | null,
   listener: null as ((urls: string[]) => void) | null,
+  /** The page's listeners for the shell's events, by event name. */
+  events: new Map<string, (event: { payload: unknown }) => void>(),
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({
   isTauri: () => true,
-  invoke: (command: string, args?: { tokens?: string }) => {
-    shell.calls.push(args?.tokens === undefined ? command : `${command} ${args.tokens}`)
+  invoke: (command: string, args?: Record<string, unknown>) => {
+    shell.calls.push(args === undefined ? command : typeof args.tokens === 'string' ? `${command} ${args.tokens}` : `${command} ${JSON.stringify(args)}`)
     return new Promise((resolve, reject) => shell.answers.push({ resolve, reject }))
+  },
+}))
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (event: string, handler: (event: { payload: unknown }) => void) => {
+    shell.events.set(event, handler)
+    return () => shell.events.delete(event)
   },
 }))
 
@@ -36,6 +45,7 @@ describe('desktop shell bridge', () => {
     shell.answers = []
     shell.current = null
     shell.listener = null
+    shell.events.clear()
     sessionStorage.clear()
   })
 
@@ -82,5 +92,33 @@ describe('desktop shell bridge', () => {
     await (await desktop()).onDeepLinks((url) => handled.push(url))
 
     expect(handled).toEqual(['tresso://auth/callback?code=c&state=s'])
+  })
+
+  it('tells the shell, before it quits, whether a page holds unsaved changes, read when it asks', async () => {
+    const { answerUnsavedChangesQuestions, UNSAVED_CHANGES_QUESTION } = await desktop()
+    let unsaved = false
+    const answering = answerUnsavedChangesQuestions(() => unsaved)
+    // It says it listens only once it does: a question before that would go unanswered.
+    await vi.waitFor(() => expect(shell.calls).toEqual(['unsaved_changes_listening']))
+    expect(shell.events.has(UNSAVED_CHANGES_QUESTION)).toBe(true)
+    shell.answers[0]!.resolve(undefined)
+    await answering
+
+    unsaved = true
+    shell.events.get(UNSAVED_CHANGES_QUESTION)!({ payload: 7 })
+    unsaved = false
+    shell.events.get(UNSAVED_CHANGES_QUESTION)!({ payload: 8 })
+
+    expect(shell.calls.slice(1)).toEqual(['unsaved_changes_answer {"id":7,"unsaved":true}', 'unsaved_changes_answer {"id":8,"unsaved":false}'])
+  })
+
+  it('stops listening when the shell cannot be told that the page answers', async () => {
+    const { answerUnsavedChangesQuestions, UNSAVED_CHANGES_QUESTION } = await desktop()
+    const answering = answerUnsavedChangesQuestions(() => true)
+    await vi.waitFor(() => expect(shell.answers).toHaveLength(1))
+    shell.answers[0]!.reject(new Error('not allowed'))
+
+    await expect(answering).rejects.toThrow('not allowed')
+    expect(shell.events.has(UNSAVED_CHANGES_QUESTION)).toBe(false)
   })
 })
