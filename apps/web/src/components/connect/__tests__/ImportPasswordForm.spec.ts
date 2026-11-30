@@ -137,7 +137,7 @@ describe('ImportPasswordForm', () => {
     const host = wrapper.get('fieldset.server .host input')
     expect(document.activeElement).toBe(host.element)
     expect(host.attributes('aria-invalid')).toBe('true')
-    expect(description(host.element)).toBe('Enter the server name, for example \u2068imap.studio.example\u2069.')
+    expect(description(host.element)).toBe('Enter the server name, for example imap.studio.example.')
     expect(wrapper.emitted('submit')).toBeUndefined()
   })
 
