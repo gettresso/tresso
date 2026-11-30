@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { SignatureUpdate, SyncedSignature } from '@tresso/core'
@@ -30,10 +31,21 @@ const message = ref<string | null>(null)
 const error = ref<string | null>(null)
 const confirmingRemoval = ref(false)
 
+/** Where the user wanted to go while the draft had changes: the question "Discard your changes?" is open for it. */
+type Leave = { kind: 'select'; id: string } | { kind: 'new' } | { kind: 'route'; to: RouteLocationNormalized }
+const pendingLeave = ref<Leave | null>(null)
+/** What had the focus when the question opened, for Keep editing. */
+let focusBeforeQuestion: HTMLElement | null = null
+/** Set once the user chose to discard, so the navigation they asked for passes the guard. */
+let leaving = false
+const router = useRouter()
+
 const newButton = ref<HTMLButtonElement | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
 const moreMenu = ref<InstanceType<typeof MenuButton> | null>(null)
 const keepButton = ref<HTMLButtonElement | null>(null)
+const keepEditingButton = ref<HTMLButtonElement | null>(null)
+const listbox = ref<HTMLElement | null>(null)
 
 const { defineField, handleSubmit, errors, values, meta: formMeta, resetForm, setErrors, setFieldValue } = useForm<SignatureValues>({
   validationSchema: toTypedSchema(signatureSchema),
@@ -61,6 +73,14 @@ const dirty = computed(() => formMeta.value.dirty)
 
 /** With no signature at all there is nothing to save, so New signature is the page's one ink button. */
 const newIsPrimary = computed(() => store.signatures.length === 0 && selectedId.value === null)
+/**
+ * Save signature waits for a change (the decision on Save buttons): aria-disabled while a saved signature has none and
+ * while a save is in flight. A new signature's Save stays pressable, so an empty one says what it still needs.
+ */
+const saveUnavailable = computed(() => saving.value || (selectedId.value !== NEW && !dirty.value))
+const discardTitle = computed(() =>
+  selectedId.value === NEW ? 'Discard this new signature?' : `Discard your changes to ${selected.value?.name ?? 'this signature'}?`,
+)
 const moreLabel = computed(() => `More for ${selected.value?.name ?? 'this signature'}`)
 
 const size = computed(() => {
@@ -75,6 +95,7 @@ function reset(): void {
   const current = saved()
   resetForm({ values: { ...current, defaultFor: [...current.defaultFor] } })
   confirmingRemoval.value = false
+  pendingLeave.value = null
 }
 
 function select(id: string | null): void {
@@ -96,10 +117,75 @@ async function focusMore(): Promise<void> {
   ;(more ?? newButton.value)?.focus()
 }
 
-function startNew(): void {
-  select(NEW)
-  void focusName()
+/** Opens the question before changes are thrown away, with the focus on Keep editing. */
+async function askDiscard(leave: Leave): Promise<void> {
+  if (pendingLeave.value === null) {
+    focusBeforeQuestion = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  confirmingRemoval.value = false
+  pendingLeave.value = leave
+  await nextTick()
+  keepEditingButton.value?.focus()
 }
+
+async function open(leave: Leave): Promise<void> {
+  if (leave.kind === 'route') {
+    leaving = true
+    try {
+      await router.push(leave.to.fullPath)
+    } finally {
+      leaving = false
+    }
+    return
+  }
+  if (leave.kind === 'new') {
+    select(NEW)
+    await focusName()
+    return
+  }
+  select(leave.id)
+  await nextTick()
+  listbox.value?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')?.focus()
+}
+
+/** Picking another signature, New signature or leaving the page asks first while the draft has changes. */
+function go(leave: Leave): void {
+  if (leave.kind === 'select' && leave.id === selectedId.value) {
+    return
+  }
+  if (dirty.value) {
+    void askDiscard(leave)
+    return
+  }
+  void open(leave)
+}
+
+function discardAndGo(): void {
+  const leave = pendingLeave.value
+  if (leave !== null) {
+    void open(leave)
+  }
+}
+
+function keepEditing(): void {
+  pendingLeave.value = null
+  const back = focusBeforeQuestion
+  focusBeforeQuestion = null
+  void nextTick(() => (back?.isConnected ? back : nameInput.value)?.focus())
+}
+
+function startNew(): void {
+  go({ kind: 'new' })
+}
+
+// Leaving the page inside the app asks the same question in the page; the navigation waits for its answer.
+onBeforeRouteLeave((to) => {
+  if (leaving || !dirty.value) {
+    return true
+  }
+  void askDiscard({ kind: 'route', to })
+  return false
+})
 
 /** Discard changes goes away with the changes: the focus moves to the name, the first field of the editor. */
 function discard(): void {
@@ -170,11 +256,12 @@ function changes(current: SignatureValues): SignatureUpdate {
  */
 function failure(e: unknown, deleting: boolean): string {
   const lead = deleting ? 'The signature was not deleted.' : 'The signature was not saved.'
-  if (e instanceof TypeError) {
-    return deleting ? `${lead} Check your connection and try again.` : `${lead} Check your connection and save again.`
+  // ApiError falls back to "Request to <path> failed (<status>)." when the body had no detail: that is no text to show.
+  if (e instanceof ApiError && !/^Request to \S+ failed \(\d+\)\.$/.test(e.message)) {
+    return `${lead} ${errorMessage(e)}`
   }
 
-  return `${lead} ${errorMessage(e)}`
+  return deleting ? `${lead} Check your connection and try again.` : `${lead} Check your connection and save again.`
 }
 
 async function run(action: () => Promise<void>, done: string, deleting = false): Promise<boolean> {
@@ -205,6 +292,7 @@ const save = handleSubmit((current) => {
 
   const id = selectedId.value
   const changed = changes(current)
+  // Still reachable: the form counts the default accounts ticked off and on again (another order) as a change.
   if (id === null || Object.keys(changed).length === 0) {
     error.value = null
     message.value = 'Nothing changed.'
@@ -218,11 +306,11 @@ const save = handleSubmit((current) => {
 })
 
 /**
- * Save signature is never disabled, so the focus stays on it through a save; a second press while one runs waits for
- * nothing and starts nothing.
+ * Save signature is never `disabled`, so the focus stays on it through a save; while it is aria-disabled a press (or
+ * the shortcut) does nothing and announces nothing.
  */
 function submit(): void {
-  if (!saving.value) {
+  if (selectedId.value !== null && !saveUnavailable.value) {
     void save()
   }
 }
@@ -264,8 +352,9 @@ async function remove(): Promise<void> {
   }
 }
 
+/** Cmd or Ctrl S anywhere on the page while a signature is open, the header's buttons included. */
 function saveShortcut(event: KeyboardEvent): void {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's' && selectedId.value !== null) {
     event.preventDefault()
     submit()
   }
@@ -273,7 +362,7 @@ function saveShortcut(event: KeyboardEvent): void {
 </script>
 
 <template>
-  <section class="signatures">
+  <section class="signatures" @keydown="saveShortcut">
     <header class="header">
       <div class="heading">
         <h2>Signatures</h2>
@@ -296,7 +385,7 @@ function saveShortcut(event: KeyboardEvent): void {
         type="submit"
         form="signature-form"
         class="button button-primary save"
-        :class="{ idle: !dirty }"
+        :aria-disabled="saveUnavailable ? 'true' : undefined"
         aria-keyshortcuts="Meta+S Control+S"
       >
         Save signature
@@ -312,7 +401,7 @@ function saveShortcut(event: KeyboardEvent): void {
     <AttentionRow v-if="error" tone="danger" :text="error" />
 
     <div v-if="mail.ready && (store.signatures.length > 0 || selectedId === NEW)" class="layout">
-      <div role="listbox" aria-label="Signatures" class="list">
+      <div ref="listbox" role="listbox" aria-label="Signatures" class="list">
         <button
           v-for="signature in store.signatures"
           :key="signature.id"
@@ -320,7 +409,7 @@ function saveShortcut(event: KeyboardEvent): void {
           role="option"
           class="option"
           :aria-selected="signature.id === selectedId"
-          @click="select(signature.id)"
+          @click="go({ kind: 'select', id: signature.id })"
         >
           <span class="option-name" dir="auto">{{ signature.name }}</span>
           <span class="option-meta">{{ meta(signature) }}</span>
@@ -331,7 +420,7 @@ function saveShortcut(event: KeyboardEvent): void {
         </button>
       </div>
 
-      <form v-if="selectedId !== null" id="signature-form" class="editor" aria-label="Signature editor" novalidate @submit.prevent="submit" @keydown="saveShortcut">
+      <form v-if="selectedId !== null" id="signature-form" class="editor" aria-label="Signature editor" novalidate @submit.prevent="submit">
         <div class="name-row">
           <label class="field">
             <FieldLabel name="name">Name</FieldLabel>
@@ -365,6 +454,15 @@ function saveShortcut(event: KeyboardEvent): void {
           </span>
           <button type="button" class="button delete" @click="remove">Delete signature</button>
           <button ref="keepButton" type="button" class="button button-quiet keep" @click="keep">Keep it</button>
+        </div>
+
+        <div v-if="pendingLeave" class="confirm" role="alertdialog" aria-labelledby="signature-discard-title" aria-describedby="signature-discard-text">
+          <span class="confirm-text">
+            <span id="signature-discard-title" class="confirm-title" dir="auto">{{ discardTitle }}</span>
+            <span id="signature-discard-text" class="confirm-line">They were not saved.</span>
+          </span>
+          <button type="button" class="button delete discard" @click="discardAndGo">Discard changes</button>
+          <button ref="keepEditingButton" type="button" class="button button-quiet keep" @click="keepEditing">Keep editing</button>
         </div>
 
         <div class="code">
@@ -464,9 +562,16 @@ h2 {
   padding: 0 12px;
   color: var(--ink);
 }
-/* Save signature looks enabled only once something changed; it still answers "Nothing changed." when pressed. */
-.save.idle {
+/* Save signature waits for a change, and for a save in flight: dimmed, and a press does nothing. */
+.save[aria-disabled='true'] {
   opacity: 0.55;
+  cursor: default;
+}
+.save[aria-disabled='true']:hover {
+  background: var(--ink);
+}
+.save[aria-disabled='true']:active {
+  transform: none;
 }
 .state {
   display: flex;
