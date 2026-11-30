@@ -6,7 +6,10 @@ import { defaultPort, type ConnectionSecurity, type ServerSettings } from '@tres
 const props = defineProps<{
   protocol: 'imap' | 'smtp'
   title: string
-  /** Validation messages by field: host, port, security. */
+  /**
+   * Validation messages by field: host, port, security. Each one describes its field (aria-describedby) and is no alert
+   * of its own: the form moves focus to the first field to fix, so it is read there.
+   */
   errors?: Record<string, string>
   /**
    * Whether this server accepts unencrypted connections (MAIL_ALLOW_UNSAFE_SERVERS, local test servers only). Without
@@ -72,7 +75,7 @@ function setSecurity(security: ConnectionSecurity): void {
             :aria-describedby="errors?.host ? errorId('host') : undefined"
             @input="settings = { ...settings, host: ($event.target as HTMLInputElement).value.trim() }"
           />
-          <small v-if="errors?.host && !compact" :id="errorId('host')" class="error" role="alert">{{ errors.host }}</small>
+          <small v-if="errors?.host && !compact" :id="errorId('host')" class="error">{{ errors.host }}</small>
         </div>
         <div class="field port">
           <FieldLabel :name="`${protocol}.port`" tag="label" :for="`${id}-port`">Port</FieldLabel>
@@ -88,7 +91,7 @@ function setSecurity(security: ConnectionSecurity): void {
             :aria-describedby="errors?.port ? errorId('port') : undefined"
             @input="settings = { ...settings, port: Number(($event.target as HTMLInputElement).value) }"
           />
-          <small v-if="errors?.port && !compact" :id="errorId('port')" class="error" role="alert">{{ errors.port }}</small>
+          <small v-if="errors?.port && !compact" :id="errorId('port')" class="error">{{ errors.port }}</small>
         </div>
         <div class="field security">
           <FieldLabel :name="`${protocol}.security`" tag="label" :for="`${id}-security`">Security</FieldLabel>
@@ -103,11 +106,11 @@ function setSecurity(security: ConnectionSecurity): void {
             <option value="starttls">STARTTLS</option>
             <option v-if="allowUnencrypted || settings.security === 'none'" value="none">None (not recommended)</option>
           </select>
-          <small v-if="errors?.security && !compact" :id="errorId('security')" class="error" role="alert">{{ errors.security }}</small>
+          <small v-if="errors?.security && !compact" :id="errorId('security')" class="error">{{ errors.security }}</small>
         </div>
       </div>
       <div v-if="compact && messages.length > 0" class="messages">
-        <small v-for="message in messages" :id="errorId(message.field)" :key="message.field" class="error" role="alert">{{ message.text }}</small>
+        <small v-for="message in messages" :id="errorId(message.field)" :key="message.field" class="error">{{ message.text }}</small>
       </div>
     </div>
   </fieldset>
@@ -189,7 +192,11 @@ legend {
   gap: 2px;
   margin-top: 6px;
 }
-.messages .error {
+/*
+ * Every message, under its field or under the compact row, is content text at 13/19. Under its field it is a <small>,
+ * which would otherwise shrink below the field's 13px.
+ */
+.error {
   font-size: 13px;
   line-height: 19px;
   font-weight: 500;

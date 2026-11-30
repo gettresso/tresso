@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h } from 'vue'
 import type { MailAccount } from '@tresso/core'
+import { useAccountsStore } from '@/stores/accounts'
 import ServerAccountForm from '../ServerAccountForm.vue'
+import source from '../ServerAccountForm.vue?raw'
 
 const FOUND = 'A calendar server was found at https://dav.studio-noord.example/caldav/. To sync your calendars there, confirm this address in the account settings.'
 
@@ -122,5 +125,416 @@ describe('ServerAccountForm calendar server', () => {
 
     expect(wrapper.text()).toContain('Enter an address that starts with https://, for example https://dav.example.com/.')
     expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
+  })
+})
+
+/** The text of what a field's aria-describedby points at, in that order. */
+function description(field: Element): string {
+  const ids = field.getAttribute('aria-describedby')?.split(' ') ?? []
+  return ids.map((id) => document.getElementById(id)?.textContent?.trim() ?? '').join(' | ')
+}
+
+/** A field's name as its label gives it, without the hidden "(required)" the schema adds. */
+function nameOf(field: Element): string {
+  const label = (field as HTMLInputElement).labels?.[0]
+  if (!label) return ''
+  const copy = label.cloneNode(true) as HTMLElement
+  for (const part of copy.querySelectorAll('.required, .visually-hidden')) part.remove()
+  return copy.textContent?.trim() ?? ''
+}
+
+describe('ServerAccountForm fields to fix', () => {
+  const requests: { method: string; body: unknown }[] = []
+  /** How the API answers a save, or how the request fails; null saves it. */
+  let answer: (() => Response | Promise<Response>) | null = null
+  let mounted: VueWrapper | null = null
+
+  beforeEach(() => {
+    sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
+    setActivePinia(createPinia())
+    requests.length = 0
+    answer = null
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined
+        requests.push({ method: init?.method ?? 'GET', body })
+        if (answer !== null) return answer()
+        return Response.json({ ...account(), ...body })
+      }),
+    )
+  })
+
+  afterEach(() => {
+    mounted?.unmount()
+    mounted = null
+    vi.unstubAllGlobals()
+    sessionStorage.clear()
+    document.body.innerHTML = ''
+  })
+
+  /** The form on the page, so focus can be read. */
+  function mountForm(): VueWrapper {
+    const value = account()
+    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } }, attachTo: document.body })
+    return mounted
+  }
+
+  function field(wrapper: VueWrapper, name: string) {
+    const found = wrapper.findAll('input').find((input) => nameOf(input.element) === name)
+    expect(found, `a field named ${name}`).toBeDefined()
+    return found!
+  }
+
+  /** The server, port and security of one side. */
+  function side(wrapper: VueWrapper, protocol: 'imap' | 'smtp') {
+    const fieldset = wrapper.findAll('fieldset.server')[protocol === 'imap' ? 0 : 1]!
+    return { host: fieldset.get('.host input'), port: fieldset.get('.port input'), security: fieldset.get('select') }
+  }
+
+  async function save(wrapper: VueWrapper): Promise<void> {
+    await wrapper.get('form').trigger('submit')
+    await settle()
+  }
+
+  it('marks a server field it refuses, says why under it and focuses it, with no alert', async () => {
+    const wrapper = mountForm()
+    const host = side(wrapper, 'imap').host
+    await host.setValue('')
+
+    await save(wrapper)
+
+    expect(host.attributes('aria-invalid')).toBe('true')
+    expect(description(host.element)).toBe('Enter the server name, for example mail.example.com.')
+    expect(document.activeElement).toBe(host.element)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
+  })
+
+  it('focuses the first field to fix in the order of the form, each tied to its own message', async () => {
+    const wrapper = mountForm()
+    await field(wrapper, 'Calendar server (CalDAV)').setValue('http://dav.studio-noord.example/')
+    await side(wrapper, 'smtp').port.setValue('70000')
+    await field(wrapper, 'Display name').setValue('')
+
+    await save(wrapper)
+
+    const name = field(wrapper, 'Display name')
+    expect(document.activeElement).toBe(name.element)
+    expect(name.attributes('aria-invalid')).toBe('true')
+    expect(description(name.element)).toBe('Recipients see:  <kim@studio-noord.example> | Enter the name people see.')
+    expect(side(wrapper, 'smtp').port.attributes('aria-invalid')).toBe('true')
+    expect(description(side(wrapper, 'smtp').port.element)).toBe('Use a number from 1 to 65535.')
+    const calendar = field(wrapper, 'Calendar server (CalDAV)')
+    expect(calendar.attributes('aria-invalid')).toBe('true')
+    expect(description(calendar.element)).toBe('Leave empty to let Tresso find it. A new address needs the password again. | Enter an address that starts with https://, for example https://dav.example.com/.')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+
+    // Fixed, the next save goes on to the next field still wrong.
+    await name.setValue('Kim')
+    await save(wrapper)
+    expect(document.activeElement).toBe(side(wrapper, 'smtp').port.element)
+  })
+
+  it('names each of its own fields by its label alone and describes it with its hint', () => {
+    const wrapper = mountForm()
+
+    expect(wrapper.findAll('input').map((input) => nameOf(input.element))).toEqual(['Display name', 'Username', 'New password or app password', 'Server', 'Port', 'Server', 'Port', 'Calendar server (CalDAV)'])
+    expect(description(field(wrapper, 'Display name').element)).toBe('Recipients see: Kim <kim@studio-noord.example>')
+    expect(field(wrapper, 'Username').attributes('aria-describedby')).toBeUndefined()
+    expect(description(field(wrapper, 'New password or app password').element)).toBe('Stored encrypted and only used to sync and send your mail.')
+    expect(description(field(wrapper, 'Calendar server (CalDAV)').element)).toBe('Leave empty to let Tresso find it. A new address needs the password again.')
+    expect(wrapper.findAll('[aria-invalid="true"]')).toHaveLength(0)
+  })
+
+  /** A refusal as the API sends it: each field's message, and all of them as "path: message" lines in the detail. */
+  function refusal(violations: { propertyPath: string; message: string }[]): () => Response {
+    const detail = violations.map((violation) => `${violation.propertyPath}: ${violation.message}`).join('\n')
+    return () => Response.json({ title: 'An error occurred', detail, violations }, { status: 422, headers: { 'Content-Type': 'application/problem+json' } })
+  }
+
+  it('marks every field the server refused and focuses the first, with no alert and no red line', async () => {
+    answer = refusal([
+      { propertyPath: 'password', message: 'The mail server did not accept this password.' },
+      { propertyPath: 'username', message: 'Use the full address.' },
+      { propertyPath: 'smtp.port', message: 'This port is closed.' },
+    ])
+    const wrapper = mountForm()
+    await field(wrapper, 'New password or app password').setValue('new-secret')
+
+    await save(wrapper)
+
+    const username = field(wrapper, 'Username')
+    const password = field(wrapper, 'New password or app password')
+    expect(document.activeElement).toBe(username.element)
+    expect(username.attributes('aria-invalid')).toBe('true')
+    expect(description(username.element)).toBe('Use the full address.')
+    expect(password.attributes('aria-invalid')).toBe('true')
+    expect(description(password.element)).toBe('Stored encrypted and only used to sync and send your mail. | The mail server did not accept this password.')
+    expect(description(side(wrapper, 'smtp').port.element)).toBe('This port is closed.')
+    // The fields say it: no red line repeats them, and the detail's "path: message" lines never show.
+    expect(wrapper.find('.form-error').exists()).toBe(false)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('smtp.port:')
+    expect(wrapper.text()).not.toContain('Your changes were not saved.')
+  })
+
+  it('moves focus to the field the server named rather than to a red line', async () => {
+    answer = refusal([{ propertyPath: 'imap.host', message: 'Tresso does not connect to private addresses.' }])
+    const wrapper = mountForm()
+    await side(wrapper, 'imap').host.setValue('mail.studio-noord.example')
+
+    await save(wrapper)
+
+    expect(document.activeElement).toBe(side(wrapper, 'imap').host.element)
+    expect(description(side(wrapper, 'imap').host.element)).toBe('Tresso does not connect to private addresses.')
+    expect(wrapper.find('.form-error').exists()).toBe(false)
+  })
+
+  it('says in the red line what the server refused that no field here shows, as its message alone, and focuses it', async () => {
+    answer = refusal([{ propertyPath: 'imap', message: 'This account signs in with Google; it has no server settings to change.' }])
+    const wrapper = mountForm()
+    await side(wrapper, 'imap').port.setValue('1993')
+
+    await save(wrapper)
+
+    const red = wrapper.get('.form-error')
+    expect(red.text()).toBe('Your changes were not saved. This account signs in with Google; it has no server settings to change.')
+    expect(red.attributes('role')).toBe('alert')
+    expect(document.activeElement).toBe(red.element)
+    expect(wrapper.find('[aria-invalid="true"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('imap:')
+  })
+
+  it('marks and focuses the field the server refused, and says in the red line what it refused elsewhere', async () => {
+    answer = refusal([
+      { propertyPath: 'smtp.port', message: 'This port is closed.' },
+      { propertyPath: 'imap', message: 'This account signs in with Google; it has no server settings to change.' },
+    ])
+    const wrapper = mountForm()
+    await side(wrapper, 'smtp').port.setValue('2525')
+
+    await save(wrapper)
+
+    const port = side(wrapper, 'smtp').port
+    expect(port.attributes('aria-invalid')).toBe('true')
+    expect(description(port.element)).toBe('This port is closed.')
+    expect(document.activeElement).toBe(port.element)
+    expect(wrapper.get('.form-error').text()).toBe('Your changes were not saved. This account signs in with Google; it has no server settings to change.')
+    expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
+    // Each message once, and never the path the API names it by.
+    expect(wrapper.text().split('This port is closed.')).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('smtp.port:')
+    expect(wrapper.text()).not.toContain('imap:')
+  })
+
+  describe('a save that failed with no field to fix', () => {
+    const PLAIN = 'Your changes were not saved. Check your connection and save again.'
+    const failures: { kind: string; fail: () => Response | Promise<Response>; line: string }[] = [
+      { kind: 'a network failure', fail: () => Promise.reject(new TypeError('Failed to fetch')), line: PLAIN },
+      { kind: 'an answer without a reason', fail: () => new Response(null, { status: 400 }), line: PLAIN },
+      {
+        kind: 'a server error, whatever its detail says',
+        fail: () => Response.json({ title: 'Service Unavailable', detail: 'Service Unavailable' }, { status: 503, headers: { 'Content-Type': 'application/problem+json' } }),
+        line: PLAIN,
+      },
+      // The account was removed on another device meanwhile.
+      { kind: 'a refusal with a reason', fail: () => Response.json({ title: 'An error occurred', detail: 'Mail account not found.' }, { status: 404 }), line: 'Your changes were not saved. Mail account not found.' },
+    ]
+
+    for (const { kind, fail, line } of failures) {
+      it(`says so in the red line, which takes the focus, after ${kind}`, async () => {
+        answer = fail
+        const wrapper = mountForm()
+        await field(wrapper, 'Display name').setValue('Kim at work')
+        ;(wrapper.get('button[type="submit"]').element as HTMLButtonElement).focus()
+
+        await save(wrapper)
+
+        const red = wrapper.get('.form-error')
+        expect(red.text()).toBe(line)
+        expect(red.attributes('role')).toBe('alert')
+        expect(red.attributes('tabindex')).toBe('-1')
+        expect(document.activeElement).toBe(red.element)
+        expect(wrapper.findAll('[role="alert"]')).toHaveLength(1)
+        expect(wrapper.find('[aria-invalid="true"]').exists()).toBe(false)
+        // Never the raw request line, the browser's words or a status text.
+        expect(wrapper.text()).not.toContain('Request to')
+        expect(wrapper.text()).not.toContain('Failed to fetch')
+        expect(wrapper.text()).not.toContain('Service Unavailable')
+        // What was typed stays, to save again.
+        expect((field(wrapper, 'Display name').element as HTMLInputElement).value).toBe('Kim at work')
+      })
+    }
+
+    it('drops the red line on the next save that works', async () => {
+      answer = () => Promise.reject(new TypeError('Failed to fetch'))
+      const wrapper = mountForm()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(wrapper.get('.form-error').text()).toBe(PLAIN)
+
+      answer = null
+      await save(wrapper)
+
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+      expect(wrapper.get('.done').text()).toBe('Saved.')
+    })
+  })
+
+  describe('one field per server setting', () => {
+    it('sends a changed port as the whole incoming server, as before', async () => {
+      const wrapper = mountForm()
+      await side(wrapper, 'imap').port.setValue('1993')
+
+      await save(wrapper)
+
+      expect(requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([{ imap: { host: 'imap.studio-noord.example', port: 1993, security: 'tls' } }])
+    })
+
+    it('puts a server back with Undo changes, with no message left, and then has nothing to save', async () => {
+      const wrapper = mountForm()
+      const host = side(wrapper, 'imap').host
+      await host.setValue('')
+      await settle()
+      expect(host.attributes('aria-invalid')).toBe('true')
+
+      await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
+      await settle()
+
+      expect((host.element as HTMLInputElement).value).toBe('imap.studio-noord.example')
+      expect(host.attributes('aria-invalid')).toBeUndefined()
+      expect(wrapper.find('.error').exists()).toBe(false)
+      await save(wrapper)
+      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+      expect(requests.some((r) => r.method === 'PATCH')).toBe(false)
+    })
+
+    it('shows the saved settings after a save that worked, as the page passes the saved account in', async () => {
+      // As AccountCard does: the form gets the account the store holds, which the save replaces.
+      const store = useAccountsStore()
+      store.accounts = [account()]
+      const page = defineComponent({
+        setup: () => () => {
+          const value = store.accounts[0]!
+          return h(ServerAccountForm, { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } })
+        },
+      })
+      mounted = mount(page, { attachTo: document.body })
+      const wrapper = mounted.findComponent(ServerAccountForm)
+      await field(wrapper, 'New password or app password').setValue('new-secret')
+      await side(wrapper, 'imap').port.setValue('1993')
+
+      await save(wrapper)
+
+      expect(wrapper.get('.done').text()).toBe('Saved. Tresso connects again with the new password.')
+      expect((side(wrapper, 'imap').port.element as HTMLInputElement).value).toBe('1993')
+      expect((field(wrapper, 'New password or app password').element as HTMLInputElement).value).toBe('')
+      // Undo goes back to what is saved now, so there is nothing left to save.
+      await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
+      await settle()
+      expect((side(wrapper, 'imap').port.element as HTMLInputElement).value).toBe('1993')
+      await save(wrapper)
+      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+      expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+    })
+  })
+
+  it('keeps the focus on Save changes through a save that works, and a press while it runs does nothing', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    answer = async () => {
+      await held
+      return Response.json({ ...account(), displayName: 'Kim at work' })
+    }
+    const wrapper = mountForm()
+    await field(wrapper, 'Display name').setValue('Kim at work')
+    const button = wrapper.get('button[type="submit"]')
+    ;(button.element as HTMLButtonElement).focus()
+
+    await save(wrapper)
+
+    // While the save runs: aria-disabled and busy, never disabled, and another press sends and says nothing.
+    expect(button.attributes('aria-disabled')).toBe('true')
+    expect(button.attributes('aria-busy')).toBe('true')
+    expect(button.attributes('disabled')).toBeUndefined()
+    await save(wrapper)
+    expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+    expect(wrapper.find('.done').exists()).toBe(false)
+    expect(wrapper.find('.form-error').exists()).toBe(false)
+
+    release()
+    await settle()
+
+    expect(wrapper.get('.done').text()).toBe('Saved.')
+    expect(button.attributes('aria-disabled')).toBeUndefined()
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(document.activeElement).toBe(button.element)
+  })
+
+  describe('a new attempt', () => {
+    it('drops the red line and "Saved." of the last one when the form refuses this one', async () => {
+      answer = () => Promise.reject(new TypeError('Failed to fetch'))
+      const wrapper = mountForm()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(wrapper.find('.form-error').exists()).toBe(true)
+
+      await field(wrapper, 'Display name').setValue('')
+      await save(wrapper)
+
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+      expect(document.activeElement).toBe(field(wrapper, 'Display name').element)
+
+      answer = null
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(wrapper.get('.done').text()).toBe('Saved.')
+
+      await field(wrapper, 'Display name').setValue('')
+      await save(wrapper)
+
+      expect(wrapper.find('.done').exists()).toBe(false)
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+    })
+
+    it('drops the red line of the last one when this one changes nothing', async () => {
+      answer = () => Promise.reject(new TypeError('Failed to fetch'))
+      const wrapper = mountForm()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await save(wrapper)
+      expect(wrapper.find('.form-error').exists()).toBe(true)
+
+      await field(wrapper, 'Display name').setValue('Kim')
+      await save(wrapper)
+
+      expect(wrapper.find('.form-error').exists()).toBe(false)
+      expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+    })
+  })
+
+  it('sizes the hints and messages under its fields as content text, 13/19, and dims Save changes while it saves', () => {
+    const css = source.slice(source.indexOf('<style'))
+
+    // Only the <small>s under the fields: the calendar line takes the class "error" in that state and keeps its size.
+    expect(css).toMatch(/small\.hint,\s*small\.error \{\s*font-size: 13px;\s*line-height: 19px;/)
+    expect(css).not.toMatch(/(^|\n)\.hint,\s*\.error \{/)
+    expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+  })
+
+  it('leaves the focus where it is after a save that worked or changed nothing', async () => {
+    const wrapper = mountForm()
+    const name = field(wrapper, 'Display name')
+    ;(name.element as HTMLInputElement).focus()
+
+    await save(wrapper)
+    expect(wrapper.get('.done').text()).toBe('Nothing changed.')
+    expect(document.activeElement).toBe(name.element)
+
+    await name.setValue('Kim at work')
+    await save(wrapper)
+    expect(wrapper.get('.done').text()).toBe('Saved.')
+    expect(wrapper.find('[aria-invalid="true"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(name.element)
   })
 })
