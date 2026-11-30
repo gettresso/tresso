@@ -155,7 +155,7 @@ describe('connecting a provider account in the desktop app', () => {
     await settle()
     await new Promise((resolve) => setTimeout(resolve, 350))
     await settle()
-    const proceed = wrapper.findAll('dialog button').find((button) => button.text().trim() === 'Proceed in browser')
+    const proceed = wrapper.findAll('dialog button').find((button) => button.text().trim() === 'Continue in browser')
     expect(proceed).toBeDefined()
     await proceed!.trigger('click')
     await settle()

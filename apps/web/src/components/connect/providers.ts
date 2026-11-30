@@ -1,4 +1,5 @@
 import { providerCompany, providerLabel, type MailServiceProvider } from '@tresso/core'
+import type { MailProviderKind } from '@/components/providerMarks'
 
 /** What a user can pick in the provider list: the large providers, an Exchange server, or any IMAP server. */
 export type ProviderChoice = MailServiceProvider | 'exchange' | 'manual'
@@ -86,6 +87,25 @@ export const APP_PASSWORD_GUIDES: Record<'icloud' | 'yahoo', AppPasswordGuide> =
     format: '16 letters',
     needs: 'You can make an app password once two-step verification is on for your Yahoo account. Yahoo shows you how if it is off.',
   },
+}
+
+/**
+ * The mark next to a provider (components/ProviderMark.vue): Google's for Google, Microsoft's for Outlook and
+ * Microsoft 365, and the plain mail icon for every other mail server (iCloud, Yahoo, Exchange, set up manually).
+ *
+ * Security: it is chosen from the provider the dialog holds (found by the server or picked from the list), never from
+ * the address or a name a user typed, so a mail server cannot dress up as Google or Microsoft.
+ */
+export function markKind(provider: ProviderChoice): MailProviderKind {
+  switch (provider) {
+    case 'google':
+      return 'google'
+    case 'outlook':
+    case 'm365':
+      return 'microsoft'
+    default:
+      return 'mail'
+  }
 }
 
 /** The step a provider list choice leads to. */

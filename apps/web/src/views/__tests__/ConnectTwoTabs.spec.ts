@@ -122,7 +122,7 @@ describe('connecting through the provider in another tab', () => {
   async function proceed(waiting: VueWrapper): Promise<void> {
     await waiting
       .findAll('dialog button')
-      .find((button) => button.text().trim() === 'Proceed in browser')!
+      .find((button) => button.text().trim() === 'Continue in browser')!
       .trigger('click')
     await settle()
   }
@@ -159,13 +159,13 @@ describe('connecting through the provider in another tab', () => {
     const waiting = await startWaiting()
 
     expect(reportSignedOutReturn({ provider: 'google', state: 'state-1', code: 'code-1' })).toBe(true)
-    await vi.waitFor(() => expect(heading(waiting)).toBe('Sign-in came back signed out'))
-    expect(waiting.get('dialog').text()).toContain('nothing was connected')
+    await vi.waitFor(() => expect(heading(waiting)).toBe('That browser is not signed in to Tresso'))
+    expect(waiting.get('dialog').text()).toContain('Nothing was connected')
     expect(waiting.findAll('dialog button').some((button) => button.text().trim() === 'Try again')).toBe(true)
 
     // The user signs in to Tresso in the provider's tab, which then comes back to the page with the code after all.
     const returned = await tab('/settings/accounts/new?provider=google&state=state-1&code=code-1')
-    expect(heading(returned)).toBe('This sign-in was given up')
+    expect(heading(returned)).toBe('Tresso stopped waiting for this sign-in')
     expect(requests.some((r) => r.path === '/api/v1/provider-connections')).toBe(false)
   })
 
@@ -178,7 +178,7 @@ describe('connecting through the provider in another tab', () => {
 
     expiresIn = 900_000
     const late = await tab('/settings/accounts/new?provider=google&state=state-1&code=code-1')
-    expect(heading(late)).toBe('This sign-in was given up')
+    expect(heading(late)).toBe('Tresso stopped waiting for this sign-in')
     expect(requests.some((r) => r.path === '/api/v1/provider-connections')).toBe(false)
   })
 

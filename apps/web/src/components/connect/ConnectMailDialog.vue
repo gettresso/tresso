@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   accountServiceProvider,
@@ -30,23 +30,31 @@ import { useMailStore } from '@/stores/mail'
 import { useWhatsAppRelayStore } from '@/stores/whatsappRelay'
 import AppIcon from '@/components/AppIcon.vue'
 import ApprovalLink from '@/components/ApprovalLink.vue'
-import TressoMark from '@/components/TressoMark.vue'
+import ProviderMark from '@/components/ProviderMark.vue'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import ConnectAppPassword from './ConnectAppPassword.vue'
 import ConnectChecks from './ConnectChecks.vue'
 import ConnectManual from './ConnectManual.vue'
 import ConnectPicker from './ConnectPicker.vue'
 import ConnectSuccess from './ConnectSuccess.vue'
-import ProviderMark from './ProviderMark.vue'
 import { abandoned, clearAwaiting, handOver, isAwaited, listenForSignIns, markAwaiting, markCancelled, stateOf, takeNotedOutcome, type HandedOver } from './connectChannel'
-import { PROVIDERS, type ProviderChoice } from './providers'
+import { markKind, PROVIDERS, type ProviderChoice } from './providers'
 
 /**
- * Connecting a mail account, as one dialog (the Connect mail boards): the address first, then the easiest way to
+ * Connecting a mail account, as one dialog (the ConnectFlow board): the address first, then the easiest way to
  * connect it (the provider's sign-in page, an app password, or server settings), a check that Tresso can sign in
  * before anything is created, and the name on sent mail with how far the mail and calendars are.
  *
+ * One width for every step, one primary button per step, and one pattern for every sign-in that did not work out (a
+ * title, one sentence, Try again). The Back arrow in the head is the only Back. Every step change puts focus on the
+ * step's heading; busy and failed steps are announced once, politely.
+ *
  * It also finishes provider sign-ins that come back to /settings/accounts/new: in the desktop app through its link,
  * on the web in the tab the provider page opened in, which hands the outcome to the tab that started it.
+ *
+ * The steps drawn by child components (ConnectPicker, ConnectAppPassword, ConnectManual, ConnectChecks,
+ * ConnectSuccess) use the shared `cf-` classes of the style block below; it is not scoped for that reason, and every
+ * rule in it starts at `.connect-dialog`.
  */
 const emit = defineEmits<{ close: [openAccountId: string | null] }>()
 
@@ -811,10 +819,64 @@ async function done(): Promise<void> {
 
 // ---- The dialog -------------------------------------------------------------------------------------------------
 
-const width = computed(() => (step.value === 'manual' ? 640 : step.value === 'picker' ? 660 : 520))
 const canGoBack = computed(() => step.value !== 'email' && step.value !== 'success')
 
-// The provider's page is prepared as soon as the explanation shows, so "Proceed in browser" opens it at once (a
+/** The mark of the provider being signed in with: from the provider the dialog holds, never from the typed address. */
+const mark = computed(() => markKind(choice.value ?? 'manual'))
+
+/** A sign-in that did not work out: one pattern for every reason, a title and one sentence. */
+const problem = computed<{ title: string; text: string; tone: 'neutral' | 'danger' } | null>(() => {
+  const company = description.value.company
+  switch (step.value) {
+    case 'oauth-cancelled':
+      return { title: 'Sign-in was cancelled', text: 'Nothing was connected, and you can try again whenever you like.', tone: 'neutral' }
+    case 'oauth-error':
+      return {
+        title: 'Your organization has to approve Tresso first',
+        text: approvalUrl.value
+          ? `${address.value ?? 'This'} is a work account, so send your IT team this link and try again once they approve.`
+          : `${address.value ?? 'This'} is a work account, so ask your IT team to approve Tresso and try again once they do.`,
+        tone: 'danger',
+      }
+    case 'oauth-stalled':
+      if (stalled.value === 'signed-out') {
+        return { title: 'That browser is not signed in to Tresso', text: 'Nothing was connected, so sign in to Tresso in that browser too and try again.', tone: 'neutral' }
+      }
+      if (stalled.value === 'given-up') {
+        return { title: 'Tresso stopped waiting for this sign-in', text: 'Nothing was connected, so start the sign-in again.', tone: 'neutral' }
+      }
+      return { title: `No answer from ${company}`, text: 'The sign-in expired, so nothing was connected.', tone: 'neutral' }
+    default:
+      return null
+  }
+})
+
+/** What the live region says: busy and failed steps, once each, when the dialog gets there. */
+const announcement = computed(() => {
+  if (problem.value !== null) return `${problem.value.title}. ${problem.value.text}`
+  switch (step.value) {
+    case 'detecting':
+      return 'Finding your provider.'
+    case 'oauth-waiting':
+      return `Waiting for ${description.value.company}.`
+    case 'checking':
+      return `Connecting ${address.value ?? 'your account'}.`
+    default:
+      return ''
+  }
+})
+
+// Every step change puts focus on the step's heading: the button that was pressed may be gone. A heading takes focus
+// without joining the tab order.
+watch(step, async () => {
+  await nextTick()
+  const heading = dialog.value?.querySelector<HTMLElement>('h1')
+  if (!heading) return
+  if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
+  heading.focus()
+})
+
+// The provider's page is prepared as soon as the explanation shows, so "Continue in browser" opens it at once (a
 // browser lets a page open a tab only right after a click).
 watch([step, features, address], () => {
   if (step.value === 'oauth' && oauthProvider.value !== null) void prepareSignIn().catch(() => (pending = null))
@@ -848,7 +910,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="connect-dialog" aria-labelledby="connect-title" :style="{ maxWidth: `${width}px` }" @cancel.prevent="close">
+  <dialog ref="dialog" class="connect-dialog" aria-labelledby="connect-title" @cancel.prevent="close">
     <div class="cf-head">
       <button v-if="canGoBack" type="button" class="cf-icon" aria-label="Back" @click="step === 'oauth-waiting' ? cancelWaiting() : back()"><AppIcon name="back" :size="18" /></button>
       <span class="cf-eyebrow">{{ EYEBROWS[step] }}</span>
@@ -857,22 +919,26 @@ onBeforeUnmount(() => {
 
     <form v-if="step === 'email'" class="cf-form" novalidate @submit.prevent="submitEmail">
       <div class="cf-heading">
-        <h1 id="connect-title">Connect a mail account</h1>
-        <p class="cf-lead">Enter your email address. We find out who handles your mail and show you the easiest way to connect it.</p>
+        <h1 id="connect-title" tabindex="-1">Connect a mail account</h1>
+        <p class="cf-lead">Enter your email address and Tresso finds the easiest way to connect it.</p>
       </div>
-      <p v-if="notice" class="cf-done" role="status">{{ notice }}</p>
-      <label class="cf-field">
-        <span class="cf-label">Email address</span>
-        <input v-model="email" type="email" autocomplete="email" placeholder="you@example.com" maxlength="320" autofocus :aria-invalid="emailError ? 'true' : undefined" />
-        <span v-if="emailError" class="cf-error" role="alert"
-          ><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16.5v.01" /></svg
-          >{{ emailError }}</span
-        >
-      </label>
-      <p class="cf-note">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 018 0v3" /></svg>
-        <span>Your mail stays with your provider. Passwords and sign-in tokens are encrypted, and you can disconnect at any time.</span>
-      </p>
+      <p v-if="notice" class="cf-info" role="status">{{ notice }}</p>
+      <div class="cf-field">
+        <label for="connect-email" class="cf-label">Email address</label>
+        <input
+          id="connect-email"
+          v-model="email"
+          type="email"
+          autocomplete="email"
+          placeholder="you@example.com"
+          maxlength="320"
+          autofocus
+          aria-describedby="connect-email-note"
+          :aria-invalid="emailError ? 'true' : undefined"
+        />
+        <span v-if="emailError" id="connect-email-note" class="cf-error" role="alert">{{ emailError }}</span>
+        <span v-else id="connect-email-note" class="cf-hint">Your mail stays with your provider, and sign-ins are stored encrypted.</span>
+      </div>
       <div class="cf-footer">
         <button type="button" class="button button-quiet" @click="toPicker">Choose my provider myself</button>
         <button type="submit" class="button button-primary">Continue</button>
@@ -881,8 +947,8 @@ onBeforeUnmount(() => {
 
     <template v-else-if="step === 'detecting'">
       <div class="cf-heading">
-        <h1 id="connect-title">Finding your provider</h1>
-        <p class="cf-lead">One moment. We are checking who handles mail for <strong>{{ address }}</strong>.</p>
+        <h1 id="connect-title" tabindex="-1">Finding your provider</h1>
+        <p class="cf-lead">Checking who handles mail for {{ address }}.</p>
       </div>
       <ConnectChecks :labels="detectLabels" :stage="detectStage" />
       <div class="cf-footer">
@@ -892,142 +958,85 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-else-if="step === 'oauth'">
-      <div class="cf-marks">
-        <span class="cf-tresso"><TressoMark :size="24" /></span>
-        <svg width="28" height="12" viewBox="0 0 28 12" aria-hidden="true"><path d="M2 6h24" class="cf-dashes" stroke-width="2" stroke-dasharray="3 4" stroke-linecap="round" /></svg>
-        <ProviderMark :provider="choice ?? 'manual'" :size="52" />
+      <div class="cf-intro">
+        <span class="cf-logo"><ProviderMark :kind="mark" :size="48" /></span>
+        <div class="cf-heading">
+          <h1 id="connect-title" tabindex="-1">Connect {{ description.name }}</h1>
+          <p v-if="address" class="cf-lead">{{ address }}</p>
+        </div>
       </div>
-      <div class="cf-heading">
-        <h1 id="connect-title">Open your browser to link your {{ description.name }} account</h1>
-        <p class="cf-lead">You sign in on {{ description.company }}'s own page and allow Tresso to read and send your mail. Tresso never sees your password.</p>
+      <p class="cf-body">You sign in on {{ description.company }}'s own page in your browser. Tresso never sees your password.</p>
+      <div v-if="calendarsOffered" class="cf-panel">
+        <div class="cf-panel-row">
+          <span class="cf-panel-text">
+            <span id="connect-calendars-title" class="cf-strong">Also sync my calendars</span>
+            <span id="connect-calendars-note" class="cf-hint">{{ description.company }} asks for calendar access on the same page.</span>
+          </span>
+          <ToggleSwitch v-model="calendars" labelledby="connect-calendars-title" describedby="connect-calendars-note" />
+        </div>
       </div>
-      <div class="cf-chips">
-        <span v-if="address" class="cf-chip"
-          ><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg
-          >{{ address }} uses {{ description.name }}</span
-        >
-        <button type="button" class="cf-link" @click="toPicker">Not right? Choose another provider</button>
+      <div v-if="oauthError" class="cf-danger-row" role="alert">
+        <AppIcon name="error" :size="16" />
+        <span>{{ oauthError }}</span>
       </div>
-      <div v-if="calendarsOffered" class="cf-switch-row">
-        <span class="cf-switch-text">
-          <span class="cf-switch-title">Also sync my calendars</span>
-          <span class="cf-switch-help">{{ description.company }} asks you for access to your calendars on the same page. You can turn this on or off later in Settings.</span>
-        </span>
-        <button type="button" role="switch" class="cf-switch" :aria-checked="calendars ? 'true' : 'false'" aria-label="Also sync my calendars" @click="calendars = !calendars"><span /></button>
-      </div>
-      <p v-if="oauthError" class="cf-error" role="alert">{{ oauthError }}</p>
-      <p v-if="oauthError && requested.includes('calendar')" class="cf-note">
-        <span>Did your organization refuse access to your calendars? Then connect your mail only; calendars can follow later.</span>
+      <div v-if="oauthError && requested.includes('calendar')" class="cf-offer">
+        <span class="cf-offer-text">Calendar access refused by your organization?</span>
         <button type="button" class="button cf-small" :disabled="busy" @click="mailOnly">Connect mail only</button>
-      </p>
+      </div>
       <div class="cf-footer">
-        <button type="button" class="button button-quiet" @click="back">Back</button>
+        <button type="button" class="button button-quiet" @click="toPicker">Choose another provider</button>
         <button type="button" class="button button-primary" :disabled="busy" @click="openSignIn()">
-          Proceed in browser
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5" />
-          </svg>
+          Continue in browser
+          <AppIcon name="external" :size="16" />
         </button>
       </div>
     </template>
 
     <template v-else-if="step === 'oauth-waiting'">
-      <div class="cf-center">
-        <span class="cf-waiting">
-          <svg class="cf-spin" width="72" height="72" viewBox="0 0 72 72" fill="none" aria-hidden="true">
-            <circle cx="36" cy="36" r="33" class="cf-track" stroke-width="4" />
-            <path d="M69 36A33 33 0 0036 3" class="cf-arc" stroke-width="4" stroke-linecap="round" />
-          </svg>
-          <ProviderMark :provider="choice ?? 'manual'" :size="48" />
-        </span>
-        <div class="cf-heading narrow">
-          <h1 id="connect-title">Finish in your browser</h1>
-          <p class="cf-lead">We opened {{ description.company }}'s sign-in page in your browser. Sign in there and allow access. This window updates by itself when you are done.</p>
-        </div>
-        <span class="cf-pulse" role="status">Waiting for {{ description.company }}...</span>
+      <div class="cf-heading">
+        <h1 id="connect-title" tabindex="-1">Finish in your browser</h1>
+        <p class="cf-lead">Sign in on {{ description.company }}'s page and allow access. This window goes on by itself.</p>
       </div>
-      <p class="cf-note">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 7.5v.01" /></svg>
-        <span>Don't see the page? It may have opened behind this window, or your browser blocked it.</span>
+      <p class="cf-progress">
+        <svg class="cf-spin" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke-opacity="0.16" />
+          <path d="M12 3a9 9 0 019 9" />
+        </svg>
+        <span>Waiting for {{ description.company }}…</span>
       </p>
-      <p v-if="oauthError" class="cf-error" role="alert">{{ oauthError }}</p>
+      <p class="cf-hint">No page? It may be behind this window, or your browser blocked it.</p>
+      <div v-if="oauthError" class="cf-danger-row" role="alert">
+        <AppIcon name="error" :size="16" />
+        <span>{{ oauthError }}</span>
+      </div>
       <div class="cf-footer">
         <button type="button" class="button button-quiet" @click="cancelWaiting">Cancel</button>
         <button type="button" class="button cf-secondary" :disabled="busy" @click="openSignIn()">Open the page again</button>
       </div>
     </template>
 
-    <template v-else-if="step === 'oauth-stalled'">
-      <div class="cf-center">
-        <span class="cf-badge neutral" aria-hidden="true"
-          ><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg
-        ></span>
-        <div class="cf-heading narrow">
-          <h1 id="connect-title">
-            {{ stalled === 'signed-out' ? 'Sign-in came back signed out' : stalled === 'given-up' ? 'This sign-in was given up' : 'No answer from ' + description.company }}
-          </h1>
-          <p class="cf-lead">
-            <template v-if="stalled === 'given-up'"
-              >Tresso already stopped waiting for this sign-in, so nothing was connected. Start again from the dialog: choose Try again.</template
-            >
-            <template v-else-if="stalled === 'signed-out'"
-              >{{ description.company }}'s page came back in a tab that is not signed in to Tresso, so nothing was connected. Sign in to Tresso in that browser too, then try
-              again.</template
-            >
-            <template v-else
-              >We did not hear back from {{ description.company }}'s page, and the sign-in has expired. Nothing was connected. If you finished signing in, the page may have opened in
-              a browser where you are not signed in to Tresso.</template
-            >
-          </p>
+    <template v-else-if="problem">
+      <div class="cf-intro top">
+        <span class="cf-mark" :class="problem.tone === 'danger' ? 'bad' : 'neutral'" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v6M12 16.5v.01" />
+          </svg>
+        </span>
+        <div class="cf-heading">
+          <h1 id="connect-title" tabindex="-1">{{ problem.title }}</h1>
+          <p class="cf-lead">{{ problem.text }}</p>
         </div>
       </div>
-      <p v-if="oauthError" class="cf-error" role="alert">{{ oauthError }}</p>
-      <div class="cf-footer">
-        <button type="button" class="button button-quiet" @click="toPicker">Choose another provider</button>
-        <button type="button" class="button button-primary" :disabled="busy" @click="openSignIn(true)">Try again</button>
-      </div>
-    </template>
-
-    <template v-else-if="step === 'oauth-cancelled'">
-      <div class="cf-center">
-        <span class="cf-badge neutral" aria-hidden="true"
-          ><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 010 11H11" /></svg
-        ></span>
-        <div class="cf-heading narrow">
-          <h1 id="connect-title">Sign-in was cancelled</h1>
-          <p class="cf-lead">You closed the {{ description.company }} page or chose not to give access. Nothing was connected. You can try again whenever you like.</p>
-        </div>
-      </div>
-      <p v-if="requested.includes('calendar')" class="cf-note">
-        <span>Did your organization refuse access to your calendars? Then connect your mail only; calendars can follow later.</span>
+      <ApprovalLink v-if="step === 'oauth-error' && approvalUrl" :url="approvalUrl" />
+      <div v-if="step !== 'oauth-stalled' && requested.includes('calendar')" class="cf-offer">
+        <span class="cf-offer-text">Calendar access refused by your organization?</span>
         <button type="button" class="button cf-small" :disabled="busy" @click="mailOnly">Connect mail only</button>
-      </p>
-      <p v-if="oauthError" class="cf-error" role="alert">{{ oauthError }}</p>
-      <div class="cf-footer">
-        <button type="button" class="button button-quiet" @click="toPicker">Choose another provider</button>
-        <button type="button" class="button button-primary" :disabled="busy" @click="openSignIn(true)">Try again</button>
       </div>
-    </template>
-
-    <template v-else-if="step === 'oauth-error'">
-      <div class="cf-center">
-        <span class="cf-badge danger" aria-hidden="true"
-          ><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 018 0v3" /></svg
-        ></span>
-        <div class="cf-heading narrow">
-          <h1 id="connect-title">Your organization has to approve Tresso first</h1>
-          <p class="cf-lead">
-            {{ address ?? 'This' }} is a work account. Your organization only lets you use apps that your IT team has approved. Send them the link below. Once they approve Tresso, try
-            again.
-          </p>
-        </div>
+      <div v-if="oauthError" class="cf-danger-row" role="alert">
+        <AppIcon name="error" :size="16" />
+        <span>{{ oauthError }}</span>
       </div>
-      <ApprovalLink v-if="approvalUrl" :url="approvalUrl" />
-      <p v-if="requested.includes('calendar')" class="cf-note">
-        <span>Did your organization refuse access to your calendars? Then connect your mail only; calendars can follow later.</span>
-        <button type="button" class="button cf-small" :disabled="busy" @click="mailOnly">Connect mail only</button>
-      </p>
-      <p v-if="oauthError" class="cf-error" role="alert">{{ oauthError }}</p>
       <div class="cf-footer">
         <button type="button" class="button button-quiet" @click="toPicker">Choose another provider</button>
         <button type="button" class="button button-primary" :disabled="busy" @click="openSignIn(true)">Try again</button>
@@ -1082,8 +1091,8 @@ onBeforeUnmount(() => {
 
     <template v-else-if="step === 'checking'">
       <div class="cf-heading">
-        <h1 id="connect-title">Connecting {{ address }}</h1>
-        <p class="cf-lead">We are checking that Tresso can sign in, read your mail and send mail for you.</p>
+        <h1 id="connect-title" tabindex="-1">Connecting {{ address }}</h1>
+        <p class="cf-lead">Checking that Tresso can sign in, read your mail and send it.</p>
       </div>
       <ConnectChecks :labels="checkLabels" :stage="checkStage" />
       <div class="cf-footer">
@@ -1115,13 +1124,23 @@ onBeforeUnmount(() => {
       @add-another="startOver"
       @done="done"
     />
+
+    <p class="visually-hidden" role="status">{{ announcement }}</p>
   </dialog>
 </template>
 
 <style>
-/* The connect dialog's own look (the Connect mail boards): pill controls and larger type than the settings forms. */
+/*
+ * The connect dialog (the ConnectFlow board) and the parts every step draws with. Not scoped on purpose: the steps
+ * that child components draw (ConnectPicker, ConnectAppPassword, ConnectManual, ConnectChecks, ConnectSuccess) use
+ * these classes in their own templates. Every rule starts at .connect-dialog, so nothing reaches outside the dialog.
+ * Sizes and type follow the board; colours are tokens only.
+ */
 .connect-dialog {
-  width: calc(100vw - 32px);
+  box-sizing: border-box;
+  /* One width for every step, so nothing jumps between them. */
+  width: min(520px, calc(100vw - 32px));
+  max-width: none;
   max-height: calc(100vh - 48px);
   padding: 24px 28px 28px;
   overflow-y: auto;
@@ -1132,16 +1151,14 @@ onBeforeUnmount(() => {
   box-shadow: var(--raised);
   animation: pop-in var(--motion-base) var(--ease-out);
 }
-.connect-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  gap: 22px;
-}
+.connect-dialog[open],
 .connect-dialog .cf-form {
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 20px;
 }
+
+/* The head: Back (not on the first and the last step), the step, Close. As in the WhatsApp dialog. */
 .connect-dialog .cf-head {
   display: flex;
   align-items: center;
@@ -1167,20 +1184,23 @@ onBeforeUnmount(() => {
   color: var(--ink-2);
   cursor: pointer;
 }
+
+/* The heading of a step, alone or next to a mark. */
 .connect-dialog .cf-heading {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
-}
-.connect-dialog .cf-heading.narrow {
-  max-width: 420px;
 }
 .connect-dialog h1 {
   margin: 0;
   font: 700 26px/32px var(--font-display);
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
+}
+/* The heading takes focus at each step change (for the screen reader and the keyboard), not to be clicked: no ring. */
+.connect-dialog h1:focus {
+  outline: none;
 }
 .connect-dialog .cf-lead {
   margin: 0;
@@ -1189,58 +1209,56 @@ onBeforeUnmount(() => {
   line-height: 22px;
   overflow-wrap: anywhere;
 }
-.connect-dialog .cf-lead strong {
-  color: var(--ink);
-}
-.connect-dialog .cf-field {
+.connect-dialog .cf-intro {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  align-items: center;
+  gap: 16px;
 }
-.connect-dialog .cf-label {
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 600;
+.connect-dialog .cf-intro.top {
+  align-items: flex-start;
 }
-.connect-dialog .cf-field input,
-.connect-dialog .field input,
-.connect-dialog .field select {
-  box-sizing: border-box;
-  width: 100%;
-  height: 46px;
-  padding: 0 18px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink);
-  font: 400 15px var(--font-ui);
-}
-.connect-dialog .field input.mono {
-  font-size: 14px;
-}
-.connect-dialog .cf-field input:focus-visible,
-.connect-dialog .field input:focus-visible,
-.connect-dialog .field select:focus-visible {
-  outline: none;
-  border: 1.5px solid var(--focus);
-  box-shadow: 0 0 0 3px var(--do-soft);
-}
-.connect-dialog .cf-field input[aria-invalid='true'],
-.connect-dialog .field input[aria-invalid='true'] {
-  border: 1.5px solid var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-soft);
-}
-.connect-dialog .cf-error {
+.connect-dialog .cf-mark,
+.connect-dialog .cf-logo {
   display: flex;
-  gap: 6px;
-  margin: 0;
-  color: var(--danger);
-  font-size: 13px;
-  line-height: 19px;
-}
-.connect-dialog .cf-error svg {
   flex-shrink: 0;
-  margin-top: 2px;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+}
+.connect-dialog .cf-mark.ok {
+  background: var(--know-soft);
+  color: var(--know);
+}
+.connect-dialog .cf-mark.bad {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.connect-dialog .cf-mark.neutral {
+  background: var(--ground);
+  color: var(--ink-2);
+}
+/* A provider's mark on the round paper tile of the board. */
+.connect-dialog .cf-logo {
+  border: 1px solid var(--line);
+  background: var(--paper);
+}
+.connect-dialog .cf-logo .provider-mark.tile {
+  background: transparent;
+}
+
+/* Text. */
+.connect-dialog .cf-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 21px;
+}
+.connect-dialog .cf-strong {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
 }
 .connect-dialog .cf-hint {
   margin: 0;
@@ -1248,234 +1266,229 @@ onBeforeUnmount(() => {
   font-size: 13px;
   line-height: 19px;
 }
-.connect-dialog .cf-done {
-  margin: 0;
-  color: var(--know);
-  font-weight: 600;
-}
-.connect-dialog .cf-note {
+.connect-dialog .cf-error {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 10px;
+  gap: 6px;
   margin: 0;
-  padding: 12px 16px;
-  border-radius: 16px;
-  background: var(--ground);
-  color: var(--ink);
+  color: var(--danger);
   font-size: 13px;
+  font-weight: 500;
   line-height: 19px;
 }
-.connect-dialog .cf-note svg {
+.connect-dialog .cf-error svg {
   flex-shrink: 0;
   margin-top: 2px;
-  color: var(--ink-2);
 }
-.connect-dialog .cf-note span {
-  flex: 1;
-  min-width: 200px;
-}
-.connect-dialog .cf-footer {
+
+/* Fields: a label over the input, then one line (a hint, or the error in its place). */
+.connect-dialog .cf-field {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 4px;
+  flex-direction: column;
+  gap: 6px;
 }
-.connect-dialog .button {
-  height: 46px;
-  padding: 0 20px;
-  border-radius: 999px;
-  font-size: 15px;
-}
-.connect-dialog .button-primary {
-  padding: 0 24px;
-}
-.connect-dialog .button.cf-secondary {
-  border: 1px solid var(--line-strong);
-  background: var(--paper);
+.connect-dialog .cf-label {
   color: var(--ink);
-}
-.connect-dialog .button.cf-secondary:hover:not(:disabled) {
-  background: var(--ground);
-}
-.connect-dialog .button.cf-small {
-  flex-shrink: 0;
-  height: 34px;
-  padding: 0 14px;
-  border: 1px solid var(--line-strong);
-  background: var(--paper);
-  color: var(--ink);
-  font-size: 13px;
-}
-.connect-dialog .cf-link {
-  height: 30px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--focus);
   font-size: 14px;
   font-weight: 600;
-  cursor: pointer;
+  line-height: 20px;
 }
-.connect-dialog .cf-marks {
+/* The server fields (components/ServerFields.vue, .field) take the same inputs, with quiet labels. */
+.connect-dialog .field {
+  gap: 4px;
+  color: var(--ink-2);
+  font-weight: 400;
+}
+.connect-dialog .cf-field input,
+.connect-dialog .field input,
+.connect-dialog .field select {
+  box-sizing: border-box;
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 15px var(--font-ui);
+}
+.connect-dialog .field select {
+  padding: 0 10px;
+  font-size: 14px;
+}
+.connect-dialog .cf-field input.mono,
+.connect-dialog .field input.mono {
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+.connect-dialog .cf-field input[aria-invalid='true'],
+.connect-dialog .field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+/* Rows inside a step. */
+/* A line of information on the ground tint. .cf-note is the older name of the same row. */
+.connect-dialog .cf-info,
+.connect-dialog .cf-note {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: var(--ground);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 21px;
+}
+/* An offer: one sentence and the one small button that answers it (Connect mail only, Copy link). */
+.connect-dialog .cf-offer {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  padding: 8px 8px 8px 16px;
+  border-radius: 12px;
+  background: var(--ground);
 }
-.connect-dialog .cf-tresso {
+.connect-dialog .cf-offer-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+}
+/* A request that failed on this step: the danger tint, the icon in red, the text in ink. */
+.connect-dialog .cf-danger-row {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 52px;
-  height: 52px;
-  border-radius: 999px;
-  background: var(--ink);
-}
-.connect-dialog .cf-dashes {
-  stroke: var(--line-strong);
-}
-.connect-dialog .cf-chips {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-}
-.connect-dialog .cf-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  background: var(--know-soft);
-  color: var(--know);
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--danger-soft);
   font-size: 13px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
+  font-weight: 500;
+  line-height: 19px;
 }
-.connect-dialog .cf-switch-row {
+.connect-dialog .cf-danger-row > svg {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+.connect-dialog .cf-danger-row > span {
+  flex: 1;
+  min-width: 0;
+}
+/* A panel of rows on the ground tint: the calendars switch, the success step's mail and calendars. */
+.connect-dialog .cf-panel {
   display: flex;
-  align-items: flex-start;
-  gap: 14px;
-  padding: 16px;
-  border: 1px solid var(--line);
+  flex-direction: column;
   border-radius: 16px;
+  background: var(--ground);
 }
-.connect-dialog .cf-switch-text {
+.connect-dialog .cf-panel-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+}
+.connect-dialog .cf-panel-row + .cf-panel-row {
+  border-top: 1px solid var(--line);
+}
+.connect-dialog .cf-panel-text {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+  min-width: 0;
 }
-.connect-dialog .cf-switch-title {
-  font-size: 15px;
-  font-weight: 600;
-}
-.connect-dialog .cf-switch-help {
-  color: var(--ink-2);
-  font-size: 13px;
-  line-height: 19px;
-}
-.connect-dialog .cf-switch {
+/* Something under way: a small spinner and one line. */
+.connect-dialog .cf-progress {
   display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 14px;
+  line-height: 21px;
+}
+.connect-dialog .cf-progress svg {
   flex-shrink: 0;
-  justify-content: flex-start;
-  width: 44px;
-  height: 26px;
-  padding: 3px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--line-strong);
-  cursor: pointer;
-  transition: background-color var(--motion-fast) ease;
-}
-.connect-dialog .cf-switch[aria-checked='true'] {
-  justify-content: flex-end;
-  background: var(--ink);
-}
-.connect-dialog .cf-switch span {
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  background: var(--paper);
-  box-shadow: 0 1px 2px rgb(22 24 29 / 20%);
-}
-.connect-dialog .cf-center {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 18px;
-  padding: 12px 0 4px;
-  text-align: center;
-}
-.connect-dialog .cf-waiting {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 72px;
-  height: 72px;
-}
-.connect-dialog .cf-waiting .cf-spin {
-  position: absolute;
-  inset: 0;
-}
-.connect-dialog .cf-track {
-  stroke: var(--line-strong);
-}
-.connect-dialog .cf-arc {
-  stroke: var(--focus);
 }
 .connect-dialog .cf-spin {
   animation: connect-spin 0.9s linear infinite;
 }
-.connect-dialog .cf-pulse {
+/* A server's own words, under a sentence that explains them. */
+.connect-dialog .cf-technical {
   color: var(--ink-2);
-  font-size: 13px;
-  animation: connect-pulse 1.6s ease-in-out infinite;
+  font: 400 12px/18px var(--font-mono);
+  overflow-wrap: anywhere;
 }
-.connect-dialog .cf-badge {
+
+/* The footer: the quiet way out at the left, the step's one primary button (or its Cancel) at the right. */
+.connect-dialog .cf-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  width: 64px;
-  height: 64px;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.connect-dialog .cf-footer > .button-quiet:first-child {
+  margin-right: auto;
+  margin-left: -12px;
+}
+
+/* Buttons: the board's sizes on the app's button (main.css). One primary per step; the rest quiet or outlined. */
+.connect-dialog .button-primary,
+.connect-dialog .button-quiet,
+.connect-dialog .button.cf-secondary {
+  height: 46px;
   border-radius: 999px;
 }
-.connect-dialog .cf-badge.neutral {
+.connect-dialog .button-primary {
+  padding: 0 24px;
+  font-size: 15px;
+}
+.connect-dialog .button-quiet {
+  padding: 0 12px;
+  font-size: 14px;
+}
+.connect-dialog .button.cf-secondary {
+  padding: 0 20px;
+  border: 1px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 15px;
+}
+.connect-dialog .button.cf-secondary:hover:not(:disabled) {
   background: var(--ground);
-  color: var(--ink-2);
 }
-.connect-dialog .cf-badge.danger {
-  background: var(--danger-soft);
-  color: var(--danger);
+.connect-dialog .button.cf-small,
+.connect-dialog .approval-link .button {
+  flex-shrink: 0;
+  height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 14px;
 }
+/* The approval link (components/ApprovalLink.vue) is an offer row here; the element type outweighs its scoped rule. */
+.connect-dialog div.approval-link {
+  padding: 8px 8px 8px 16px;
+  border-radius: 12px;
+}
+
 @keyframes connect-spin {
   to {
     transform: rotate(360deg);
   }
 }
-@keyframes connect-pulse {
-  0%,
-  100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 1;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .connect-dialog .cf-spin,
-  .connect-dialog .cf-pulse {
+  .connect-dialog,
+  .connect-dialog .cf-spin {
     animation: none;
   }
 }
 @media (max-width: 600px) {
   .connect-dialog {
-    padding: 20px 16px 20px;
+    padding: 20px 16px;
   }
 }
 </style>
