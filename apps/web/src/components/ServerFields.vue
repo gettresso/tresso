@@ -56,56 +56,59 @@ function setSecurity(security: ConnectionSecurity): void {
       <span>{{ title }} ({{ protocol.toUpperCase() }})</span>
       <span v-if="status" class="status" :class="status.tone">{{ status.label }}</span>
     </legend>
-    <div class="row">
-      <label class="field host">
-        <FieldLabel :name="`${protocol}.host`">Server</FieldLabel>
-        <input
-          :id="`${id}-host`"
-          class="mono"
-          :value="settings.host"
-          autocomplete="off"
-          spellcheck="false"
-          required
-          :aria-invalid="errors?.host || failed ? 'true' : undefined"
-          :aria-describedby="errors?.host ? errorId('host') : undefined"
-          @input="settings = { ...settings, host: ($event.target as HTMLInputElement).value.trim() }"
-        />
-        <small v-if="errors?.host && !compact" :id="errorId('host')" class="error" role="alert">{{ errors.host }}</small>
-      </label>
-      <label class="field port">
-        <FieldLabel :name="`${protocol}.port`">Port</FieldLabel>
-        <input
-          :id="`${id}-port`"
-          class="mono"
-          :value="settings.port"
-          type="number"
-          min="1"
-          max="65535"
-          required
-          :aria-invalid="errors?.port || failed ? 'true' : undefined"
-          :aria-describedby="errors?.port ? errorId('port') : undefined"
-          @input="settings = { ...settings, port: Number(($event.target as HTMLInputElement).value) }"
-        />
-        <small v-if="errors?.port && !compact" :id="errorId('port')" class="error" role="alert">{{ errors.port }}</small>
-      </label>
-      <label class="field security">
-        <FieldLabel :name="`${protocol}.security`">Security</FieldLabel>
-        <select
-          :id="`${id}-security`"
-          :value="settings.security"
-          :aria-invalid="errors?.security ? 'true' : undefined"
-          :aria-describedby="errors?.security ? errorId('security') : undefined"
-          @change="setSecurity(($event.target as HTMLSelectElement).value as ConnectionSecurity)"
-        >
-          <option value="tls">SSL/TLS</option>
-          <option value="starttls">STARTTLS</option>
-          <option v-if="allowUnencrypted || settings.security === 'none'" value="none">None (not recommended)</option>
-        </select>
-        <small v-if="errors?.security && !compact" :id="errorId('security')" class="error" role="alert">{{ errors.security }}</small>
-      </label>
-    </div>
-    <div v-if="compact && messages.length > 0" class="messages">
-      <small v-for="message in messages" :id="errorId(message.field)" :key="message.field" class="error" role="alert">{{ message.text }}</small>
+    <!-- The container the compact row measures; a plain div, since engines differ on containment on a fieldset. -->
+    <div class="body">
+      <div class="row">
+        <div class="field host">
+          <FieldLabel :name="`${protocol}.host`" tag="label" :for="`${id}-host`">Server</FieldLabel>
+          <input
+            :id="`${id}-host`"
+            class="mono"
+            :value="settings.host"
+            autocomplete="off"
+            spellcheck="false"
+            required
+            :aria-invalid="errors?.host || failed ? 'true' : undefined"
+            :aria-describedby="errors?.host ? errorId('host') : undefined"
+            @input="settings = { ...settings, host: ($event.target as HTMLInputElement).value.trim() }"
+          />
+          <small v-if="errors?.host && !compact" :id="errorId('host')" class="error" role="alert">{{ errors.host }}</small>
+        </div>
+        <div class="field port">
+          <FieldLabel :name="`${protocol}.port`" tag="label" :for="`${id}-port`">Port</FieldLabel>
+          <input
+            :id="`${id}-port`"
+            class="mono"
+            :value="settings.port"
+            type="number"
+            min="1"
+            max="65535"
+            required
+            :aria-invalid="errors?.port || failed ? 'true' : undefined"
+            :aria-describedby="errors?.port ? errorId('port') : undefined"
+            @input="settings = { ...settings, port: Number(($event.target as HTMLInputElement).value) }"
+          />
+          <small v-if="errors?.port && !compact" :id="errorId('port')" class="error" role="alert">{{ errors.port }}</small>
+        </div>
+        <div class="field security">
+          <FieldLabel :name="`${protocol}.security`" tag="label" :for="`${id}-security`">Security</FieldLabel>
+          <select
+            :id="`${id}-security`"
+            :value="settings.security"
+            :aria-invalid="errors?.security ? 'true' : undefined"
+            :aria-describedby="errors?.security ? errorId('security') : undefined"
+            @change="setSecurity(($event.target as HTMLSelectElement).value as ConnectionSecurity)"
+          >
+            <option value="tls">SSL/TLS</option>
+            <option value="starttls">STARTTLS</option>
+            <option v-if="allowUnencrypted || settings.security === 'none'" value="none">None (not recommended)</option>
+          </select>
+          <small v-if="errors?.security && !compact" :id="errorId('security')" class="error" role="alert">{{ errors.security }}</small>
+        </div>
+      </div>
+      <div v-if="compact && messages.length > 0" class="messages">
+        <small v-for="message in messages" :id="errorId(message.field)" :key="message.field" class="error" role="alert">{{ message.text }}</small>
+      </div>
     </div>
   </fieldset>
 </template>
@@ -164,10 +167,10 @@ legend {
 }
 
 /*
- * Compact (the connect dialog, ConnectFlow board): the fieldset is the container the row measures, so the row follows
- * the dialog's width and not the window's. The labels keep wrapping their own inputs.
+ * Compact (the connect dialog, ConnectFlow board): the div around the row and its messages is the container the row
+ * measures, so the row follows the dialog's width and not the window's. Each label points at its own control.
  */
-.server.compact {
+.compact .body {
   container: server-fields / inline-size;
 }
 .compact legend {
