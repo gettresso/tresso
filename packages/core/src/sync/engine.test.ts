@@ -155,6 +155,46 @@ describe('SyncEngine', () => {
     expect(fetchPage.mock.calls.map(([since]) => since)).toEqual([0, 1, 2, 2])
   })
 
+  it('starts no new round after a stop for a sync that joined while the copy was noted as synced', async () => {
+    const store = new MemoryStore()
+    // The first note that the copy is synced waits for the test.
+    let note!: () => void
+    const noted = new Promise<void>((resolve) => (note = resolve))
+    const markSynced = vi.fn(async (): Promise<void> => undefined)
+    markSynced.mockImplementationOnce(() => noted)
+    const fetchPage = vi.fn(async (since: number) => page(since + 1))
+    const engine = new SyncEngine({ fetchPage, store: { cursor: () => store.cursor(), apply: (p) => store.apply(p), markSynced } })
+    const pulling = engine.sync()
+    await vi.waitFor(() => expect(markSynced).toHaveBeenCalledTimes(1))
+
+    const joined = engine.sync()
+    engine.stop()
+    note()
+    await Promise.all([pulling, joined])
+    expect(fetchPage).toHaveBeenCalledTimes(1)
+    expect(markSynced).toHaveBeenCalledTimes(1)
+  })
+
+  it('starts no new round after a stop for a sync that joined during a round, which still finishes', async () => {
+    const store = new MemoryStore()
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => (answer = resolve))
+    const fetchPage = vi.fn(async (since: number) => {
+      await answered
+      return page(since + 1)
+    })
+    const engine = new SyncEngine({ fetchPage, store })
+    const pulling = engine.sync()
+    await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(1))
+
+    const joined = engine.sync()
+    engine.stop()
+    answer()
+    await Promise.all([pulling, joined])
+    expect(fetchPage).toHaveBeenCalledTimes(1)
+    expect(store.applied).toEqual([1])
+  })
+
   it('ignores notifications it already has', async () => {
     const store = new MemoryStore()
     const fetchPage = vi.fn(async () => page(3))

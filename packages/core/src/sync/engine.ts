@@ -133,15 +133,16 @@ export class SyncEngine {
     }
     this.running = (async () => {
       try {
-        // A request while the copy is noted as synced also makes the pull go round once more: it is still running then,
-        // so the request joined it, and the round it holds may have been answered before the request was made.
+        // A request while a round runs makes the pull go round once more, and so does one while the copy is noted as
+        // synced: the pull is still running then, so the request joined it, and its last round may have been answered
+        // before the request was made. After a stop no new round begins; the one under way finishes.
         do {
-          while (this.again) {
+          do {
             this.again = false
             await this.pullAll()
-          }
+          } while (this.again && !this.stopped)
           await this.options.store.markSynced?.((this.options.now ?? Date.now)())
-        } while (this.again)
+        } while (this.again && !this.stopped)
         this.failures = 0
         this.lastFailed = false
         this.cancelRetry()
@@ -168,7 +169,7 @@ export class SyncEngine {
     this.options.onProgress?.(progress === null ? null : { ...progress })
   }
 
-  /** Ends retries, e.g. on a sign-out; a pull under way still finishes. */
+  /** Ends retries, e.g. on a sign-out: no new round begins either; the round under way still finishes. */
   stop(): void {
     this.stopped = true
     this.cancelRetry()
