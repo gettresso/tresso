@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { oauthProviderFor, type MailServiceProvider, type OAuthProviderId } from '@tresso/core'
-import ProviderMark from './ProviderMark.vue'
-import WhatsAppMark from '@/components/ProviderMark.vue'
-import { PICKER_ORDER, PROVIDERS, WHATSAPP_CARD, type ProviderChoice } from './providers'
+import AppIcon from '@/components/AppIcon.vue'
+import ProviderMark from '@/components/ProviderMark.vue'
+import { markKind, PICKER_ORDER, PROVIDERS, WHATSAPP_CARD, type ProviderChoice } from './providers'
 
 /**
- * Step "Select your email provider": every provider Tresso knows, and setting up any other by hand. `whatsapp` adds
- * the WhatsApp card (the desktop app on macOS, once WhatsApp is turned on); nothing of it shows otherwise.
+ * Step "Choose your email provider" (the picker states of the ConnectFlow board): every provider Tresso knows as one
+ * list, one row each with the provider's mark, its name and one note, and setting up any other server by hand.
+ * `whatsapp` adds the WhatsApp row (the desktop app on macOS, once WhatsApp is turned on); nothing of it shows
+ * otherwise.
+ *
+ * A provider that signs in on its own page while this server cannot sign in with it stays in the list, drawn faded and
+ * not offered (aria-disabled, a press does nothing), with one line that says why.
  */
 const props = defineProps<{ address: string | null; signInProviders: OAuthProviderId[]; whatsapp?: boolean }>()
 const emit = defineEmits<{ pick: [choice: ProviderChoice]; otherAddress: []; whatsapp: [] }>()
+
+const LIMITED_ID = 'connect-picker-limited'
 
 function available(choice: ProviderChoice): boolean {
   if (choice === 'exchange' || choice === 'manual') return true
@@ -20,110 +27,121 @@ function available(choice: ProviderChoice): boolean {
 
 /** The operator did not set up signing in with Google or Microsoft (or the list could not be loaded). */
 const someUnavailable = computed(() => PICKER_ORDER.some((choice) => !available(choice)))
+
+function pick(choice: ProviderChoice): void {
+  if (!available(choice)) return
+  emit('pick', choice)
+}
 </script>
 
 <template>
   <div class="cf-heading">
-    <h1 id="connect-title">Select your email provider</h1>
+    <h1 id="connect-title" tabindex="-1">Choose your email provider</h1>
     <p class="cf-lead">
-      <template v-if="address">We could not tell who handles mail for {{ address }}. Pick your provider below, or enter the server settings yourself.</template>
+      <template v-if="address">We could not tell who handles mail for {{ address }}.</template>
       <template v-else>Pick your provider below, or enter the server settings yourself.</template>
     </p>
   </div>
-  <div class="tiles">
-    <button
-      v-for="choice in PICKER_ORDER"
-      :key="choice"
-      type="button"
-      class="tile"
-      :class="{ wide: choice === 'manual' }"
-      :disabled="!available(choice)"
-      @click="emit('pick', choice)"
-    >
-      <ProviderMark :provider="choice" :size="40" />
-      <span class="tile-text">
-        <span class="tile-name">{{ PROVIDERS[choice].name }}</span>
-        <span class="tile-note">{{ PROVIDERS[choice].note }}</span>
-      </span>
-    </button>
-    <button v-if="whatsapp" type="button" class="tile wide whatsapp" @click="emit('whatsapp')">
-      <WhatsAppMark kind="whatsapp" :size="40" />
-      <span class="tile-text">
-        <span class="tile-name">{{ WHATSAPP_CARD.name }}</span>
-        <span class="tile-note">{{ WHATSAPP_CARD.note }}</span>
-      </span>
-    </button>
-  </div>
-  <p v-if="someUnavailable" class="cf-hint">
-    Signing in with Google or Microsoft is not available right now; you can still connect with a password.
-  </p>
+  <ul class="choices" role="list">
+    <li v-for="choice in PICKER_ORDER" :key="choice">
+      <button
+        type="button"
+        class="choice"
+        :aria-disabled="available(choice) ? undefined : 'true'"
+        :aria-describedby="available(choice) ? undefined : LIMITED_ID"
+        @click="pick(choice)"
+      >
+        <ProviderMark :kind="markKind(choice)" />
+        <span class="choice-text">
+          <span class="choice-name">{{ PROVIDERS[choice].name }}</span>
+          <span class="choice-note">{{ PROVIDERS[choice].note }}</span>
+        </span>
+        <AppIcon class="choice-go" name="next" :size="16" />
+      </button>
+    </li>
+    <li v-if="whatsapp">
+      <button type="button" class="choice" @click="emit('whatsapp')">
+        <ProviderMark kind="whatsapp" />
+        <span class="choice-text">
+          <span class="choice-name">{{ WHATSAPP_CARD.name }}</span>
+          <span class="choice-note">{{ WHATSAPP_CARD.note }}</span>
+        </span>
+        <AppIcon class="choice-go" name="next" :size="16" />
+      </button>
+    </li>
+  </ul>
+  <p v-if="someUnavailable" :id="LIMITED_ID" class="cf-info">Signing in with Google or Microsoft is not available right now. You can still connect with a password.</p>
   <div class="cf-footer">
     <button type="button" class="button button-quiet" @click="emit('otherAddress')">Use another email address</button>
   </div>
 </template>
 
 <style scoped>
-.tiles {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+/* One card of rows, as the board draws the list: a hairline round it and between the rows. */
+.choices {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  list-style: none;
 }
-.tile {
+.choices li + li {
+  border-top: 1px solid var(--line);
+}
+/* The whole row is the button. */
+.choice {
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 64px;
-  padding: 12px 16px 12px 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: var(--paper);
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
   color: var(--ink);
+  font: inherit;
   text-align: left;
   cursor: pointer;
-  transition:
-    border-color var(--motion-fast) ease,
-    transform var(--motion-fast) var(--ease-out);
+  transition: background-color var(--motion-fast) ease;
 }
-.tile:hover:not(:disabled) {
-  border-color: var(--ink-3);
+.choice:hover:not([aria-disabled='true']),
+.choice:focus-visible {
+  background: var(--ground);
 }
-.tile:active:not(:disabled) {
-  transform: scale(0.98);
+/* Inside the card, so the ring is not cut by its rounded edge. */
+.choice:focus-visible {
+  outline-offset: -2px;
 }
-.tile:disabled {
-  opacity: 0.5;
+.choice[aria-disabled='true'] {
+  opacity: 0.4;
   cursor: default;
 }
-.tile.wide {
-  grid-column: 1 / -1;
-  border-style: dashed;
-}
-.tile.whatsapp {
-  border-style: solid;
-}
-.tile-text {
+.choice-text {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  gap: 2px;
   min-width: 0;
 }
-.tile-name {
-  font-size: 15px;
+.choice-name {
+  font-size: 14px;
   font-weight: 600;
+  line-height: 20px;
 }
-.tile-note {
+.choice-note {
   color: var(--ink-2);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 13px;
+  line-height: 19px;
 }
-@media (max-width: 600px) {
-  .tiles {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.choice-go {
+  flex-shrink: 0;
+  color: var(--ink-2);
 }
 @media (prefers-reduced-motion: reduce) {
-  .tile:active:not(:disabled) {
-    transform: none;
+  .choice {
+    transition: none;
   }
 }
 </style>

@@ -469,19 +469,19 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView()
       await enterAddress(wrapper, 'kim@studio-noord.example')
 
-      expect(dialog(wrapper).get('h1').text()).toBe('Select your email provider')
+      expect(dialog(wrapper).get('h1').text()).toBe('Choose your email provider')
       expect(dialog(wrapper).text()).toContain('We could not tell who handles mail for kim@studio-noord.example.')
-      expect(dialog(wrapper).findAll('.tile-name').map((name) => name.text())).toEqual(['Google', 'Outlook', 'Microsoft 365', 'iCloud', 'Yahoo', 'Exchange', 'Set up manually'])
+      expect(dialog(wrapper).findAll('.choice-name').map((name) => name.text())).toEqual(['Google', 'Outlook', 'Microsoft 365', 'iCloud', 'Yahoo', 'Exchange', 'Set up manually'])
 
-      await button(wrapper, 'YYahooYahoo Mail').trigger('click')
+      await button(wrapper, 'YahooYahoo Mail').trigger('click')
       expect(dialog(wrapper).get('h1').text()).toBe('Connect Yahoo Mail with an app password')
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
-      await button(wrapper, 'OOutlookOutlook.com, Hotmail and Live').trigger('click')
+      await button(wrapper, 'OutlookOutlook.com, Hotmail and Live').trigger('click')
       expect(dialog(wrapper).get('h1').text()).toBe('Connect Outlook')
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
-      await button(wrapper, "EExchangeYour company's own mail server").trigger('click')
+      await button(wrapper, "ExchangeYour company's own mail server").trigger('click')
       expect(dialog(wrapper).text()).toContain('Exchange servers often have IMAP turned off.')
     })
 
@@ -490,14 +490,14 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView()
       await button(wrapper, 'Choose my provider myself').trigger('click')
 
-      expect(dialog(wrapper).findAll('.tile').filter((tile) => tile.attributes('disabled') !== undefined).map((tile) => tile.get('.tile-name').text())).toEqual(['Google', 'Outlook', 'Microsoft 365'])
-      expect(dialog(wrapper).text()).toContain('Signing in with Google or Microsoft is not available right now; you can still connect with a password.')
+      expect(dialog(wrapper).findAll('.choice').filter((row) => row.attributes('aria-disabled') === 'true').map((row) => row.get('.choice-name').text())).toEqual(['Google', 'Outlook', 'Microsoft 365'])
+      expect(dialog(wrapper).text()).toContain('Signing in with Google or Microsoft is not available right now. You can still connect with a password.')
     })
 
     it('asks for the address on the next step when it was skipped', async () => {
       const wrapper = await mountView()
       await button(wrapper, 'Choose my provider myself').trigger('click')
-      await button(wrapper, '@Set up manuallyAny provider with IMAP and SMTP').trigger('click')
+      await button(wrapper, 'Set up manuallyAny provider with IMAP and SMTP').trigger('click')
 
       expect(dialog(wrapper).find('input[type="email"]').exists()).toBe(true)
       await dialog(wrapper).get('input[type="email"]').setValue('kim@studio-noord.example')
@@ -527,7 +527,7 @@ describe('connecting a mail account', () => {
       await dialog(wrapper).get('[aria-label="Back"]').trigger('click')
 
       await enterAddress(wrapper, 'kim@studio-noord.example')
-      await button(wrapper, '@Set up manuallyAny provider with IMAP and SMTP').trigger('click')
+      await button(wrapper, 'Set up manuallyAny provider with IMAP and SMTP').trigger('click')
 
       expect(dialog(wrapper).findAll('input.mono').map((input) => (input.element as HTMLInputElement).value)).toEqual(['imap.studio-noord.example', '993', 'smtp.studio-noord.example', '465'])
       expect((dialog(wrapper).find('input[type="password"]').element as HTMLInputElement).value).toBe('')
