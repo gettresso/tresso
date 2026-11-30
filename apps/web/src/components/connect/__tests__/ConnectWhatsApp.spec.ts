@@ -30,6 +30,12 @@ function status(wrapper: VueWrapper): string {
   return wrapper.get('p.visually-hidden[role="status"]').text()
 }
 
+/** What has the focus once every microtask after a change ran: the first moment a frame could be drawn. */
+async function atFirstMacrotask(): Promise<Element | null> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  return document.activeElement
+}
+
 describe('ConnectWhatsApp', () => {
   let wa: ReturnType<typeof useWhatsAppRelayStore>
 
@@ -458,6 +464,72 @@ describe('ConnectWhatsApp', () => {
     expect(connect).toHaveBeenCalledTimes(2)
     expect(primary(wrapper).text()).toBe('Done')
     expect(wrapper.text()).not.toContain('Closing now unlinks')
+    wrapper.unmount()
+  })
+
+  it("gives the focus to the step's heading when Show a new code goes as its start runs", async () => {
+    const start = starts()
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = { ...STARTING, link: 'waiting_for_scan', qr: rows(QR_SIZE_25) }
+    await flushPromises()
+    wa.bridge = { ...STOPPED, link: 'unlinked' }
+    await flushPromises()
+    const newCode = wrapper.get('.tile.empty button')
+    expect(newCode.text()).toBe('Show a new code')
+    let finish!: (started: boolean) => void
+    start.mockImplementation(() => {
+      wa.busy = 'start'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    ;(newCode.element as HTMLButtonElement).focus()
+    await newCode.trigger('click')
+    // The tile now says Getting a code…, and the step's heading has the focus, not the page.
+    expect(await atFirstMacrotask()).toBe(wrapper.get('h1').element)
+    expect(wrapper.get('h1').text()).toBe('Scan this code with your phone')
+    expect(wrapper.get('.tile').text()).toBe('Getting a code…')
+    expect(start).toHaveBeenLastCalledWith({ link: true })
+    wa.bridge = STARTING
+    wa.busy = null
+    finish(true)
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('opens the number question of a place change with the focus on its Cancel, which gives it to the saved place', async () => {
+    starts()
+    connects()
+    const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(async () => {
+      wa.error = 'Tresso cannot tell whether this Mac is linked to the same WhatsApp number as your Tresso server.'
+      wa.askNumber = 'mode'
+      return false
+    })
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const places = () => wrapper.findAll('[role="radio"]')
+    const question = () => wrapper.findAll('[role="alertdialog"]').find((dialog) => dialog.text().includes('Relay from this Mac'))
+    ;(places()[1]!.element as HTMLButtonElement).focus()
+    await places()[1]!.trigger('click')
+    await flushPromises()
+    const copy = wrapper.get('[role="alertdialog"]').findAll('button')[0]!
+    ;(copy.element as HTMLButtonElement).focus()
+    await copy.trigger('click')
+    // Refused for an unknown number: the question opens with the focus on its safe answer, not on a place.
+    const opened = await atFirstMacrotask()
+    await flushPromises()
+    expect(switchMode).toHaveBeenCalledTimes(1)
+    const no = question()!.findAll('button')[1]!
+    expect(no.text()).toBe('Cancel')
+    expect(opened).toBe(no.element)
+    expect(document.activeElement).toBe(no.element)
+    expect(places().map((place) => place.attributes('aria-checked'))).toEqual(['true', 'false'])
+
+    // Cancel: the question goes, and the saved place, Only this Mac, has the focus.
+    await no.trigger('click')
+    expect(await atFirstMacrotask()).toBe(places()[0]!.element)
+    expect(question()).toBeUndefined()
     wrapper.unmount()
   })
 

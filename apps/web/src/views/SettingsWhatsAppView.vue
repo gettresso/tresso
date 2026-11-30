@@ -72,6 +72,7 @@ const cancelCarriedButton = ref<HTMLButtonElement | null>(null)
 const tryAgainButton = ref<HTMLButtonElement | null>(null)
 const relayAnywayButton = ref<HTMLButtonElement | null>(null)
 const numberCancel = ref<HTMLButtonElement | null>(null)
+const dismissButton = ref<HTMLButtonElement | null>(null)
 /** What says how a task ended, for the focus to go to when the control that had it went (tabindex -1). */
 const relayValue = ref<HTMLElement | null>(null)
 const statusValue = ref<HTMLElement | null>(null)
@@ -361,7 +362,8 @@ async function confirmTakeover(): Promise<void> {
 async function relayAnyway(): Promise<void> {
   const task = wa.askNumber
   if (task === 'take-over') {
-    await pressOn('relay-anyway', () => wa.useThisMac({ number: true, keepGroups: keepGroups.value }))
+    // As a press of Use this Mac instead: it is busy ("Taking over…") with the focus while this Mac takes over.
+    await pressOn('take-over', () => wa.useThisMac({ number: true, keepGroups: keepGroups.value }))
   } else if (task === 'mode') {
     if (await pressOn('relay-anyway', () => savePlace('all', { copy: true, number: true, keepGroups: keepGroups.value }))) {
       confirmingMode.value = null
@@ -504,12 +506,30 @@ watch(
   },
   { immediate: true },
 )
-// The number question goes when it is answered (Relay from this Mac starts the step again at once): the place, or the
-// Mac that relays, says how it goes on; after No the step's own button is there again.
+// The number question opens (a take-over or a change of the place stopped at an unknown number): the focus goes to its
+// safe answer, as every question's does.
+watch(
+  () => Boolean(wa.askNumber) && !connecting.value,
+  async (open) => {
+    if (open) {
+      await nextTick()
+      numberCancel.value?.focus()
+    }
+  },
+)
+// The number question goes when it is answered (Relay from this Mac starts the step again at once): the place, or Use
+// this Mac instead (busy while this Mac takes over, else the Mac that relays), says how it goes on; after No the step's
+// own control is there again.
 handOver(
   () => Boolean(wa.askNumber) && !connecting.value,
   () => [relayAnywayButton.value, numberCancel.value],
   () => (numberStep.value === 'mode' ? modeSelect.value : takeoverButton.value !== null && !takeoverButton.value.disabled ? takeoverButton.value : relayValue.value),
+)
+// Dismiss: the line goes, and the switch it was about, else the row of the Mac that relays, has the focus.
+handOver(
+  () => Boolean(countsLine.value),
+  () => [dismissButton.value],
+  () => switchingLine.value ?? relayValue.value,
 )
 // A chat taken back in leaves the list: the next chat's button, else the one before, else the Messages above the list.
 watch(
@@ -626,7 +646,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="countsLine" class="waiting">
         <span>{{ countsLine }}</span>
-        <button type="button" class="button button-quiet outline" @click="wa.dismissCarryCounts()">Dismiss</button>
+        <button ref="dismissButton" type="button" class="button button-quiet outline" @click="wa.dismissCarryCounts()">Dismiss</button>
       </div>
 
       <section class="panel rows" aria-label="Connection">
@@ -811,6 +831,7 @@ onBeforeUnmount(() => {
               :ref="(element) => keepTakeBack(row.jid, element)"
               type="button"
               class="button button-quiet outline"
+              :aria-label="`Take back in ${row.name}`"
               :disabled="(offFor(`take-back:${row.jid}`) && !takingBack) || !readsHere"
               :aria-disabled="takingBack ? 'true' : undefined"
               :aria-busy="busyOn(`take-back:${row.jid}`)"
@@ -862,8 +883,8 @@ onBeforeUnmount(() => {
     <div v-if="wa.askNumber && !connecting" class="confirm" role="alertdialog" aria-labelledby="wa-number-title">
       <p id="wa-number-title"><strong>{{ wa.error }}</strong></p>
       <div class="actions">
-        <button ref="relayAnywayButton" type="button" class="button button-danger" :disabled="wa.busy !== null || pressed !== null" @click="relayAnyway">Relay from this Mac</button>
-        <button ref="numberCancel" type="button" class="button button-quiet" :disabled="wa.busy !== null || pressed !== null" @click="keepNumber">Cancel</button>
+        <button ref="relayAnywayButton" type="button" class="button button-danger" :disabled="wa.busy !== null" @click="relayAnyway">Relay from this Mac</button>
+        <button ref="numberCancel" type="button" class="button button-quiet" :disabled="wa.busy !== null" @click="keepNumber">Cancel</button>
       </div>
     </div>
     <p v-else-if="wa.error && !connecting" class="form-error" role="alert">{{ wa.error }}</p>

@@ -53,6 +53,8 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'components/AccountCard.vue', selector: '.name-field[readonly]' },
   { file: 'components/ServerAccountForm.vue', selector: ".save[aria-disabled='true']" },
   { file: 'components/connect/ImportPasswordForm.vue', selector: ".add[aria-disabled='true']" },
+  { file: 'components/ReadingPane.vue', selector: '.tool:disabled' },
+  { file: 'components/ReadingPane.vue', selector: '.verdict:disabled' },
 ]
 
 /**
@@ -69,6 +71,7 @@ const ONLY_CONTROLS: string[] = [
   'components/TodoDetail.vue',
   'components/chat/ChatBubble.vue',
   'components/AccountCard.vue',
+  'components/ReadingPane.vue',
 ]
 
 /** The CSS of a file: a stylesheet as it is, or a component's style blocks; comments left out. */
