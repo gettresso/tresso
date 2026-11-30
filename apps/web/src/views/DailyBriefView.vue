@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { briefProgress, briefSender, groupBrief, threadsToNote, type BriefEntry, type BriefGrouping, type BriefView } from '@tresso/core'
 import { shortTime } from '@/mail/format'
@@ -9,6 +9,7 @@ import { useBriefStore } from '@/stores/brief'
 import { useComposeStore } from '@/stores/compose'
 import { useMailStore } from '@/stores/mail'
 import AppIcon from '@/components/AppIcon.vue'
+import AttentionRow from '@/components/AttentionRow.vue'
 import SenderAvatar from '@/components/SenderAvatar.vue'
 import KeyShortcut from '@/components/KeyShortcut.vue'
 import LogoLoader from '@/components/LogoLoader.vue'
@@ -24,37 +25,161 @@ const actions = useBriefActions()
 
 const GROUPING_KEY = 'tresso.brief.grouping'
 
+/** What the page says instead of a list; also what is said once a brief that could not be read comes after all. */
+const NO_LONGER_HERE = 'This brief is no longer here. Tresso keeps the last two weeks of briefs.'
+const NO_BRIEF_YET = 'No brief yet. Once a day, mail that is good to know but asks nothing of you is gathered here, so it stays out of the way until then.'
+const GONE = 'Everything in this brief is gone from this device.'
+
 const briefId = computed(() => (typeof route.params.briefId === 'string' ? route.params.briefId : null))
+/** The brief the page is about: the one in the address, else the newest. */
+const wanted = computed(() => briefId.value ?? mail.dailyBriefs[0]?.id ?? null)
 const view = ref<BriefView | null>(null)
 const loaded = ref(false)
+/**
+ * The brief whose newest read failed, or null. The red row shows only while the page is about that brief, so a brief
+ * opened since never shows the failure of the one before; it loads instead.
+ */
+const failedBriefId = ref<string | null>(null)
+const failed = computed(() => failedBriefId.value !== null && failedBriefId.value === wanted.value)
+/** Try again is reading the brief: the row is busy until a read of it ends, and AttentionRow ignores a press meanwhile. */
+const retrying = ref(false)
+/** Try again failed as well: the row says so in other words, so the outcome is announced. */
+const retryFailed = ref(false)
+/** Said once when the red row goes because the brief could be read after all: what came in its place. */
+const notice = ref('')
 const grouping = ref<BriefGrouping>(readGrouping())
 
-/** Counts the loads, so one that finishes after a newer one does not put back what it read. */
+/**
+ * The red row's sentence. The brief is read from the copy on this device, never from the server, so there are no words
+ * of the server's own to show, and nothing about the connection. While Try again reads it is the first sentence again,
+ * but the row is busy then, so that is not read out as a failure; a read that fails again says "still" as the row stops
+ * being busy, so its polite status says the outcome after every press.
+ */
+const failureText = computed(() => (retryFailed.value && !retrying.value ? 'The brief still could not be loaded.' : 'The brief could not be loaded.'))
+
+/** Counts the reads, so one that finishes after a newer one began changes nothing: not what is shown, nor the red row. */
 let loads = 0
 
 async function load(): Promise<void> {
   const load = ++loads
-  const id = briefId.value ?? mail.dailyBriefs[0]?.id ?? null
-  const next = id === null ? null : await mail.dailyBrief(id)
+  const id = wanted.value
+  let next: BriefView | null
+  try {
+    next = id === null ? null : await mail.dailyBrief(id)
+  } catch (error) {
+    console.error('Reading the brief failed', error)
+    if (load === loads && id !== null) {
+      showFailure(id)
+    }
+    return
+  }
   if (load !== loads) {
     return
   }
-  view.value = next
-  loaded.value = mail.ready
+  showBrief(next)
+}
+
+/**
+ * Shows what a read found. When it takes the place of the red row, that is said once, and if Try again had the focus,
+ * the focus goes to the page's title.
+ */
+function showBrief(next: BriefView | null): void {
+  const resolved = failed.value
+  const change = (): void => {
+    view.value = next
+    loaded.value = mail.ready
+    failedBriefId.value = null
+    retrying.value = false
+    retryFailed.value = false
+    if (resolved) {
+      notice.value = shownInWords()
+    }
+  }
+  if (resolved) {
+    keepingFocus(change, () => document.getElementById('brief-title'))
+  } else {
+    change()
+  }
   // Only the newest brief stops being new by being opened; looking at an older one leaves it new.
   if (next !== null && next.brief.id === mail.dailyBriefs[0]?.id) {
     brief.seen(next.brief.id)
   }
 }
 
+/**
+ * The red row takes the place of the brief: what was on screen goes, as it may no longer be right. A failure that ends a
+ * Try again turns the row's words into "still".
+ */
+function showFailure(id: string): void {
+  keepingFocus(
+    () => {
+      view.value = null
+      loaded.value = false
+      failedBriefId.value = id
+      notice.value = ''
+      if (retrying.value) {
+        retrying.value = false
+        retryFailed.value = true
+      }
+    },
+    () => document.getElementById('brief-failed')?.querySelector('button'),
+  )
+}
+
+/** What now stands where the red row was, in the page's words; nothing while it loads, as that line says so itself. */
+function shownInWords(): string {
+  if (view.value !== null) {
+    return view.value.entries.length > 0 ? 'The brief is loaded.' : GONE
+  }
+  if (!loaded.value) {
+    return ''
+  }
+  return briefId.value !== null ? NO_LONGER_HERE : NO_BRIEF_YET
+}
+
+/**
+ * Makes a change that may take away the element with the focus (Try again as the brief comes or another brief is asked
+ * for, a button of the list as the red row takes its place). The focus then goes to `landing`, never to the page.
+ */
+function keepingFocus(change: () => void, landing: () => HTMLElement | null | undefined): void {
+  const focused = document.activeElement
+  change()
+  if (!(focused instanceof HTMLElement) || focused === document.body) {
+    return
+  }
+  void nextTick(() => {
+    if (!focused.isConnected && (document.activeElement === null || document.activeElement === document.body)) {
+      landing()?.focus()
+    }
+  })
+}
+
+/** Reads the brief again from the red row, which stays and is busy until a read of the brief ends. */
+function retry(): void {
+  retrying.value = true
+  notice.value = ''
+  void load()
+}
+
 // The brief follows the copy: a conversation noted here or on another device shows as noted at once.
 watch(
   () => [briefId.value, mail.dailyBriefs, mail.conversations, mail.latestBrief, mail.ready],
-  () => {
-    load().catch((error: unknown) => console.error('Reading the brief failed', error))
-  },
+  () => void load(),
   { immediate: true },
 )
+// Another brief (the address changed, or a newer one arrived): what Try again did and said was about the one before. A
+// red row about that one goes with it, and the read that follows does not resolve it, so the focus is kept here: when
+// Try again had it, it goes to the page's title.
+watch(wanted, () => {
+  keepingFocus(
+    () => {
+      retrying.value = false
+      retryFailed.value = false
+      notice.value = ''
+    },
+    () => document.getElementById('brief-title'),
+  )
+})
 watch(grouping, (value) => {
   try {
     localStorage.setItem(GROUPING_KEY, value)
@@ -106,7 +231,11 @@ const nextBrief = computed(() => {
   const date = new Date(next)
   return `The next brief arrives ${date.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })} at ${date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}.`
 })
-const earlier = computed(() => mail.dailyBriefs.filter((candidate) => candidate.id !== view.value?.brief.id))
+/** The other briefs: not the one on screen, nor the one the red row is about. */
+const earlier = computed(() => {
+  const current = view.value?.brief.id ?? (failed.value ? wanted.value : null)
+  return mail.dailyBriefs.filter((candidate) => candidate.id !== current)
+})
 
 function sender(entry: BriefEntry): { name: string | null; address: string } {
   return briefSender(entry.conversation) ?? { name: null, address: '' }
@@ -156,7 +285,8 @@ function briefLabel(createdAt: string): string {
         <header class="header">
           <div class="heading">
             <span class="kind"><AppIcon name="know" :size="16" />Mail to just know</span>
-            <FrameTitle id="brief-title">Daily brief</FrameTitle>
+            <!-- Focusable from code only: where the focus goes when Try again leaves as the brief comes. -->
+            <FrameTitle id="brief-title" tabindex="-1">Daily brief</FrameTitle>
             <span v-if="madeAt" class="made">
               <time :datetime="madeAt.iso">Brief for {{ madeAt.day }}, made at {{ madeAt.time }}</time>
               from {{ entries.length === 1 ? '1 conversation' : `${entries.length} conversations` }}
@@ -181,13 +311,29 @@ function briefLabel(createdAt: string): string {
             <RouterLink :to="{ name: 'settings-brief' }" class="info-link">Brief settings</RouterLink>
           </div>
 
-          <p v-if="!loaded && view === null" class="empty" role="status"><LogoLoader /> Loading the brief…</p>
-          <p v-else-if="view === null && briefId !== null" class="empty">This brief is no longer here. Tresso keeps the last two weeks of briefs.</p>
+          <p class="visually-hidden" role="status">{{ notice }}</p>
+
+          <!--
+            A read that failed, in the place of the brief. Busy while Try again reads, the row too, so its first words
+            meanwhile are not read out as a failure; every failure after a press says "still", so each one is announced.
+          -->
+          <AttentionRow
+            v-if="failed"
+            id="brief-failed"
+            tone="danger"
+            :text="failureText"
+            action="Try again"
+            :busy="retrying"
+            :aria-busy="retrying ? 'true' : undefined"
+            @act="retry"
+          />
+          <p v-else-if="!loaded && view === null" class="empty" role="status"><LogoLoader /> Loading the brief…</p>
+          <p v-else-if="view === null && briefId !== null" class="empty">{{ NO_LONGER_HERE }}</p>
           <div v-else-if="view === null" class="empty">
-            <p>No brief yet. Once a day, mail that is good to know but asks nothing of you is gathered here, so it stays out of the way until then.</p>
+            <p>{{ NO_BRIEF_YET }}</p>
             <p v-if="nextBrief">{{ nextBrief }}</p>
           </div>
-          <p v-else-if="entries.length === 0" class="empty">Everything in this brief is gone from this device.</p>
+          <p v-else-if="entries.length === 0" class="empty">{{ GONE }}</p>
 
           <template v-if="entries.length > 0">
             <div class="toolbar">

@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
-import type { ChangePage, DailyBriefSettings, SyncedMessage, SyncedSmartInbox } from '@tresso/core'
+import type { BriefView, ChangePage, DailyBriefSettings, SyncedDailyBrief, SyncedMessage, SyncedSmartInbox } from '@tresso/core'
 import { deleteMailDatabase } from '@/mail/db'
+import { useBriefStore } from '@/stores/brief'
 import { useMailStore } from '@/stores/mail'
 import DailyBriefView from '../DailyBriefView.vue'
 
@@ -70,6 +71,8 @@ async function settle(): Promise<void> {
 
 describe('DailyBriefView', () => {
   const requests: { method: string; path: string; body: unknown }[] = []
+  /** Briefs the pulls after the first one bring, as a newer brief arrives. */
+  let laterBriefs: SyncedDailyBrief[] = []
   let router: Router
   let wrapper: VueWrapper | null = null
 
@@ -78,6 +81,7 @@ describe('DailyBriefView', () => {
     vi.stubGlobal('localStorage', memoryStorage())
     setActivePinia(createPinia())
     requests.length = 0
+    laterBriefs = []
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -117,7 +121,9 @@ describe('DailyBriefView', () => {
             ],
             deleted: [],
           }
-          return new Response(JSON.stringify(since === 0 ? first : { ...first, cursor: since, mailAccounts: [], folders: [], threads: [], messages: [], smartInboxes: [], dailyBriefs: [] }))
+          // A later pull brings nothing new, or the newer briefs past the stored cursor (the engine skips a page that is not).
+          const cursor = laterBriefs.length > 0 ? since + 1 : since
+          return new Response(JSON.stringify(since === 0 ? first : { ...first, cursor, mailAccounts: [], folders: [], threads: [], messages: [], smartInboxes: [], dailyBriefs: laterBriefs }))
         }
         if (url.pathname === '/api/v1/daily-brief-settings') {
           return new Response(JSON.stringify(settings))
@@ -181,6 +187,8 @@ describe('DailyBriefView', () => {
     expect(rows()[0]!.text()).toContain('Snippet t1')
     expect(wrapper!.get('.progress').text()).toBe('0 of 3 noted')
     expect(wrapper!.text()).toContain('The next brief arrives')
+    // Nothing failed, so there is nothing to say.
+    expect(notice()).toBe('')
   })
 
   it('groups per sender on request', async () => {
@@ -262,5 +270,377 @@ describe('DailyBriefView', () => {
 
     expect(rows().map((row) => row.get('.subject').text())).toEqual(['Subject t1'])
     expect(localStorage.getItem('tresso.brief.seen')).toBeNull()
+  })
+
+  /** A read of the brief the test holds: it answers with what the copy has (or `view`), or fails, in any order. */
+  interface HeldRead {
+    briefId: string
+    answer: () => void
+    answerWith: (view: BriefView | null) => void
+    fail: (error: unknown) => void
+  }
+
+  /** From now on the view's reads of the brief wait for the test. */
+  function holdReads(): HeldRead[] {
+    const mail = useMailStore()
+    const read = mail.dailyBrief
+    const reads: HeldRead[] = []
+    vi.spyOn(mail, 'dailyBrief').mockImplementation(
+      (briefId: string) =>
+        new Promise<BriefView | null>((resolve, reject) => {
+          reads.push({ briefId, answer: () => resolve(read(briefId)), answerWith: resolve, fail: reject })
+        }),
+    )
+    return reads
+  }
+
+  /** Mounts the view again at `path`, with its reads held from the first one on. */
+  async function remount(path: string): Promise<HeldRead[]> {
+    wrapper!.unmount()
+    const reads = holdReads()
+    await router.push(path)
+    wrapper = mount(DailyBriefView, { global: { plugins: [router] }, attachTo: document.body })
+    await settle()
+    return reads
+  }
+
+  function tryAgain() {
+    return wrapper!.get('.attention button')
+  }
+
+  /** The polite status that says what took the red row's place. */
+  function notice(): string {
+    return wrapper!.get('p.visually-hidden[role="status"]').text()
+  }
+
+  describe('when the brief cannot be read', () => {
+    beforeEach(() => {
+      // The failure is logged as well; these tests look at what the page says.
+      vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('says so in a red row with Try again, in the place of the brief, instead of loading for ever', async () => {
+      const reads = await remount('/brief')
+      expect(wrapper!.text()).toContain('Loading the brief…')
+      expect(notice()).toBe('')
+
+      reads[0]!.fail(new DOMException('The database connection is closing.', 'InvalidStateError'))
+      await settle()
+
+      const row = wrapper!.get('.attention')
+      expect(row.classes()).toContain('danger')
+      expect(row.attributes('role')).toBe('status')
+      expect(row.text()).toContain('The brief could not be loaded.')
+      expect(row.text()).not.toContain('database')
+      expect(tryAgain().text()).toBe('Try again')
+      expect(tryAgain().attributes('disabled')).toBeUndefined()
+      expect(wrapper!.text()).not.toContain('Loading the brief')
+      expect(rows()).toHaveLength(0)
+      expect(wrapper!.find('.made').exists()).toBe(false)
+      // The other briefs stay a click away; the one that failed is not one of them.
+      expect(wrapper!.get('nav.earlier').findAll('a').map((link) => link.attributes('href'))).toEqual(['/brief/b0'])
+    })
+
+    it('is busy while Try again reads, ignores a second press, then shows the brief, says so, and keeps the focus', async () => {
+      const reads = await remount('/brief')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+      const button = tryAgain()
+      ;(button.element as HTMLButtonElement).focus()
+
+      await button.trigger('click')
+      await settle()
+      expect(reads).toHaveLength(2)
+      expect(wrapper!.get('.attention').attributes('aria-busy')).toBe('true')
+      expect(button.attributes('aria-busy')).toBe('true')
+      expect(button.attributes('aria-disabled')).toBe('true')
+      expect(button.attributes('disabled')).toBeUndefined()
+      expect(document.activeElement).toBe(button.element)
+
+      await button.trigger('click')
+      await settle()
+      expect(reads).toHaveLength(2)
+
+      reads[1]!.answer()
+      await settle()
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(rows().map((row) => row.get('.subject').text())).toEqual(['Subject t1', 'Subject t2', 'Subject t3'])
+      expect(notice()).toBe('The brief is loaded.')
+      expect(document.activeElement).toBe(wrapper!.get('#brief-title').element)
+    })
+
+    it('says what took the place of the red row: gone from this device, no brief yet, no longer here, nothing while it loads', async () => {
+      const mail = useMailStore()
+      const reads = await remount('/brief')
+
+      // The brief, with none of its conversations on this device.
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+      await tryAgain().trigger('click')
+      await settle()
+      reads[1]!.answerWith({ brief: mail.dailyBriefs[0]!, entries: [] })
+      await settle()
+      expect(wrapper!.get('.empty').text()).toBe('Everything in this brief is gone from this device.')
+      expect(notice()).toBe('Everything in this brief is gone from this device.')
+
+      // No brief at all.
+      await mail.refresh()
+      await settle()
+      reads[2]!.fail(new Error('disk'))
+      await settle()
+      expect(notice()).toBe('')
+      await tryAgain().trigger('click')
+      await settle()
+      reads[3]!.answerWith(null)
+      await settle()
+      const noBrief = 'No brief yet. Once a day, mail that is good to know but asks nothing of you is gathered here, so it stays out of the way until then.'
+      expect(wrapper!.get('.empty').text()).toContain(noBrief)
+      expect(notice()).toBe(noBrief)
+
+      // A brief in the address that is no longer there.
+      await router.push('/brief/b0')
+      await settle()
+      expect(notice()).toBe('')
+      reads[4]!.fail(new Error('disk'))
+      await settle()
+      await tryAgain().trigger('click')
+      await settle()
+      reads[5]!.answerWith(null)
+      await settle()
+      expect(wrapper!.get('.empty').text()).toBe('This brief is no longer here. Tresso keeps the last two weeks of briefs.')
+      expect(notice()).toBe('This brief is no longer here. Tresso keeps the last two weeks of briefs.')
+
+      // Nothing while it loads, as the loading line says so itself: the copy closes (a sign-out) while the row shows.
+      await mail.refresh()
+      await settle()
+      reads[6]!.fail(new Error('disk'))
+      await settle()
+      await mail.stop()
+      await settle()
+      reads[7]!.answer()
+      await settle()
+      expect(reads.map((read) => read.briefId)).toEqual(['b1', 'b1', 'b1', 'b1', 'b0', 'b0', 'b0', 'b0'])
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(wrapper!.text()).toContain('Loading the brief…')
+      expect(notice()).toBe('')
+    })
+
+    it('says it failed again after every press of Try again that fails, with the focus kept on it', async () => {
+      const reads = await remount('/brief')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        ;(tryAgain().element as HTMLButtonElement).focus()
+        await tryAgain().trigger('click')
+        await settle()
+        // Busy with its first words, so they are not read out as a failure meanwhile.
+        expect(wrapper!.get('.attention').attributes('aria-busy')).toBe('true')
+        expect(wrapper!.get('.attention').text()).toContain('The brief could not be loaded.')
+
+        reads[attempt]!.fail(new Error('disk'))
+        await settle()
+        expect(wrapper!.get('.attention').attributes('aria-busy')).toBeUndefined()
+        expect(wrapper!.get('.attention').attributes('role')).toBe('status')
+        expect(wrapper!.get('.attention').text()).toContain('The brief still could not be loaded.')
+        expect(tryAgain().attributes('aria-disabled')).toBeUndefined()
+        expect(document.activeElement).toBe(tryAgain().element)
+        expect(notice()).toBe('')
+      }
+    })
+
+    it('lets no late answer of an earlier read overwrite a newer one', async () => {
+      const mail = useMailStore()
+      const reads = await remount('/brief')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+
+      // Try again reads; meanwhile the copy changes, the page reads again, and that read brings the brief.
+      await tryAgain().trigger('click')
+      await settle()
+      await mail.refresh()
+      await settle()
+      expect(reads).toHaveLength(3)
+      reads[2]!.answer()
+      await settle()
+      expect(rows()).toHaveLength(3)
+      expect(notice()).toBe('The brief is loaded.')
+
+      // Try again's own read fails late: the brief stays, with no red row.
+      reads[1]!.fail(new Error('disk'))
+      await settle()
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(rows()).toHaveLength(3)
+
+      // The other way round: a newer read fails, and an earlier one brings the brief late: the red row stays.
+      await mail.refresh()
+      await settle()
+      await mail.refresh()
+      await settle()
+      expect(reads).toHaveLength(5)
+      reads[4]!.fail(new Error('disk'))
+      await settle()
+      reads[3]!.answer()
+      await settle()
+      expect(wrapper!.get('.attention').text()).toContain('The brief could not be loaded.')
+      expect(rows()).toHaveLength(0)
+    })
+
+    it('shows the brief asked for when another one is opened while one failed or loads', async () => {
+      const reads = await remount('/brief')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+
+      // Opened while the newest failed: its failure goes, and the brief asked for loads and shows.
+      await wrapper!.get('nav.earlier a').trigger('click')
+      await settle()
+      expect(router.currentRoute.value.fullPath).toBe('/brief/b0')
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(wrapper!.text()).toContain('Loading the brief…')
+      reads[1]!.answer()
+      await settle()
+      expect(rows().map((row) => row.get('.subject').text())).toEqual(['Subject t1'])
+
+      // Opened while another loads: the brief asked for last shows, whatever the other one's read does later.
+      await router.push('/brief/b1')
+      await settle()
+      await router.push('/brief/b0')
+      await settle()
+      reads[2]!.fail(new Error('disk'))
+      await settle()
+      reads[3]!.answer()
+      await settle()
+      await router.push('/brief/b1')
+      await settle()
+      await router.push('/brief/b0')
+      await settle()
+      reads[5]!.answer()
+      await settle()
+      reads[4]!.answer()
+      await settle()
+      expect(reads.map((read) => read.briefId)).toEqual(['b1', 'b0', 'b1', 'b0', 'b1', 'b0'])
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(rows().map((row) => row.get('.subject').text())).toEqual(['Subject t1'])
+    })
+
+    it('starts over for a brief opened while Try again reads the one on screen that failed', async () => {
+      const reads = holdReads()
+      await useMailStore().refresh()
+      await settle()
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+      await tryAgain().trigger('click')
+      await settle()
+
+      // It loads; it is not "no longer here" because the brief before was read once.
+      await router.push('/brief/b0')
+      await settle()
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(wrapper!.text()).toContain('Loading the brief…')
+      expect(wrapper!.text()).not.toContain('no longer here')
+
+      // Its own failure is a first one: not busy, not "still", whatever Try again's read of the other brief does later.
+      reads[2]!.fail(new Error('disk'))
+      await settle()
+      reads[1]!.fail(new Error('disk'))
+      await settle()
+      expect(reads.map((read) => read.briefId)).toEqual(['b1', 'b1', 'b0'])
+      expect(wrapper!.get('.attention').text()).toContain('The brief could not be loaded.')
+      expect(wrapper!.get('.attention').attributes('aria-busy')).toBeUndefined()
+
+      await router.push('/brief')
+      await settle()
+      reads[3]!.answer()
+      await settle()
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(rows()).toHaveLength(3)
+    })
+
+    it('keeps the focus on the page when a newer brief arrives while Try again has it', async () => {
+      const reads = await remount('/brief')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+      ;(tryAgain().element as HTMLButtonElement).focus()
+
+      laterBriefs = [{ id: 'b2', coversFrom: '2026-10-20T08:00:00+00:00', coversUntil: '2026-10-21T07:59:59+00:00', threadIds: ['t1'], createdAt: '2026-10-21T08:00:00+00:00' }]
+      await useMailStore().syncNow()
+      await settle()
+
+      // The page is about the newer brief now: the row about the one before goes, and the newer one loads.
+      expect(useMailStore().dailyBriefs.map((candidate) => candidate.id)).toEqual(['b2', 'b1', 'b0'])
+      // A pull refreshes the screens as each page lands and once more at its end, so the newer brief may be read twice.
+      expect([...new Set(reads.map((read) => read.briefId))]).toEqual(['b1', 'b2'])
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(wrapper!.text()).toContain('Loading the brief…')
+      expect(document.activeElement).toBe(wrapper!.get('#brief-title').element)
+    })
+
+    it('keeps the focus on the page when the address changes while Try again reads', async () => {
+      const reads = await remount('/brief/b0')
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+      ;(tryAgain().element as HTMLButtonElement).focus()
+      await tryAgain().trigger('click')
+      await settle()
+
+      await router.push('/brief')
+      await settle()
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(document.activeElement).toBe(wrapper!.get('#brief-title').element)
+
+      // Try again's late failure changes nothing; the brief in the address comes, with nothing to say about a row.
+      reads[1]!.fail(new Error('disk'))
+      await settle()
+      reads[2]!.answer()
+      await settle()
+      expect(reads.map((read) => read.briefId)).toEqual(['b0', 'b0', 'b1'])
+      expect(wrapper!.find('.attention').exists()).toBe(false)
+      expect(rows()).toHaveLength(3)
+      expect(notice()).toBe('')
+      expect(document.activeElement).toBe(wrapper!.get('#brief-title').element)
+    })
+
+    it('moves the focus to Try again when the red row takes the place of the list that had it', async () => {
+      const reads = holdReads()
+      const noted = rows()[0]!.findAll('button').find((button) => button.text() === 'Noted')!
+      ;(noted.element as HTMLButtonElement).focus()
+
+      await useMailStore().refresh()
+      await settle()
+      reads[0]!.fail(new Error('disk'))
+      await settle()
+
+      expect(rows()).toHaveLength(0)
+      expect(document.activeElement).toBe(tryAgain().element)
+    })
+  })
+
+  it('keeps the other states as they were: no longer here, no brief yet, the brief off, gone from this device', async () => {
+    const reads = await remount('/brief/gone-for-good')
+    reads[0]!.answer()
+    await settle()
+    expect(wrapper!.get('.empty').text()).toBe('This brief is no longer here. Tresso keeps the last two weeks of briefs.')
+
+    await router.push('/brief')
+    await settle()
+    reads[1]!.answerWith(null)
+    await settle()
+    expect(wrapper!.get('.empty').text()).toContain('No brief yet. Once a day, mail that is good to know but asks nothing of you is gathered here, so it stays out of the way until then.')
+    expect(wrapper!.get('.empty').text()).toContain('The next brief arrives')
+
+    useBriefStore().settings = { ...settings, enabled: false, nextBriefAt: null }
+    await settle()
+    expect(wrapper!.get('.empty').text()).toContain('The daily brief is off.')
+
+    await useMailStore().refresh()
+    await settle()
+    reads[2]!.answerWith({ brief: useMailStore().dailyBriefs[0]!, entries: [] })
+    await settle()
+    expect(wrapper!.get('.empty').text()).toBe('Everything in this brief is gone from this device.')
+    expect(wrapper!.find('.attention').exists()).toBe(false)
   })
 })
