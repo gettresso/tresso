@@ -660,6 +660,17 @@ describe('connecting a mail account', () => {
       expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Mail accounts are limited to 10.', detail: null })
     })
 
+    it('says the plain sentence, not the status text, when the server crashed', async () => {
+      // A server error as production answers it: API Platform puts the status text in the detail.
+      checkAnswer = new Response(JSON.stringify({ type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }), { status: 500, headers: { 'Content-Type': 'application/problem+json' } })
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Check your connection and try again.', detail: null })
+      expect(dialog(wrapper).text()).not.toContain('Internal Server Error')
+    })
+
     it('says why when there were too many checks', async () => {
       checkAnswer = new Response(JSON.stringify({ detail: 'Too many connection checks. Wait a few minutes, then try again.' }), { status: 429, headers: { 'Content-Type': 'application/json' } })
       const wrapper = await mountView()

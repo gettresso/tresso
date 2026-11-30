@@ -30,7 +30,7 @@ describe('SettingsSmartInboxesView', () => {
   let router: Router
   let rules: SenderRule[] | 'fail'
   /** How a Forget fails: with a problem detail, with a body that has none, or not at all. */
-  let failForget: 'detail' | 'bare' | false
+  let failForget: 'detail' | 'bare' | 'crash' | false
   /** While set, a Forget waits for it before the server answers. */
   let forgetHeld: Promise<void> | null
   let times: string[]
@@ -71,6 +71,10 @@ describe('SettingsSmartInboxesView', () => {
           await forgetHeld
           if (failForget === 'detail') {
             return new Response(JSON.stringify({ detail: 'This rule belongs to a smart inbox that is being deleted.' }), { status: 409 })
+          }
+          if (failForget === 'crash') {
+            // A server error as production answers it: API Platform puts the status text in the detail.
+            return new Response(JSON.stringify({ type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }), { status: 500, headers: { 'Content-Type': 'application/problem+json' } })
           }
           if (failForget === 'bare') {
             return new Response('upstream timeout', { status: 502 })
@@ -262,6 +266,17 @@ describe('SettingsSmartInboxesView', () => {
     await settle()
     expect(rows(view, 'Remembered senders').map((row) => row.find('.title').text())).toEqual(['@airline.example'])
     expect(view.find('.attention').exists()).toBe(false)
+  })
+
+  it('says plainly that a sender could not be forgotten when the server crashed, not the status text', async () => {
+    failForget = 'crash'
+    const view = await mountView()
+
+    await rows(view, 'Remembered senders')[0]!.get('button').trigger('click')
+    await settle()
+
+    expect(rows(view, 'Remembered senders')[0]!.get('.attention').text()).toBe('This sender could not be forgotten. Try again in a moment.')
+    expect(view.text()).not.toContain('Internal Server Error')
   })
 
   it('says plainly that a sender could not be forgotten when the server gave no reason', async () => {

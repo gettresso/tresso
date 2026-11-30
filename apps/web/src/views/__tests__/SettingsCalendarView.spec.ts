@@ -35,7 +35,7 @@ describe('SettingsCalendarView', () => {
   let planned: boolean
   /** How the scheduling preferences answer: as the server would, failed, refused, or not yet. */
   let failGet: boolean
-  let failPatch: 'down' | 'network' | 'refused' | null
+  let failPatch: 'down' | 'crash' | 'network' | 'refused' | null
   let holdGet: ((response: Response) => void) | null
   let holdPatch: ((response: Response) => void) | null
   let wrapper: VueWrapper | null = null
@@ -69,7 +69,11 @@ describe('SettingsCalendarView', () => {
           })
         }
         if (failPatch === 'down') {
-          return new Response(JSON.stringify({ detail: 'Planning is paused for maintenance.' }), { status: 503 })
+          return new Response(JSON.stringify({ detail: 'Planning is paused for this account.' }), { status: 409 })
+        }
+        if (failPatch === 'crash') {
+          // A server error as production answers it: API Platform puts the status text in the detail.
+          return new Response(JSON.stringify({ type: '/errors/500', title: 'Internal Server Error', status: 500, detail: 'Internal Server Error' }), { status: 500, headers: { 'Content-Type': 'application/problem+json' } })
         }
         if (failPatch === 'network') {
           throw new TypeError('Failed to fetch')
@@ -222,9 +226,20 @@ describe('SettingsCalendarView', () => {
     await settle()
 
     expect(view.findAll('.attention')).toHaveLength(1)
-    expect(view.get('.attention').text()).toBe('Your changes were not saved. Planning is paused for maintenance.')
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. Planning is paused for this account.')
     expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBeUndefined()
     expect(view.get('.result').text()).toBe('')
+  })
+
+  it('says the plain sentence, not the status text, when the server crashed', async () => {
+    const view = await mountView()
+    failPatch = 'crash'
+
+    await view.get('#calendar-plan-todos').trigger('click')
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('.attention').text()).toBe('Your changes were not saved. Check your connection and save again.')
   })
 
   it('shows what the server refused under the switch, not as the red row', async () => {
