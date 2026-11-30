@@ -121,6 +121,40 @@ describe('SyncEngine', () => {
     expect(store.applied).toEqual([1, 2])
   })
 
+  it('goes round once more for a sync or a notification that comes while the copy is noted as synced', async () => {
+    const store = new MemoryStore()
+    // Each note that the copy is synced waits for the test, as a slow write to the copy does.
+    const notes: (() => void)[] = []
+    const markSynced = vi.fn(() => new Promise<void>((resolve) => notes.push(resolve)))
+    let latest = 1
+    const fetchPage = vi.fn(async (since: number) => page(Math.max(since, latest)))
+    const engine = new SyncEngine({ fetchPage, store: { cursor: () => store.cursor(), apply: (p) => store.apply(p), markSynced } })
+
+    // The server changes after the pull's last page was answered; the sync asked for it comes while that pull notes.
+    const pulling = engine.sync()
+    await vi.waitFor(() => expect(notes).toHaveLength(1))
+    latest = 2
+    const asked = engine.sync()
+    notes[0]!()
+    await vi.waitFor(() => expect(notes).toHaveLength(2))
+    notes[1]!()
+    await Promise.all([pulling, asked])
+    expect(store.applied).toEqual([1, 2])
+
+    // The same for a notification beyond the stored cursor.
+    const next = engine.sync()
+    await vi.waitFor(() => expect(notes).toHaveLength(3))
+    latest = 3
+    const notified = engine.notify(3)
+    notes[2]!()
+    await vi.waitFor(() => expect(notes).toHaveLength(4))
+    notes[3]!()
+    expect(await notified).toBe(true)
+    await next
+    expect(store.applied).toEqual([1, 2, 3])
+    expect(fetchPage.mock.calls.map(([since]) => since)).toEqual([0, 1, 2, 2])
+  })
+
   it('ignores notifications it already has', async () => {
     const store = new MemoryStore()
     const fetchPage = vi.fn(async () => page(3))
