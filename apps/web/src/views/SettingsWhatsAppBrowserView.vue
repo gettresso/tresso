@@ -7,6 +7,7 @@ import { chatName } from '@/components/chat/chatTexts'
 import { deviceLabel, LEFT_OUT_KEPT, linkedAge, otherRelayText } from '@/components/chat/whatsappTexts'
 import AppIcon from '@/components/AppIcon.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 
 /**
  * Settings, WhatsApp in the browser (the WhatsApp plan's WP11): what the server's chat account says, read only. The
@@ -84,11 +85,8 @@ const linkRow = computed(() => {
 const groupsValue = computed(() => (account.value?.includeGroups === false ? 'Direct chats only' : 'Direct chats and groups'))
 const leftOutRows = computed(() => chats.leftOut.map((chat) => ({ id: chat.id, name: chatName(chat) })))
 
-async function setNotify(event: Event): Promise<void> {
-  const box = event.target as HTMLInputElement
-  const wanted = box.checked
-  // The switch shows what the server holds until it answered.
-  box.checked = account.value?.notify === true
+/** The switch shows what the server holds until it answered: it moves once the server took the change. */
+async function setNotify(wanted: boolean): Promise<void> {
   if (saving.value) {
     return
   }
@@ -170,12 +168,12 @@ onBeforeUnmount(() => {
         </div>
         <div class="option">
           <span class="option-text">
-            <label for="wa-notify" class="option-label">Notify me</label>
+            <label id="wa-notify-label" for="wa-notify" class="option-label">Notify me</label>
             <span id="wa-notify-note" class="option-note">
               Push notifications on your phone for new WhatsApp messages, naming the chat only, and notifications on the Mac that relays WhatsApp. This browser shows none.
             </span>
           </span>
-          <input id="wa-notify" type="checkbox" role="switch" class="switch" aria-describedby="wa-notify-note" :checked="account.notify" :disabled="saving" @change="setNotify" />
+          <ToggleSwitch id="wa-notify" :model-value="account.notify" labelledby="wa-notify-label" describedby="wa-notify-note" :disabled="saving" @update:model-value="setNotify" />
         </div>
         <p v-if="error" class="form-error" role="alert">{{ error }}</p>
       </section>
@@ -344,13 +342,6 @@ h3 {
 .option-value {
   flex-shrink: 0;
   color: var(--ink);
-}
-.switch {
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  margin-top: 2px;
-  accent-color: var(--know);
 }
 .left-list {
   display: flex;

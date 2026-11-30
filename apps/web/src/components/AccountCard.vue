@@ -368,6 +368,11 @@ function remove(): Promise<void> {
 .name-field[aria-invalid='true'] {
   border-color: var(--danger);
 }
+/* Read only while the name is saved: the field at the one dim value of an unavailable control; the line under it stays. */
+.name-field[readonly] {
+  opacity: 0.4;
+  cursor: default;
+}
 .recipients {
   font-size: 12px;
   line-height: 16px;

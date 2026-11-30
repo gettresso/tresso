@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useChatsStore } from '@/stores/chats'
 import { useMailStore } from '@/stores/mail'
 import { useWhatsAppRelayStore } from '@/stores/whatsappRelay'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import { ACCOUNT_ID, FakeChatServer } from '@/stores/__tests__/chatServerFixture'
 import { at, DIRECT, GROUP, NOW } from '@/stores/__tests__/chatFixtures'
 import appRouter from '@/router'
@@ -238,9 +239,10 @@ describe('WhatsApp in the browser', () => {
       ])
       expect(view.text()).toContain('Chats to bring inChange this on the Mac that relays WhatsApp.Direct chats and groups')
       // The controls are Notify me and removing the chats from the server.
-      expect(view.findAll('button').map((button) => button.text())).toEqual(['Remove WhatsApp from your Tresso server'])
+      expect(view.findAll('button:not([role="switch"])').map((button) => button.text())).toEqual(['Remove WhatsApp from your Tresso server'])
+      expect(view.findAll('[role="switch"]').map((control) => control.attributes('id'))).toEqual(['wa-notify'])
       expect(view.findAll('select')).toEqual([])
-      expect(view.findAll('input').map((input) => input.attributes('id'))).toEqual(['wa-notify'])
+      expect(view.findAll('input')).toEqual([])
       for (const word of ['Use this Mac instead', 'Change folder', 'Disconnect', 'Connect WhatsApp', 'Where messages live', 'Show how to link', 'Take back in']) {
         expect(view.text()).not.toContain(word)
       }
@@ -261,19 +263,34 @@ describe('WhatsApp in the browser', () => {
       await relayed()
       const view = await show('/settings/whatsapp', SettingsWhatsAppBrowserView)
       await vi.waitFor(() => expect(view.find('#wa-notify').exists()).toBe(true))
-      const box = view.get<HTMLInputElement>('#wa-notify')
-      expect(box.element.checked).toBe(false)
-      expect(box.attributes('role')).toBe('switch')
-      await box.setValue(true)
+      const notify = view.get('#wa-notify')
+      // The shared switch, named by its row and described by its note.
+      expect(view.getComponent(ToggleSwitch).element).toBe(notify.element)
+      expect(notify.attributes('role')).toBe('switch')
+      expect(notify.attributes('aria-checked')).toBe('false')
+      expect(view.get(`#${notify.attributes('aria-labelledby')!}`).text()).toBe('Notify me')
+      expect(view.get('label[for="wa-notify"]').text()).toBe('Notify me')
+      expect(notify.attributes('aria-describedby')).toBe('wa-notify-note')
+
+      // While the server takes it, the switch shows what the server holds, out of the tab order.
+      let answer!: () => void
+      server.held.set('updateAccount', new Promise<void>((resolve) => (answer = resolve)))
+      await notify.trigger('click')
+      await flushPromises()
+      expect(view.get('#wa-notify').attributes('aria-checked')).toBe('false')
+      expect(view.get('#wa-notify').attributes('disabled')).toBeDefined()
+      server.held.delete('updateAccount')
+      answer()
       await flushPromises()
       expect(server.callsOf('updateAccount')).toEqual([[ACCOUNT_ID, { notify: true }]])
-      await vi.waitFor(() => expect(view.get<HTMLInputElement>('#wa-notify').element.checked).toBe(true))
+      await vi.waitFor(() => expect(view.get('#wa-notify').attributes('aria-checked')).toBe('true'))
+      await vi.waitFor(() => expect(view.get('#wa-notify').attributes('disabled')).toBeUndefined())
 
       server.fail('updateAccount', new ChatApiError(503, 'Unavailable.'))
-      await view.get('#wa-notify').setValue(false)
+      await view.get('#wa-notify').trigger('click')
       await flushPromises()
       expect(view.get('[role="alert"]').text()).toBe('Your Tresso server could not take this change just now. Try again.')
-      expect(view.get<HTMLInputElement>('#wa-notify').element.checked).toBe(true)
+      expect(view.get('#wa-notify').attributes('aria-checked')).toBe('true')
     })
 
     it('lists the chats left out, read only, with why they are taken back in on the Mac', async () => {

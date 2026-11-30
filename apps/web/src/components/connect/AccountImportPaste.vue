@@ -151,7 +151,7 @@ async function submit(): Promise<void> {
       </span>
       <RouterLink :to="{ name: 'settings-accounts' }" class="cancel">{{ PASTE.cancel }}</RouterLink>
       <button v-if="canContinue" type="button" class="primary" :disabled="busy" @click="submit">{{ continueLabel(read, made !== null && made.text === text ? made.leftOut.length : 0) }}</button>
-      <button v-else type="button" class="off" disabled aria-disabled="true">{{ PASTE.continue }}</button>
+      <button v-else type="button" class="primary" disabled aria-disabled="true">{{ PASTE.continue }}</button>
     </section>
   </div>
 </template>
@@ -372,26 +372,22 @@ h3 {
 .cancel:hover {
   background: var(--ground);
 }
-.primary,
-.off {
+.primary {
   height: 40px;
   padding: 0 16px;
-  border-radius: var(--radius-control);
-  font: 600 14px var(--font-ui);
-}
-.primary {
   border: 0;
+  border-radius: var(--radius-control);
   background: var(--ink);
   color: var(--paper);
+  font: 600 14px var(--font-ui);
   cursor: pointer;
 }
 .primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ink) 86%, var(--paper));
 }
-.off {
-  border: 1px solid var(--line);
-  background: var(--ground);
-  color: var(--ink-3);
-  cursor: not-allowed;
+/* Nothing to add yet, or the list is being made: the button as it is, at the one dim value of an unavailable control. */
+.primary:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 </style>

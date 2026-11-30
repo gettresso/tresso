@@ -341,6 +341,8 @@ describe('Add several accounts', () => {
       expect(wrapper.get('.check-lead').text()).toBe('Addresses that need a look show up here.')
       expect(wrapper.text()).toContain('Nothing is connected in this step. Next you sign in to each account yourself, in your browser or with its password.')
       expect(button(wrapper, 'Continue').attributes('disabled')).toBeDefined()
+      // Off, Continue is the page's ink button as it is, dimmed (not a grey one): the same as while the list is made.
+      expect(button(wrapper, 'Continue').classes()).toEqual(['primary'])
       expect(wrapper.get('a[aria-label="Back to accounts"]').attributes('href')).toBe('/settings/accounts')
       expect(wrapper.findAll('a').find((link) => link.text() === 'Cancel')?.attributes('href')).toBe('/settings/accounts')
     })

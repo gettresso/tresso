@@ -57,6 +57,19 @@ describe('TodoDetail', () => {
     return mount(TodoDetail, { props: { todo: of, message: null }, global: { plugins: [router] } })
   }
 
+  it('takes no time while there is no due date, its label beside the field and not in it', async () => {
+    const wrapper = await detail(todo('a', { dueDate: null, dueTime: null }))
+    const time = wrapper.get('input[type="time"]')
+    const field = wrapper.findAll('label.field').find((label) => label.element.contains(time.element))!
+    expect(time.attributes('disabled')).toBeDefined()
+    // Only the field dims: its label is its sibling, at full strength.
+    expect(field.get('.field-label').text()).toBe('Time')
+    expect(field.get('.field-label').element.nextElementSibling).toBe(time.element)
+
+    await wrapper.get('input[type="date"]').setValue('2026-11-20')
+    expect(time.attributes('disabled')).toBeUndefined()
+  })
+
   it('sends only what the user changed, not the old values of what another device changed meanwhile', async () => {
     const wrapper = await detail(todo('a', { title: 'Call Anna' }))
     await wrapper.get('textarea').setValue('About the contract')

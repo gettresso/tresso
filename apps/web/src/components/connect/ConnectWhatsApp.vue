@@ -611,6 +611,13 @@ h1 {
 .place.on .dot {
   background: var(--focus);
 }
+/*
+ * While a place cannot be picked (not connected yet, or something runs) only its control dims, to the one dim value of
+ * an unavailable control: the ring. The title and the note say what the place means, so they stay at full strength.
+ */
+.place:disabled .ring {
+  opacity: 0.4;
+}
 .place-text {
   display: flex;
   flex-direction: column;

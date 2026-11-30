@@ -6,6 +6,7 @@ import type { BridgeState, WhatsAppConfig } from '@/platform/whatsapp'
 import { REMOVED_ELSEWHERE, useWhatsAppRelayStore } from '@/stores/whatsappRelay'
 import { FAILURES, MOVED_TEXT, COPY_BODY, COPY_TITLE, GROUPS_WOULD_GO, LEFT_OUT_KEPT, REMOVE_BODY, REMOVE_TITLE } from '@/components/chat/whatsappTexts'
 import type { SyncedChatAccount } from '@tresso/core'
+import ToggleSwitch from '@/components/ToggleSwitch.vue'
 import SettingsWhatsAppView from '../SettingsWhatsAppView.vue'
 
 // The desktop app's chats: these tests turn WhatsApp on for a Mac (the browser's are in the *Browser specs).
@@ -86,7 +87,7 @@ describe('SettingsWhatsAppView', () => {
     expect(wrapper.text()).not.toContain('Your chats will show')
     expect(wrapper.get('label[for="wa-notify"]').text()).toBe('Notify me')
     expect(wrapper.get('#wa-notify-note').text()).toBe('Desktop notifications for new WhatsApp messages on this Mac.')
-    expect(wrapper.get<HTMLInputElement>('#wa-notify').element.checked).toBe(false)
+    expect(wrapper.get('#wa-notify').attributes('aria-checked')).toBe('false')
     expect(wrapper.get('#wa-groups-note').text()).toBe('Group chats can be busy. Leave chats out one by one from the chat itself.')
     expect(wrapper.find('[aria-labelledby="wa-left-out"]').exists()).toBe(false)
     expect(wrapper.get<HTMLSelectElement>('#wa-place').element.disabled).toBe(false)
@@ -298,13 +299,67 @@ describe('SettingsWhatsAppView', () => {
   it('turns Notify me on and off through the store', async () => {
     const setNotify = vi.spyOn(wa, 'setNotify').mockResolvedValue(true)
     const wrapper = open()
-    await wrapper.get('#wa-notify').setValue(true)
+    await wrapper.get('#wa-notify').trigger('click')
     expect(setNotify).toHaveBeenCalledWith(true)
     wa.config = { ...CONFIG, notify: true }
     await flushPromises()
-    expect(wrapper.get<HTMLInputElement>('#wa-notify').element.checked).toBe(true)
-    await wrapper.get('#wa-notify').setValue(false)
+    expect(wrapper.get('#wa-notify').attributes('aria-checked')).toBe('true')
+    await wrapper.get('#wa-notify').trigger('click')
     expect(setNotify).toHaveBeenLastCalledWith(false)
+    // The row's label works as the checkbox's did: a click on "Notify me" switches it too.
+    await flushPromises()
+    await wrapper.get('label[for="wa-notify"]').trigger('click')
+    expect(setNotify).toHaveBeenCalledTimes(3)
+  })
+
+  it('draws Notify me with the shared switch, named by its row and described by its note', () => {
+    const wrapper = open()
+    const notify = wrapper.get('#wa-notify')
+    expect(wrapper.getComponent(ToggleSwitch).element).toBe(notify.element)
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    expect(notify.element.tagName).toBe('BUTTON')
+    expect(notify.attributes('role')).toBe('switch')
+    expect(wrapper.get(`#${notify.attributes('aria-labelledby')!}`).text()).toBe('Notify me')
+    expect(notify.attributes('aria-describedby')).toBe('wa-notify-note')
+  })
+
+  it('moves Notify me at once while it is saved, out of the tab order, and back to what was saved when that fails', async () => {
+    let finish!: (saved: boolean) => void
+    const setNotify = vi.spyOn(wa, 'setNotify').mockImplementation(() => {
+      wa.busy = 'notify'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    await wrapper.get('#wa-notify').trigger('click')
+    expect(setNotify).toHaveBeenCalledWith(true)
+    expect(wrapper.get('#wa-notify').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('#wa-notify').attributes('disabled')).toBeDefined()
+
+    // Refused: the switch shows the setting as it is saved, and can be pressed again.
+    wa.busy = null
+    wa.error = 'Tresso could not save this just now.'
+    finish(false)
+    await flushPromises()
+    expect(wrapper.get('#wa-notify').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get('#wa-notify').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('.form-error').text()).toBe('Tresso could not save this just now.')
+  })
+
+  it('turns the selects and the switch off while something runs, and keeps their words beside them as they are', async () => {
+    const wrapper = open()
+    const words = () => wrapper.findAll('.option-text').map((text) => text.text())
+    const before = words()
+    expect(wrapper.findAll('select, #wa-notify').map((control) => control.attributes('disabled'))).toEqual([undefined, undefined, undefined])
+
+    wa.busy = 'groups'
+    await flushPromises()
+    expect(wrapper.findAll('select, #wa-notify').map((control) => control.attributes('disabled'))).toEqual(['', '', ''])
+    expect(words()).toEqual(before)
+    // The words sit beside the control in each row, never inside it.
+    for (const option of wrapper.findAll('.option')) {
+      expect(option.get('select, #wa-notify').element.contains(option.get('.option-text').element)).toBe(false)
+    }
+    wa.busy = null
   })
 
   it('lists the chats left out, and takes one back in', async () => {
@@ -491,7 +546,7 @@ describe('SettingsWhatsAppView', () => {
       wa.serverAccount = { ...ACCOUNT, includeGroups: false, notify: true }
       const wrapper = open()
       expect(wrapper.get<HTMLSelectElement>('#wa-groups').element.value).toBe('direct')
-      expect(wrapper.get<HTMLInputElement>('#wa-notify').element.checked).toBe(true)
+      expect(wrapper.get('#wa-notify').attributes('aria-checked')).toBe('true')
     })
 
     it('says how long the relay waits when the server asked it to', () => {
