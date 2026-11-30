@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { computed } from 'vue'
+import { createMemoryHistory, createRouter, matchedRouteKey } from 'vue-router'
 import { NO_UNSUBSCRIBE_ON_IMAP, type MailAccount } from '@tresso/core'
 import AccountCard from '../AccountCard.vue'
+
+/**
+ * What the row has around it in the app: a router, and the routed page it sits in. The discard guard of its Server
+ * settings asks before that page is left, so it registers on that page's route.
+ */
+function inPage() {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { render: () => null } }] })
+  return { plugins: [router], provide: { [matchedRouteKey as symbol]: computed(() => router.getRoutes()[0]) } }
+}
 
 /** Today at 13:01 local time, so the row says "Synced 13:01" in any zone the tests run in. */
 const syncedToday = new Date(new Date().setHours(13, 1, 0, 0)).toISOString()
@@ -76,7 +87,7 @@ describe('AccountCard', () => {
   })
 
   function row(value: MailAccount): VueWrapper {
-    wrapper = mount(AccountCard, { props: { account: value }, attachTo: document.body })
+    wrapper = mount(AccountCard, { props: { account: value }, attachTo: document.body, global: inPage() })
     return wrapper
   }
 
@@ -347,7 +358,7 @@ describe('AccountCard', () => {
     /** The row, with what it tells the page about its Server settings collected in order, as the page hears it. */
     function rowTelling(value: MailAccount): { w: VueWrapper; told: boolean[] } {
       const told: boolean[] = []
-      wrapper = mount(AccountCard, { props: { account: value, onServerSettings: (open: boolean) => told.push(open) }, attachTo: document.body })
+      wrapper = mount(AccountCard, { props: { account: value, onServerSettings: (open: boolean) => told.push(open) }, attachTo: document.body, global: inPage() })
       return { w: wrapper, told }
     }
 
@@ -403,6 +414,122 @@ describe('AccountCard', () => {
       wrapper = null
 
       expect(told).toEqual([])
+    })
+  })
+
+  describe('unsaved changes in the Server settings', () => {
+    /** Lets the turns of a save play out: the form's checks, the request, and what follows its answer. */
+    async function settle(): Promise<void> {
+      for (let i = 0; i < 5; i++) {
+        await flushPromises()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    }
+
+    /** A mail-server row with its Server settings open and a new name typed there. */
+    async function editing(): Promise<VueWrapper> {
+      const w = row(account('imap'))
+      await choose(w, 'Server settings')
+      await w.get('.server input').setValue('Kim at work')
+      return w
+    }
+
+    function closeButton(w: VueWrapper) {
+      return w.get('.server-head').findAll('button').find((b) => b.text() === 'Close')!
+    }
+
+    async function answer(w: VueWrapper, label: 'Discard changes' | 'Keep editing'): Promise<void> {
+      await w.get('[role="alertdialog"]').findAll('button').find((b) => b.text() === label)!.trigger('click')
+      await flushPromises()
+    }
+
+    it('asks before Close throws them away: Keep editing keeps them, Discard changes closes', async () => {
+      const w = await editing()
+      ;(closeButton(w).element as HTMLButtonElement).focus()
+      await closeButton(w).trigger('click')
+      await flushPromises()
+
+      const question = w.get('[role="alertdialog"]')
+      expect(question.text()).toContain('Discard your changes to kim@company.example?')
+      expect(question.text()).toContain('They were not saved.')
+      expect(document.activeElement?.textContent?.trim()).toBe('Keep editing')
+      expect(w.find('.server').exists()).toBe(true)
+
+      await answer(w, 'Keep editing')
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect((w.get('.server input').element as HTMLInputElement).value).toBe('Kim at work')
+      expect(document.activeElement).toBe(closeButton(w).element)
+
+      await closeButton(w).trigger('click')
+      await flushPromises()
+      await answer(w, 'Discard changes')
+      expect(w.find('.server').exists()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
+      expect(requests).toEqual([])
+    })
+
+    it('closes at once when nothing was typed', async () => {
+      const w = row(account('imap'))
+      await choose(w, 'Server settings')
+
+      await closeButton(w).trigger('click')
+      await flushPromises()
+
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.find('.server').exists()).toBe(false)
+    })
+
+    it('asks before Rename closes them, and on Keep editing gives the focus back to More', async () => {
+      const w = await editing()
+      await choose(w, 'Rename')
+
+      expect(w.get('[role="alertdialog"]').text()).toContain('Discard your changes to kim@company.example?')
+      expect(w.find('input[aria-label="Display name"]').exists()).toBe(false)
+      await answer(w, 'Keep editing')
+      expect(w.find('.server').exists()).toBe(true)
+      expect(document.activeElement).toBe(moreButton(w).element)
+
+      await choose(w, 'Rename')
+      await answer(w, 'Discard changes')
+      expect(w.find('.server').exists()).toBe(false)
+      const name = w.get<HTMLInputElement>('input[aria-label="Display name"]')
+      expect(name.element.value).toBe('Kim Visser')
+      expect(document.activeElement).toBe(name.element)
+    })
+
+    it('asks before Remove account closes them, and goes on to its own question on Discard changes', async () => {
+      const w = await editing()
+      await choose(w, 'Remove account')
+
+      expect(w.findAll('[role="alertdialog"]')).toHaveLength(1)
+      expect(w.get('[role="alertdialog"]').text()).toContain('Discard your changes to kim@company.example?')
+      await answer(w, 'Discard changes')
+
+      expect(w.find('.server').exists()).toBe(false)
+      expect(w.get('[role="alertdialog"]').text()).toContain('Remove kim@company.example?')
+      expect(document.activeElement?.textContent?.trim()).toBe('Keep it')
+      expect(requests).toEqual([])
+    })
+
+    it('lets Close wait for a save on its way, and close without a question once it saved them', async () => {
+      let release!: () => void
+      hold = new Promise((resolve) => (release = resolve))
+      const w = await editing()
+      // The form checks its fields over a few turns before the save starts.
+      await w.get('.server form').trigger('submit')
+      await settle()
+      expect(requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([{ displayName: 'Kim at work' }])
+
+      await closeButton(w).trigger('click')
+      await settle()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.find('.server').exists()).toBe(true)
+
+      release()
+      await settle()
+      expect(w.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(w.find('.server').exists()).toBe(false)
+      expect(document.activeElement).toBe(moreButton(w).element)
     })
   })
 

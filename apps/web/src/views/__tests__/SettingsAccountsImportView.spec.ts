@@ -991,6 +991,66 @@ describe('Add several accounts', () => {
       ])
     })
 
+    it('sets apart each address in the run line, and the domain and the link in the approval hint and the stop reason', async () => {
+      threeRows()
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+      await button(wrapper, 'Sign in to all, one after another').trigger('click')
+      await settle()
+
+      expect(parts(wrapper.get('.run-line').element)).toEqual([
+        ['#text', 'Signing in one after another. Now: '],
+        ['BDI', 'noor@contoso.example'],
+        ['#text', '. Next: '],
+        ['BDI', 'kim@gmail.example'],
+        ['#text', '. After each sign-in the next one starts by itself.'],
+      ])
+      // The live region hears the same sentence as one text.
+      expect(wrapper.find('.visually-hidden[role="status"]').text()).toBe('Signing in one after another. Now: noor@contoso.example. Next: kim@gmail.example. After each sign-in the next one starts by itself.')
+
+      await answer('state-1', 'admin_approval_required')
+
+      expect(parts(row(wrapper, 'noor@contoso.example').get('.row-hint').element)).toEqual([
+        ['#text', 'The IT team of '],
+        ['BDI', 'contoso.example'],
+        ['#text', ' has to approve Tresso first. Send them '],
+        ['BDI', APPROVAL],
+      ])
+      expect(parts(wrapper.get('.stopped-text').element)).toEqual([
+        ['#text', 'The IT team of '],
+        ['BDI', 'contoso.example'],
+        ['#text', ' has to approve Tresso first. Other addresses of '],
+        ['BDI', 'contoso.example'],
+        ['#text', ' will stop here too.'],
+        ['#text', ' 0 of 3 are connected so far.'],
+      ])
+    })
+
+    it('sets apart the domain that refused a password and the server that did not answer, on the row', async () => {
+      api.setList([{ id: 'p1', address: 'orders@studio.example' }])
+      const wrapper = await mountAt(`/settings/accounts/import/${LIST_ID}`)
+      await row(wrapper, 'orders@studio.example').get('button').trigger('click')
+      await settle()
+
+      api.check = { imap: 'auth_failed', smtp: 'not_checked', detail: null }
+      await wrapper.get('input[type="password"]').setValue('wrong-one')
+      await wrapper.get('form').trigger('submit')
+      await settle()
+      expect(parts(row(wrapper, 'orders@studio.example').get('.row-hint').element)).toEqual([
+        ['BDI', 'studio.example'],
+        ['#text', ' did not accept this password. Check that all of it was filled in.'],
+      ])
+
+      await row(wrapper, 'orders@studio.example').get('.row-action button').trigger('click')
+      api.check = { imap: 'unreachable', smtp: 'not_checked', detail: null }
+      await wrapper.get('input[type="password"]').setValue('another')
+      await wrapper.get('form').trigger('submit')
+      await settle()
+      expect(parts(row(wrapper, 'orders@studio.example').get('.row-hint').element)).toEqual([
+        ['BDI', 'imap.studio.example'],
+        ['#text', ' did not answer on port 993.'],
+      ])
+    })
+
     it('shows another user nothing of the list', async () => {
       threeRows()
       localStorage.clear()
