@@ -460,19 +460,23 @@ export const useMailStore = defineStore('mail', () => {
     const mine = generation
     syncState.value = 'syncing'
     try {
+      const outcome = await run()
+      if (mine !== generation) {
+        // A pull of a session that ended (a sign-out, another user) leaves this one's state alone, whatever came of
+        // it, as its pages are left out (see fetchPage).
+        return
+      }
       // A notification at or below the stored cursor pulls nothing (`false`): that proves nothing, so a failure stays
       // and the copy is not noted as synced.
-      if ((await run()) === false) {
+      if (outcome === false) {
         syncState.value = before
         return
       }
       syncState.value = 'idle'
       syncError.value = null
-      if (mine === generation) {
-        status.synced()
-        // Pulls never overlap, so the last page answered is the one that ended this pull (or the one it joined).
-        pulledAsOf.value = Math.max(pulledAsOf.value, lastAnswered)
-      }
+      status.synced()
+      // Pulls never overlap, so the last page answered is the one that ended this pull (or the one it joined).
+      pulledAsOf.value = Math.max(pulledAsOf.value, lastAnswered)
       pulls.value += 1
       if (failedBefore || options.uploadDrafts === true) {
         void uploadPendingDrafts()
@@ -483,19 +487,19 @@ export const useMailStore = defineStore('mail', () => {
         notifyingSince = Date.now()
       }
     } catch (error) {
+      if (mine !== generation) {
+        // So does its failure: its engine was stopped, its copy closed (a request on it fails), the user is another.
+        return
+      }
       if (error instanceof CopyClosingError) {
-        // A page that arrived while the copy closed (a sign-out or another user): nothing is wrong.
+        // A page that arrived while the copy closed: nothing is wrong.
         syncState.value = 'idle'
-        if (mine === generation) {
-          status.cleared()
-        }
+        status.cleared()
         return
       }
       syncState.value = 'error'
       syncError.value = error instanceof Error ? error.message : String(error)
-      if (mine === generation) {
-        status.failed(syncError.value)
-      }
+      status.failed(syncError.value)
     }
   }
 
@@ -622,6 +626,9 @@ export const useMailStore = defineStore('mail', () => {
     userId = null
     live.value = false
     status.closed()
+    // A pull still under way ends unheard (see pull): what it said so far goes with the session.
+    syncState.value = 'idle'
+    syncError.value = null
     ready.value = false
     synced.value = false
     syncing = false
