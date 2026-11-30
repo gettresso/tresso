@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref, useId } from 'vue'
+import { onBeforeUnmount, onMounted, ref, useId } from 'vue'
 
 /**
  * Asks before a form's unsaved changes go, in the page itself, as AccountCard asks before removing an account (not a
  * modal). Show it with `v-if` while useDiscardGuard's `asking` is true, with `v-bind="question"`. "Keep editing" has
  * the focus when it opens, and Escape means the same. Either answer gives the focus back to what had it before the
- * question opened (the item the user switched to, the link they followed), so it never drops to the page.
+ * question opened (the item the user switched to, the link they followed); when nothing had it, or that element is
+ * gone or hidden now, to the last element before the question the user can reach. So it never drops to the page.
  */
 const props = withDefaults(
   defineProps<{
@@ -29,16 +30,26 @@ const opener = document.activeElement instanceof HTMLElement && document.activeE
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
+/** Whether the user can reach the element: not disabled, hidden, inert, out of the layout or invisible. */
+function reachable(element: HTMLElement): boolean {
+  if (element.matches(':disabled') || element.closest('[hidden], [inert]') !== null) return false
+  if (getComputedStyle(element).visibility === 'hidden') return false
+  for (let at: Element | null = element; at !== null; at = at.parentElement) {
+    if (getComputedStyle(at).display === 'none') return false
+  }
+  return true
+}
+
 /** The last element before the question that takes the focus: in a form, usually its Save or its last field. */
 function before(element: HTMLElement): HTMLElement | null {
   const candidates = [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-    (candidate) => !element.contains(candidate) && element.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_PRECEDING && candidate.closest('[hidden], [inert]') === null,
+    (candidate) => !element.contains(candidate) && element.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_PRECEDING && reachable(candidate),
   )
   return candidates[candidates.length - 1] ?? null
 }
 
 function giveFocusBack(): void {
-  const target = opener?.isConnected ? opener : panel.value ? before(panel.value) : null
+  const target = opener?.isConnected && reachable(opener) ? opener : panel.value ? before(panel.value) : null
   target?.focus()
 }
 
@@ -53,6 +64,10 @@ function keep(): void {
 }
 
 onMounted(() => keepButton.value?.focus())
+// Closed another way while the focus was in it (the form was saved meanwhile): the focus does not drop to the page.
+onBeforeUnmount(() => {
+  if (panel.value?.contains(document.activeElement)) giveFocusBack()
+})
 </script>
 
 <template>
