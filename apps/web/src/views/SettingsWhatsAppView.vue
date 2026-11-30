@@ -203,6 +203,20 @@ const failingLine = computed(() =>
   wa.relayPauseMs !== null ? pauseText(wa.relayPauseMs) : 'Reading WhatsApp messages failed just now. Tresso tries again in a moment.',
 )
 const modeValue = computed(() => wa.config?.mode ?? 'local')
+
+/**
+ * The controls of Messages keep their focus while their own change runs, as the settings pages' controls do while a
+ * save runs: locked (aria-disabled, a pick or a press is refused), with why in their description: "Your changes are
+ * being saved.", or for the place, while the switch is still under way after its save, the line that says so. While
+ * something else runs they are off (disabled), as the focus is on that other control. "Chats to bring in" is off while
+ * another Mac relays too: its note says so.
+ */
+const SAVING_ID = 'wa-saving'
+const placeLocked = computed(() => wa.busy === 'mode' || (wa.busy === null && wa.modeSwitch !== null))
+const placeDescribedBy = computed(() => (placeLocked.value ? `wa-place-note ${wa.busy === 'mode' ? SAVING_ID : 'wa-switching'}` : 'wa-place-note'))
+const groupsLocked = computed(() => wa.busy === 'groups')
+const notifyLocked = computed(() => wa.busy === 'notify')
+
 /** In the confirmation of the switch to "All my devices": the replies not sent here, which are not carried over. */
 const notCarriedLine = ref<string | null>(null)
 
@@ -215,9 +229,9 @@ async function askMode(value: 'local' | 'all'): Promise<void> {
 function onMode(event: Event): void {
   const select = event.target as HTMLSelectElement
   const value = select.value === 'all' ? 'all' : 'local'
-  // The switch is asked first; the select shows the saved place until then.
+  // The switch is asked first; the select shows the saved place until then, and takes no pick while it is locked.
   select.value = modeValue.value
-  if (value !== modeValue.value) {
+  if (value !== modeValue.value && !placeLocked.value) {
     void askMode(value)
   }
 }
@@ -268,10 +282,15 @@ const notifyShown = computed(() => (allDevices.value && wa.serverAccount !== nul
 const groupsValue = computed(() => (includeGroupsShown.value ? 'all' : 'direct'))
 
 function onGroups(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value
-  if (value === 'direct') {
+  const select = event.target as HTMLSelectElement
+  if (groupsLocked.value) {
+    // Locked while its own change is saved: the pick is put back.
+    select.value = groupsValue.value
+    return
+  }
+  if (select.value === 'direct') {
     // Removing copied group chats is asked first; the select shows the saved value until then.
-    ;(event.target as HTMLSelectElement).value = groupsValue.value
+    select.value = groupsValue.value
     confirmingGroups.value = true
   } else {
     void wa.setIncludeGroups(true)
@@ -381,7 +400,7 @@ onBeforeUnmount(() => {
       </header>
 
       <p class="visually-hidden" role="status">{{ readsHere ? importAnnouncement : '' }}</p>
-      <p v-if="switching" class="import" role="status">{{ switching }}</p>
+      <p v-if="switching" id="wa-switching" class="import" role="status">{{ switching }}</p>
       <div v-if="readsHere && (wa.importState === 'reading' || wa.importState === 'stuck')" class="import" :class="{ stuck: wa.importState === 'stuck' }">
         <strong>{{ wa.importState === 'stuck' ? 'Bringing in your chats is stuck.' : `Bringing in your chats since ${importSince}.` }}</strong>
         <span v-if="importView.detail">{{ importView.detail }}</span>
@@ -446,12 +465,22 @@ onBeforeUnmount(() => {
 
       <section class="panel options" aria-labelledby="wa-messages">
         <h3 id="wa-messages">Messages</h3>
+        <!-- Why a control here takes no change while its own change is saved: read with it. -->
+        <span :id="SAVING_ID" hidden>Your changes are being saved.</span>
         <div class="option">
           <span class="option-text">
             <label for="wa-place" class="option-label">Where messages live</label>
             <span id="wa-place-note" class="option-note">{{ MODE_NOTE }}</span>
           </span>
-          <select id="wa-place" ref="modeSelect" aria-describedby="wa-place-note" :value="modeValue" :disabled="wa.busy !== null || wa.modeSwitch !== null" @change="onMode">
+          <select
+            id="wa-place"
+            ref="modeSelect"
+            :aria-describedby="placeDescribedBy"
+            :aria-disabled="placeLocked ? 'true' : undefined"
+            :value="modeValue"
+            :disabled="wa.busy !== null && wa.busy !== 'mode'"
+            @change="onMode"
+          >
             <option value="local">Only this Mac</option>
             <option value="all">All my devices</option>
           </select>
@@ -478,7 +507,15 @@ onBeforeUnmount(() => {
               Group chats can be busy. Leave chats out one by one from the chat itself.<template v-if="!readsHere"> Change this on the Mac that relays WhatsApp.</template>
             </span>
           </span>
-          <select id="wa-groups" ref="groupsSelect" aria-describedby="wa-groups-note" :value="groupsValue" :disabled="wa.busy !== null || !readsHere" @change="onGroups">
+          <select
+            id="wa-groups"
+            ref="groupsSelect"
+            :aria-describedby="groupsLocked ? `wa-groups-note ${SAVING_ID}` : 'wa-groups-note'"
+            :aria-disabled="groupsLocked ? 'true' : undefined"
+            :value="groupsValue"
+            :disabled="(wa.busy !== null && wa.busy !== 'groups') || !readsHere"
+            @change="onGroups"
+          >
             <option value="all">Direct chats and groups</option>
             <option value="direct">Direct chats only</option>
           </select>
@@ -508,8 +545,9 @@ onBeforeUnmount(() => {
             id="wa-notify"
             :model-value="notifyWanted ?? notifyShown"
             labelledby="wa-notify-label"
-            describedby="wa-notify-note"
-            :disabled="wa.busy !== null"
+            :describedby="notifyLocked ? `wa-notify-note ${SAVING_ID}` : 'wa-notify-note'"
+            :locked="notifyLocked"
+            :disabled="wa.busy !== null && !notifyLocked"
             @update:model-value="setNotify"
           />
         </div>
@@ -743,10 +781,11 @@ select {
   font: 400 14px var(--font-ui);
 }
 /*
- * While something runs, a switch of place is under way, or another Mac relays: the select as it is, at the one dim value
- * of an unavailable control. Its label and note stay at full strength; the note says why when this Mac cannot change it.
+ * Off (something else runs, another Mac relays) or locked (its own change is saved, a switch of place is under way):
+ * the select as it is, at the one dim value of an unavailable control. Its label and note stay at full strength.
  */
-select:disabled {
+select:disabled,
+select[aria-disabled='true'] {
   opacity: 0.4;
   cursor: default;
 }

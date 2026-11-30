@@ -272,19 +272,29 @@ describe('WhatsApp in the browser', () => {
       expect(view.get('label[for="wa-notify"]').text()).toBe('Notify me')
       expect(notify.attributes('aria-describedby')).toBe('wa-notify-note')
 
-      // While the server takes it, the switch shows what the server holds, out of the tab order.
+      // While the server takes it, the switch shows what the server holds, and is locked: it keeps the focus, says why,
+      // and a second press does nothing.
       let answer!: () => void
       server.held.set('updateAccount', new Promise<void>((resolve) => (answer = resolve)))
+      ;(notify.element as HTMLButtonElement).focus()
       await notify.trigger('click')
       await flushPromises()
       expect(view.get('#wa-notify').attributes('aria-checked')).toBe('false')
-      expect(view.get('#wa-notify').attributes('disabled')).toBeDefined()
+      expect(view.get('#wa-notify').attributes('aria-disabled')).toBe('true')
+      expect(view.get('#wa-notify').attributes('disabled')).toBeUndefined()
+      expect(document.activeElement).toBe(view.get('#wa-notify').element)
+      expect(view.get('#wa-notify').attributes('aria-describedby')).toBe('wa-notify-note wa-saving')
+      expect(view.get('#wa-saving').text()).toBe('Your changes are being saved.')
+      await view.get('#wa-notify').trigger('click')
+      expect(server.callsOf('updateAccount')).toEqual([[ACCOUNT_ID, { notify: true }]])
       server.held.delete('updateAccount')
       answer()
       await flushPromises()
       expect(server.callsOf('updateAccount')).toEqual([[ACCOUNT_ID, { notify: true }]])
       await vi.waitFor(() => expect(view.get('#wa-notify').attributes('aria-checked')).toBe('true'))
-      await vi.waitFor(() => expect(view.get('#wa-notify').attributes('disabled')).toBeUndefined())
+      await vi.waitFor(() => expect(view.get('#wa-notify').attributes('aria-disabled')).toBeUndefined())
+      expect(view.get('#wa-notify').attributes('aria-describedby')).toBe('wa-notify-note')
+      expect(document.activeElement).toBe(view.get('#wa-notify').element)
 
       server.fail('updateAccount', new ChatApiError(503, 'Unavailable.'))
       await view.get('#wa-notify').trigger('click')

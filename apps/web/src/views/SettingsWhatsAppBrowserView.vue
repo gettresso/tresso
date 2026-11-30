@@ -85,7 +85,10 @@ const linkRow = computed(() => {
 const groupsValue = computed(() => (account.value?.includeGroups === false ? 'Direct chats only' : 'Direct chats and groups'))
 const leftOutRows = computed(() => chats.leftOut.map((chat) => ({ id: chat.id, name: chatName(chat) })))
 
-/** The switch shows what the server holds until it answered: it moves once the server took the change. */
+/**
+ * The switch shows what the server holds until it answered: it moves once the server took the change. Meanwhile it is
+ * locked, so it keeps the focus and a second press does nothing.
+ */
 async function setNotify(wanted: boolean): Promise<void> {
   if (saving.value) {
     return
@@ -173,7 +176,16 @@ onBeforeUnmount(() => {
               Push notifications on your phone for new WhatsApp messages, naming the chat only, and notifications on the Mac that relays WhatsApp. This browser shows none.
             </span>
           </span>
-          <ToggleSwitch id="wa-notify" :model-value="account.notify" labelledby="wa-notify-label" describedby="wa-notify-note" :disabled="saving" @update:model-value="setNotify" />
+          <ToggleSwitch
+            id="wa-notify"
+            :model-value="account.notify"
+            labelledby="wa-notify-label"
+            :describedby="saving ? 'wa-notify-note wa-saving' : 'wa-notify-note'"
+            :locked="saving"
+            @update:model-value="setNotify"
+          />
+          <!-- Why the switch takes no press while the server takes the change: read with it. -->
+          <span id="wa-saving" hidden>Your changes are being saved.</span>
         </div>
         <p v-if="error" class="form-error" role="alert">{{ error }}</p>
       </section>

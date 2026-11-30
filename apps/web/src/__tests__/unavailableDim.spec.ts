@@ -39,19 +39,20 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'components/AttachmentList.vue', selector: '.download:disabled' },
   { file: 'components/AttachmentList.vue', selector: '.unavailable:disabled' },
   { file: 'views/SettingsUpdatesView.vue', selector: ".button[aria-disabled='true']" },
-  { file: 'components/connect/AccountImportPaste.vue', selector: '.primary:disabled' },
+  { file: 'components/connect/AccountImportPaste.vue', selector: ".primary[aria-disabled='true']" },
   { file: 'components/connect/ConnectWhatsApp.vue', selector: '.place:disabled .ring' },
   { file: 'views/SettingsWhatsAppView.vue', selector: 'select:disabled' },
+  { file: 'views/SettingsWhatsAppView.vue', selector: "select[aria-disabled='true']" },
   { file: 'components/ConversationList.vue', selector: '.check:disabled' },
   { file: 'components/TodoDetail.vue', selector: 'input:disabled' },
+  { file: 'components/chat/ChatBubble.vue', selector: 'button.meta:disabled' },
   { file: 'components/AccountCard.vue', selector: '.name-field[readonly]' },
 ]
 
 /**
  * Files whose only dims are their unavailable controls' above: no row, card, label or line around a control dims with
- * it, so what explains the control stays readable. Two of them dim nothing of their own: Notify me in the WhatsApp
- * settings is the shared ToggleSwitch, which dims itself, and the failed reply's meta in ChatBubble keeps its words, the
- * reply's state, at full strength (Try again under the bubble is the control that dims).
+ * it, so what explains the control stays readable. The WhatsApp settings in the browser dims nothing of its own: its
+ * Notify me is the shared ToggleSwitch, which dims itself, as on the Mac.
  */
 const ONLY_CONTROLS: string[] = [
   'components/connect/AccountImportPaste.vue',
