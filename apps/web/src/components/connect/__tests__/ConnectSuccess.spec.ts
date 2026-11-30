@@ -56,25 +56,15 @@ describe('ConnectSuccess', () => {
     expect(wrapper.get('.cf-lead').text()).toBe('kim@gmail.com was already connected, so we signed it in again.')
   })
 
-  it.each([
-    ['Google', 'google'],
-    ['Outlook', 'microsoft'],
-    ['Microsoft 365', 'microsoft'],
-    ['iCloud', 'mail'],
-    ['Yahoo', 'mail'],
-    ['IMAP', 'mail'],
-  ])('draws the mark of a %s account from its provider', (providerName, kind) => {
-    const mark = render({ providerName }).get('.cf-panel-row .provider-mark')
+  it('draws the plain mail icon in the mail row for every account, never a brand mark', () => {
+    for (const providerName of ['Google', 'Microsoft 365', 'IMAP']) {
+      const wrapper = render({ providerName })
+      const row = wrapper.findAll('.cf-panel-row')[0]!
 
-    expect(mark.classes()).toContain(kind)
-    expect(mark.attributes('aria-hidden')).toBe('true')
-  })
-
-  it('never takes the mark from the address: a mail server account at gmail.com keeps the mail mark', () => {
-    const mark = render({ providerName: 'IMAP', address: 'kim@gmail.com' }).get('.cf-panel-row .provider-mark')
-
-    expect(mark.classes()).toContain('mail')
-    expect(mark.classes()).not.toContain('google')
+      expect(row.find('.provider-mark').exists()).toBe(false)
+      expect(row.get('svg.row-icon').attributes('aria-hidden')).toBe('true')
+      expect(row.findAll('svg.row-icon path').map((path) => path.attributes('d'))).toEqual(['M3 6h18v12H3z', 'M3 7l9 6 9-6'])
+    }
   })
 
   describe('the name on sent mail', () => {
@@ -85,9 +75,16 @@ describe('ConnectSuccess', () => {
       expect(wrapper.get('label[for="connect-name"]').text()).toBe('Your name on sent mail')
       expect(input.attributes('aria-invalid')).toBeUndefined()
       expect(wrapper.get(`#${input.attributes('aria-describedby')}`).text()).toBe('People see: Kim Visser <kim@gmail.com>')
+      expect(input.attributes('dir')).toBe('auto')
 
       await input.setValue('  Kim V. ')
       expect(wrapper.emitted('update:name')).toEqual([['  Kim V. ']])
+    })
+
+    it('lets a name in any script set its own direction', () => {
+      const typed = render({ name: 'ليلى حداد' }).get('#connect-name-note span[dir="auto"]')
+
+      expect(typed.text()).toBe('ليلى حداد')
     })
 
     it('saves when the field loses focus', async () => {
@@ -186,10 +183,23 @@ describe('ConnectSuccess', () => {
       expect(render({ canAllowCalendars: false, calendarStatus: 'unsupported' }).findAll('.cf-small')).toHaveLength(0)
     })
 
-    it('sends the user to the browser once the provider page opened there, without a second button', () => {
+    it('sends the user to the browser once the provider page opened there, and keeps the button to open it again', async () => {
       const wrapper = render({ calendarStatus: 'not_granted', calendarsRefused: true, calendarsInBrowser: true })
 
       expect(calendarsText(wrapper)).toBe('Continue in your browser. The result shows under Settings, Accounts.')
+      expect(wrapper.findAll('.cf-small')).toHaveLength(1)
+      await button(wrapper, 'Allow calendar access').trigger('click')
+      expect(wrapper.emitted('allowCalendars')).toHaveLength(1)
+
+      const switchedOff = render({ calendarsRequested: false, calendarsInBrowser: true })
+      expect(calendarsText(switchedOff)).toBe('Continue in your browser. The result shows under Settings, Accounts.')
+      expect(button(switchedOff, 'Turn on').exists()).toBe(true)
+    })
+
+    it('says the calendars that arrived, also after the browser was opened', () => {
+      const wrapper = render({ calendarStatus: 'active', calendarCount: 2, calendarsInBrowser: true })
+
+      expect(calendarsText(wrapper)).toBe('2 calendars found. They show up in Calendar in a minute.')
       expect(wrapper.findAll('.cf-small')).toHaveLength(0)
     })
 

@@ -1,10 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { providerLabel, type CalendarSyncStatus, type MailAccountStatus, type MailServiceProvider } from '@tresso/core'
+import type { CalendarSyncStatus, MailAccountStatus } from '@tresso/core'
 import AppIcon from '@/components/AppIcon.vue'
-import ProviderMark from '@/components/ProviderMark.vue'
-import type { MailProviderKind } from '@/components/providerMarks'
-import { markKind } from './providers'
 
 /**
  * Step 3: connected (the success states of the ConnectFlow board). The name on sent mail, how far the mail is, and the
@@ -39,31 +36,25 @@ const props = defineProps<{
 const name = defineModel<string>('name', { required: true })
 const emit = defineEmits<{ saveName: []; allowCalendars: []; addAnother: []; done: [] }>()
 
-const SERVICE_PROVIDERS: readonly MailServiceProvider[] = ['google', 'outlook', 'm365', 'icloud', 'yahoo']
-
-/**
- * The account's mark. The step gets the provider only as `providerName`, which the dialog makes with core's
- * `providerLabel` from the provider type of the connected account (and "IMAP" for a mail server account); it is never
- * typed by a user. So the label is turned back into that provider, and its mark comes from `markKind`. The address is
- * never looked at: a mail server account at a gmail.com address is "IMAP" and keeps the plain mail mark.
- */
-const mark = computed<MailProviderKind>(() => {
-  const service = SERVICE_PROVIDERS.find((candidate) => providerLabel(candidate) === props.providerName)
-  return service === undefined ? 'mail' : markKind(service)
-})
-
 const mailProblem = computed(() => props.status === 'auth_failed' || props.status === 'error')
 
-/** What the calendars row says, and the one small button that answers it, if any. */
+/**
+ * What the calendars row says, and the one small button that answers it, if any. Once the desktop app opened the
+ * provider's page, the row says to continue there but keeps its button: a user who closed that page can open it again.
+ */
 const calendars = computed<{ text: string; button: string | null }>(() => {
+  const outcome = calendarOutcome.value
+  const found = props.calendarStatus === 'active' || props.calendarCount > 0
+  return props.calendarsInBrowser && !found ? { text: 'Continue in your browser. The result shows under Settings, Accounts.', button: outcome.button } : outcome
+})
+
+const calendarOutcome = computed<{ text: string; button: string | null }>(() => {
   const count = props.calendarCount
   if (props.calendarStatus === 'active' || count > 0) {
     return count > 0
       ? { text: `${count === 1 ? '1 calendar' : `${count} calendars`} found. They show up in Calendar in a minute.`, button: null }
       : { text: 'Looking for your calendars...', button: null }
   }
-  // The desktop app opened the provider's page: the accounts page shows how it went.
-  if (props.calendarsInBrowser) return { text: 'Continue in your browser. The result shows under Settings, Accounts.', button: null }
   // Switched off before signing in: the account has no calendar access, whatever the worker has said so far.
   if (props.canAllowCalendars && !props.calendarsRequested && (props.calendarStatus === 'unknown' || props.calendarStatus === 'not_granted')) {
     return { text: 'Not synced. You can turn this on now or later in Settings.', button: 'Turn on' }
@@ -110,17 +101,18 @@ function done(): void {
       v-model="name"
       maxlength="120"
       autocomplete="name"
+      dir="auto"
       aria-describedby="connect-name-note"
       :aria-invalid="nameError ? 'true' : undefined"
       @blur="emit('saveName')"
     />
     <span v-if="nameError" id="connect-name-note" class="cf-error" role="alert">{{ nameError }}</span>
-    <span v-else id="connect-name-note" class="cf-hint">People see: {{ name.trim() }} &lt;{{ address }}&gt;</span>
+    <span v-else id="connect-name-note" class="cf-hint">People see: <span dir="auto">{{ name.trim() }}</span> &lt;{{ address }}&gt;</span>
   </div>
 
   <div class="cf-panel">
     <div class="cf-panel-row">
-      <ProviderMark :kind="mark" tone="ink" :size="18" />
+      <AppIcon name="mail" class="row-icon" />
       <span class="cf-panel-text">
         <span class="cf-strong">Getting your mail</span>
         <span
