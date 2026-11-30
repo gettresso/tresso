@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useUpdatesStore } from '@/stores/updates'
 import AppIcon from '@/components/AppIcon.vue'
 import AttentionRow from '@/components/AttentionRow.vue'
@@ -10,6 +10,8 @@ import ListRow from '@/components/ListRow.vue'
  * Linux check, download and install here; on macOS the system's update window does that, and "Check for updates"
  * opens it. A build that does not update itself only says so.
  *
+ * The ink button is the action that matters most at the moment: "Install and relaunch" or "Restart to update" in the
+ * row while a release is on offer or downloaded, "Check for updates" in the header otherwise, the other one quiet.
  * Buttons that are busy stay in place with aria-disabled, so the focus of the one just pressed never drops to the
  * page, and a press while busy does nothing.
  */
@@ -20,20 +22,6 @@ const COULD_NOT_CHECK = 'Tresso could not check for updates. Check your connecti
 /** A check or an install this page started and that has not finished yet. */
 const checkPending = ref(false)
 const installPending = ref(false)
-/** The error the last check from this page ended with: the board's sentence stands for it, not the raw cause. */
-const checkError = ref<string | null>(null)
-
-// Sync, so the error is known as the check's before the page draws it, and is not announced twice.
-watch(
-  () => updates.error,
-  (error) => {
-    if (checkPending.value && error !== null) {
-      checkError.value = error
-    }
-  },
-  { flush: 'sync' },
-)
-
 type Row = { icon: 'clock' | 'do' | 'download' | 'spinner'; title: string; line: string | null }
 
 const row = computed<Row>(() => {
@@ -49,11 +37,15 @@ const row = computed<Row>(() => {
           : 'Tresso restarts once your files are attached.'
     return { icon: 'clock', title: 'The update is ready', line }
   }
+  if (updates.installed !== null) {
+    // Installed, only the restart into it failed: nothing on the page can finish it.
+    return { icon: 'do', title: `Tresso ${updates.installed} is installed`, line: 'Quit and open Tresso to start it.' }
+  }
   const idle: Row = { icon: 'clock', title: 'Tresso checks for updates by itself', line: 'Every few hours, and it asks before it installs one.' }
   if (updates.channel === 'sparkle') {
-    // The schedule is the Mac updater's own (every six hours), but whether it asks first is the user's choice in its
-    // window, so no second line claims it does.
-    return { ...idle, line: null }
+    // The Mac updater checks every six hours (SUScheduledCheckInterval), but whether it asks first is the user's
+    // choice in its window, so the line does not claim it does.
+    return { ...idle, line: 'Every few hours.' }
   }
   const found = updates.update?.version
   switch (updates.phase) {
@@ -78,7 +70,7 @@ const row = computed<Row>(() => {
 
 /** Windows and Linux: the row's button, from the moment a release is on offer until Tresso restarts into it. */
 const action = computed<{ label: string; on: boolean } | null>(() => {
-  if (updates.channel !== 'tauri' || updates.update === null) {
+  if (updates.channel !== 'tauri' || updates.update === null || updates.installed !== null) {
     return null
   }
   switch (updates.phase) {
@@ -98,6 +90,9 @@ const action = computed<{ label: string; on: boolean } | null>(() => {
   }
 })
 
+/** The row's button is the ink one while a release waits for the user: on offer (again, after a failure) or downloaded. */
+const actionInk = computed(() => action.value !== null && (updates.phase === 'available' || updates.phase === 'failed' || updates.phase === 'ready'))
+
 const checkBusy = computed(
   () =>
     checkPending.value ||
@@ -110,16 +105,21 @@ const checkBusy = computed(
 
 const percent = computed(() => (updates.progress === null ? null : Math.round(updates.progress * 100)))
 
+/**
+ * A failed check in the board's words; every other error in its own. A failed restart after the install is the row's
+ * own state ("is installed"): its message only adds the system's technical reason, so no red row repeats it.
+ */
 const errorText = computed(() => {
-  const error = updates.error
-  if (error === null) {
-    return null
+  switch (updates.errorKind) {
+    case null:
+      return null
+    case 'check':
+      return COULD_NOT_CHECK
+    case 'restart':
+      return null
+    default:
+      return updates.error
   }
-  // A failed check the user asked for is the only way to `failed` without a release on offer.
-  if (error === checkError.value || (updates.phase === 'failed' && updates.update === null)) {
-    return COULD_NOT_CHECK
-  }
-  return error
 })
 
 async function check(): Promise<void> {
@@ -127,7 +127,6 @@ async function check(): Promise<void> {
     return
   }
   checkPending.value = true
-  checkError.value = null
   try {
     await updates.checkNow(true)
   } finally {
@@ -155,7 +154,14 @@ async function install(): Promise<void> {
         <h2>Updates</h2>
         <p v-if="updates.version">You have Tresso {{ updates.version }}.</p>
       </div>
-      <button v-if="updates.channel !== 'none'" type="button" class="button button-primary" :aria-disabled="checkBusy ? 'true' : undefined" @click="check">
+      <button
+        v-if="updates.channel !== 'none' && updates.installed === null"
+        type="button"
+        class="button check"
+        :class="actionInk ? 'button-quiet' : 'button-primary'"
+        :aria-disabled="checkBusy ? 'true' : undefined"
+        @click="check"
+      >
         Check for updates
       </button>
     </header>
@@ -171,14 +177,24 @@ async function install(): Promise<void> {
             <AppIcon v-else :name="row.icon" />
           </span>
         </template>
+        <!-- The button sits beside the status here, not in the action slot, which lines up with the top of a text column. -->
         <template #text>
-          <span role="status" class="status">
-            <span class="title">{{ row.title }}</span>
-            <span v-if="row.line" class="line">{{ row.line }}</span>
+          <span class="body">
+            <span role="status" class="status">
+              <span class="title">{{ row.title }}</span>
+              <span v-if="row.line" class="line">{{ row.line }}</span>
+            </span>
+            <button
+              v-if="action"
+              type="button"
+              class="button row-button"
+              :class="{ 'button-primary': actionInk }"
+              :aria-disabled="action.on ? undefined : 'true'"
+              @click="install"
+            >
+              {{ action.label }}
+            </button>
           </span>
-        </template>
-        <template v-if="action" #action>
-          <button type="button" class="button row-button" :aria-disabled="action.on ? undefined : 'true'" @click="install">{{ action.label }}</button>
         </template>
         <div
           v-if="updates.channel === 'tauri' && updates.phase === 'downloading'"
@@ -232,6 +248,11 @@ h2 {
 .header .button {
   flex-shrink: 0;
 }
+/* Quiet while the row holds the ink button: text only, in the ink as the boards draw a quiet head action. */
+.check.button-quiet {
+  padding: 0 12px;
+  color: var(--ink);
+}
 /* Busy: it keeps its place and its focus, and a press does nothing. */
 .button[aria-disabled='true'] {
   opacity: 0.4;
@@ -242,6 +263,9 @@ h2 {
 }
 .button-primary[aria-disabled='true']:hover {
   background: var(--ink);
+}
+.button-quiet[aria-disabled='true']:hover {
+  background: transparent;
 }
 /* The card that holds the row (the List row board): paper, a hairline edge drawn inside, radius 14. */
 .card {
@@ -275,7 +299,15 @@ h2 {
     transform: rotate(360deg);
   }
 }
+.body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 36px;
+}
 .status {
+  flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -291,15 +323,19 @@ h2 {
   line-height: 19px;
   color: var(--ink-2);
 }
-/* The one control of the row: outlined, 32 high, below the head's 36. */
+/* The one control of the row: 32 high, below the head's 36; outlined, or ink when it is the action of the moment. */
 .row-button {
+  flex-shrink: 0;
+  align-self: center;
   height: 32px;
   padding: 0 12px;
+}
+.row-button:not(.button-primary) {
   border: 1px solid var(--line-strong);
   background: var(--paper);
   color: var(--ink);
 }
-.row-button:not([aria-disabled='true']):hover {
+.row-button:not(.button-primary, [aria-disabled='true']):hover {
   background: var(--ground);
 }
 .bar {

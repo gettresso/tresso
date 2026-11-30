@@ -26,6 +26,14 @@ export const SAVE_TIMEOUT_MS = 10_000
 export type UpdatePhase = 'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready' | 'waiting' | 'installing' | 'failed'
 
 /**
+ * What `error` is about. `check`: a check the user asked for failed. `download` and `install`: that step of an update
+ * failed. `save`: the open draft could not be saved, so Tresso did not restart for an update (Windows, Linux or
+ * macOS). `reload`: the same for Reload in the menu bar. `restart`: the update is installed, only the restart into it
+ * failed.
+ */
+export type UpdateErrorKind = 'check' | 'download' | 'install' | 'save' | 'reload' | 'restart'
+
+/**
  * Updates for the desktop app. On Windows and Linux it checks at launch and every few hours, offers a newer release
  * in a card and installs it on request: the download is verified against the release's signature before anything is
  * replaced, then the app restarts into it. On macOS Sparkle does all that and asks this store before it relaunches.
@@ -43,6 +51,10 @@ export const useUpdatesStore = defineStore('updates', () => {
   /** Downloaded share, 0 to 1, or null while the size is unknown. */
   const progress = ref<number | null>(null)
   const error = ref<string | null>(null)
+  /** What `error` is about; set and cleared together with it. */
+  const errorKind = ref<UpdateErrorKind | null>(null)
+  /** The version installed while the restart into it failed: quitting and opening Tresso starts it. */
+  const installed = ref<string | null>(null)
   /** The user put this release aside with "Later"; it comes back with the next one or a check of their own. */
   const dismissed = ref<string | null>(null)
   /** What the restart waits for, while `phase` is `waiting`. */
@@ -80,6 +92,16 @@ export const useUpdatesStore = defineStore('updates', () => {
     stopListening = null
   }
 
+  function fail(kind: UpdateErrorKind, message: string): void {
+    error.value = message
+    errorKind.value = kind
+  }
+
+  function clearError(): void {
+    error.value = null
+    errorKind.value = null
+  }
+
   /** While a release is on its way in or being installed, a check would get in its way. */
   function busy(): boolean {
     return preparing || phase.value === 'checking' || phase.value === 'downloading' || phase.value === 'waiting' || phase.value === 'installing'
@@ -100,7 +122,7 @@ export const useUpdatesStore = defineStore('updates', () => {
       return
     }
     phase.value = 'checking'
-    error.value = null
+    clearError()
     try {
       const found = await findUpdate()
       const have = kept()
@@ -132,7 +154,11 @@ export const useUpdatesStore = defineStore('updates', () => {
       // A check in the background that fails (offline, say) stays quiet and is tried again later. One the user asked
       // for says so; a release found before stays on offer, so the card's button still installs rather than checks.
       phase.value = kept() !== null ? 'ready' : update.value !== null ? 'available' : asked ? 'failed' : 'idle'
-      error.value = asked ? `Checking for updates failed: ${cause instanceof Error ? cause.message : String(cause)}` : null
+      if (asked) {
+        fail('check', `Checking for updates failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+      } else {
+        clearError()
+      }
     }
   }
 
@@ -208,12 +234,12 @@ export const useUpdatesStore = defineStore('updates', () => {
       return
     }
     preparing = true
-    error.value = null
+    clearError()
     let ready = false
     try {
       ready = await readyToRestart()
     } catch (cause) {
-      error.value = `The draft could not be saved, so Tresso did not reload: ${cause instanceof Error ? cause.message : String(cause)}`
+      fail('reload', `The draft could not be saved, so Tresso did not reload: ${cause instanceof Error ? cause.message : String(cause)}`)
     } finally {
       preparing = false
     }
@@ -239,12 +265,12 @@ export const useUpdatesStore = defineStore('updates', () => {
     preparing = true
     const before = phase.value === 'waiting' ? 'idle' : phase.value
     let proceed = false
-    error.value = null
+    clearError()
     try {
       proceed = await readyToRestart()
     } catch (cause) {
       // The edits are still here: the relaunch stays held rather than lose them, and the card says why.
-      error.value = `The draft could not be saved, so Tresso did not restart for the update: ${cause instanceof Error ? cause.message : String(cause)}`
+      fail('save', `The draft could not be saved, so Tresso did not restart for the update: ${cause instanceof Error ? cause.message : String(cause)}`)
     }
     try {
       // Sparkle quits the app when it goes ahead. When it does not (it gave the relaunch up, or the install fails
@@ -272,7 +298,7 @@ export const useUpdatesStore = defineStore('updates', () => {
   }
 
   async function downloadAndRestart(found: Update): Promise<void> {
-    error.value = null
+    clearError()
     if (downloaded !== found) {
       phase.value = 'downloading'
       progress.value = null
@@ -290,7 +316,7 @@ export const useUpdatesStore = defineStore('updates', () => {
         })
       } catch (cause) {
         phase.value = 'failed'
-        error.value = `Downloading Tresso ${found.version} failed: ${cause instanceof Error ? cause.message : String(cause)}`
+        fail('download', `Downloading Tresso ${found.version} failed: ${cause instanceof Error ? cause.message : String(cause)}`)
         return
       }
       downloaded = found
@@ -301,7 +327,7 @@ export const useUpdatesStore = defineStore('updates', () => {
     try {
       ready = await readyToRestart()
     } catch (cause) {
-      error.value = `The draft could not be saved, so Tresso did not restart: ${cause instanceof Error ? cause.message : String(cause)}`
+      fail('save', `The draft could not be saved, so Tresso did not restart: ${cause instanceof Error ? cause.message : String(cause)}`)
       return
     }
     if (!ready || update.value !== found) {
@@ -312,14 +338,15 @@ export const useUpdatesStore = defineStore('updates', () => {
       await found.install()
     } catch (cause) {
       phase.value = 'failed'
-      error.value = `Installing Tresso ${found.version} failed: ${cause instanceof Error ? cause.message : String(cause)}`
+      fail('install', `Installing Tresso ${found.version} failed: ${cause instanceof Error ? cause.message : String(cause)}`)
       return
     }
     try {
       await restart()
     } catch (cause) {
       // Installed, only the restart did not happen: quitting and opening Tresso finishes it.
-      error.value = `Tresso ${found.version} is installed. Quit and open Tresso to start it (${cause instanceof Error ? cause.message : String(cause)}).`
+      installed.value = found.version
+      fail('restart', `Tresso ${found.version} is installed. Quit and open Tresso to start it (${cause instanceof Error ? cause.message : String(cause)}).`)
     }
   }
 
@@ -330,15 +357,15 @@ export const useUpdatesStore = defineStore('updates', () => {
     }
     if (channel.value === 'sparkle') {
       // The card only showed why Sparkle's relaunch is held; "Check for Updates…" offers it again.
-      error.value = null
+      clearError()
       return
     }
     dismissed.value = update.value?.version ?? null
     if (phase.value === 'failed') {
       phase.value = kept() !== null ? 'ready' : 'available'
-      error.value = null
+      clearError()
     }
   }
 
-  return { channel, version, phase, update, progress, error, dismissed, waitingFor, start, stop, checkNow, install, reloadApp, restartNow, later }
+  return { channel, version, phase, update, progress, error, errorKind, installed, dismissed, waitingFor, start, stop, checkNow, install, reloadApp, restartNow, later }
 })
