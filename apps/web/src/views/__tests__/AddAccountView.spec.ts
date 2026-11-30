@@ -59,6 +59,8 @@ describe('connecting a mail account', () => {
   let holdCheck: Promise<void> | null
   /** Checks answered 409 (the user's previous check still runs) before the real answer. */
   let busyChecks: number
+  /** While set, a check answers with it (a Response) or fails with it (an Error) instead of `checkResult`. */
+  let checkAnswer: Response | Error | null
   /** While set, creating an account waits for it. */
   let holdCreate: Promise<void> | null
   /** While set, the provider list waits for it. */
@@ -80,6 +82,7 @@ describe('connecting a mail account', () => {
     ]
     accounts = { 'acc-g': gmail, 'acc-1': created }
     holdCheck = null
+    checkAnswer = null
     holdCreate = null
     busyChecks = 0
     holdProviders = null
@@ -108,6 +111,8 @@ describe('connecting a mail account', () => {
         if (url.pathname === '/api/v1/provider-connections' && method === 'POST') return json(connected)
         if (url.pathname === '/api/v1/mail-account-checks' && method === 'POST') {
           if (holdCheck) await holdCheck
+          if (checkAnswer instanceof Error) throw checkAnswer
+          if (checkAnswer) return checkAnswer.clone()
           if (busyChecks > 0) {
             busyChecks--
             return json({ detail: 'Your previous connection check is still running.' }, 409)
@@ -444,7 +449,9 @@ describe('connecting a mail account', () => {
 
     it('stays on the step when Apple refuses the password, and creates nothing', async () => {
       checkResult = { emailAddress: 'kim@icloud.com', imap: 'auth_failed', smtp: 'not_checked', folders: null, detail: 'The server said: [AUTHENTICATIONFAILED]' }
-      const wrapper = await mountView()
+      const wrapper = await mountView('/settings/accounts/new', { attach: true })
+      // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+      dialog(wrapper).element.setAttribute('open', '')
       await enterAddress(wrapper, 'kim@icloud.com')
 
       await dialog(wrapper).get('input[type="password"]').setValue('abcd-efgh-ijkl')
@@ -459,8 +466,105 @@ describe('connecting a mail account', () => {
         smtp: { host: 'smtp.mail.me.com', port: 587, security: 'starttls' },
       })
       expect(dialog(wrapper).get('h1').text()).toBe('Connect iCloud Mail with an app password')
-      expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Apple did not accept this password. Check that you copied all of it, or make a new one.')
+      // The field to fix takes focus and reads its error, so the error is no second alert.
+      const field = dialog(wrapper).get('input[type="password"]')
+      expect(document.activeElement).toBe(field.element)
+      expect(field.attributes('aria-invalid')).toBe('true')
+      expect(dialog(wrapper).get(`#${field.attributes('aria-describedby')}`).text()).toBe('Apple did not accept this password. Check that you copied all of it, or make a new one.')
+      expect(dialog(wrapper).find('[role="alert"]').exists()).toBe(false)
       expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/mail-accounts')).toBe(false)
+      wrapper.unmount()
+    })
+
+    /** Types the address, pastes a password and presses Connect; the step comes back with what went wrong. */
+    async function failToConnect(wrapper: VueWrapper): Promise<void> {
+      await dialog(wrapper).get('input[type="password"]').setValue('abcd-efgh-ijkl-mnop')
+      await dialog(wrapper).get('form').trigger('submit')
+      await settle()
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect iCloud Mail with an app password')
+    }
+
+    function failureRow(wrapper: VueWrapper): { sentence: string; detail: string | null } {
+      const row = dialog(wrapper).get('.cf-danger-row.top')
+      const detail = row.find('.cf-technical')
+      return { sentence: row.get('.row-lines > span').text(), detail: detail.exists() ? detail.text() : null }
+    }
+
+    it("says the provider's server was not reached in one sentence, with the check's own words under it", async () => {
+      checkResult = { emailAddress: 'kim@icloud.com', imap: 'unreachable', smtp: 'not_checked', folders: null, detail: 'Connection timed out' }
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: "Tresso could not reach Apple's incoming mail server. Try again in a moment.", detail: 'Connection timed out' })
+      expect(dialog(wrapper).get('input[type="password"]').attributes('aria-invalid')).toBeUndefined()
+    })
+
+    it('says a failed request in a plain sentence, never as the request line', async () => {
+      checkAnswer = new Response(null, { status: 500 })
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: null })
+      expect(dialog(wrapper).text()).not.toContain('Request to')
+    })
+
+    it("puts the server's own reason for a failed request under the sentence", async () => {
+      checkAnswer = new Response(JSON.stringify({ detail: 'Mail accounts are limited to 10.' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: 'Mail accounts are limited to 10.' })
+    })
+
+    it('says a network failure in a plain sentence, without the browser\'s words', async () => {
+      checkAnswer = new TypeError('Failed to fetch')
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: null })
+      expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+    })
+
+    it('shows an address the server refused once, in the row when the step has no address field', async () => {
+      checkAnswer = new Response(
+        JSON.stringify({ detail: 'emailAddress: This address cannot be used.', violations: [{ propertyPath: 'emailAddress', message: 'This address cannot be used.' }] }),
+        { status: 422, headers: { 'Content-Type': 'application/problem+json' } },
+      )
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: 'This address cannot be used.' })
+      expect(dialog(wrapper).text().split('This address cannot be used.')).toHaveLength(2)
+    })
+
+    it('shows an address the server refused only under the address field when the step asks for it', async () => {
+      checkAnswer = new Response(
+        JSON.stringify({ detail: 'emailAddress: This address cannot be used.', violations: [{ propertyPath: 'emailAddress', message: 'This address cannot be used.' }] }),
+        { status: 422, headers: { 'Content-Type': 'application/problem+json' } },
+      )
+      const wrapper = await mountView('/settings/accounts/new', { attach: true })
+      // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+      dialog(wrapper).element.setAttribute('open', '')
+      await button(wrapper, 'Choose my provider myself').trigger('click')
+      await button(wrapper, 'YahooYahoo Mail').trigger('click')
+      await dialog(wrapper).get('input[type="email"]').setValue('kim@yahoo.com')
+      await dialog(wrapper).get('input[type="password"]').setValue('abcdefghijklmnop')
+      await dialog(wrapper).get('form').trigger('submit')
+      await settle()
+
+      const address = dialog(wrapper).get('input[type="email"]')
+      expect(address.attributes('aria-invalid')).toBe('true')
+      expect(dialog(wrapper).get(`#${address.attributes('aria-describedby')}`).text()).toBe('This address cannot be used.')
+      expect(dialog(wrapper).find('.cf-danger-row').exists()).toBe(false)
+      expect(dialog(wrapper).text().split('This address cannot be used.')).toHaveLength(2)
+      // Back from the check, focus goes on to the field to fix.
+      expect(document.activeElement).toBe(address.element)
+      wrapper.unmount()
     })
   })
 

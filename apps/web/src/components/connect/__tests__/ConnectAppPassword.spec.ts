@@ -1,11 +1,19 @@
-import { describe, expect, it } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { afterEach, describe, expect, it } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import ConnectAppPassword from '../ConnectAppPassword.vue'
 
 type Props = InstanceType<typeof ConnectAppPassword>['$props']
 
-function mountStep(props: Partial<Props> = {}): VueWrapper {
-  return mount(ConnectAppPassword, {
+let attached: VueWrapper | null = null
+
+afterEach(() => {
+  attached?.unmount()
+  attached = null
+})
+
+function mountStep(props: Partial<Props> = {}, options: { attach?: boolean } = {}): VueWrapper {
+  const wrapper = mount(ConnectAppPassword, {
+    ...(options.attach ? { attachTo: document.body } : {}),
     props: {
       provider: 'icloud',
       address: 'kim@icloud.com',
@@ -13,12 +21,22 @@ function mountStep(props: Partial<Props> = {}): VueWrapper {
       passwordError: null,
       emailError: null,
       formError: null,
+      formDetail: null,
       busy: false,
       password: '',
       email: 'kim@icloud.com',
       ...props,
     },
   })
+  if (options.attach) attached = wrapper
+  return wrapper
+}
+
+/** The field's name and description as a screen reader gets them: the label it points at, and the line it points at. */
+function field(wrapper: VueWrapper, selector: string): { name: string; description: string | null } {
+  const input = wrapper.get(selector)
+  const describedby = input.attributes('aria-describedby')
+  return { name: wrapper.get(`label[for="${input.attributes('id')}"]`).text(), description: describedby ? wrapper.get(`#${describedby}`).text() : null }
 }
 
 function buttons(wrapper: VueWrapper): string[] {
@@ -32,7 +50,7 @@ describe('ConnectAppPassword', () => {
     const heading = wrapper.get('h1#connect-title')
     expect(heading.text()).toBe('Connect iCloud Mail with an app password')
     expect(heading.attributes('tabindex')).toBe('-1')
-    expect(wrapper.get('.cf-lead').text()).toContain('Apple does not let other apps use your Apple Account password.')
+    expect(wrapper.get('.cf-lead').text()).toBe('Apple does not let other apps use your Apple Account password, so you make one just for Tresso.')
     expect(wrapper.findAll('ol li').map((item) => item.get('.cf-body').text())).toEqual([
       'Go to account.apple.com and sign in with your Apple Account.',
       'Open Sign-In and Security, then choose App-Specific Passwords.',
@@ -47,8 +65,10 @@ describe('ConnectAppPassword', () => {
     ])
     expect(wrapper.get('button.cf-small').text()).toBe('Open account.apple.com')
     expect(wrapper.get('button.cf-small svg').attributes('aria-hidden')).toBe('true')
-    expect(wrapper.text()).toContain('App password for kim@icloud.com')
-    expect(wrapper.text()).toContain('This only works when two-factor authentication is on for your Apple Account.')
+    expect(field(wrapper, 'input[type="password"]')).toEqual({
+      name: 'App password for kim@icloud.com',
+      description: 'This works when two-factor authentication is on for your Apple Account.',
+    })
     expect(wrapper.findAll('.button-primary').map((button) => button.text())).toEqual(['Connect'])
     expect(wrapper.get('.button-primary').attributes('type')).toBe('submit')
     // The dialog's head arrow goes back; the step has no footer Back of its own.
@@ -68,7 +88,8 @@ describe('ConnectAppPassword', () => {
     ])
     expect(wrapper.get('button.cf-small').text()).toBe('Open login.yahoo.com')
     expect(wrapper.get('input[type="password"]').attributes('placeholder')).toBe('16 letters')
-    expect(wrapper.text()).toContain('You can make an app password once two-step verification is on for your Yahoo account.')
+    expect(wrapper.get('.cf-lead').text()).toBe('Yahoo does not let other apps use your normal Yahoo password, so you make one just for Tresso.')
+    expect(field(wrapper, 'input[type="password"]').description).toBe('This works when two-step verification is on for your Yahoo account.')
   })
 
   it("asks the dialog to open the provider's own page, from the fixed guide", async () => {
@@ -81,7 +102,7 @@ describe('ConnectAppPassword', () => {
     expect(yahoo.emitted('open')).toEqual([['https://login.yahoo.com/account/security']])
   })
 
-  it('keeps the field a password field that password managers neither fill nor save', () => {
+  it('keeps the field a password field and asks password managers not to fill or save it', () => {
     const input = mountStep().get('input[type="password"]')
 
     expect(input.attributes('autocomplete')).toBe('off')
@@ -121,6 +142,7 @@ describe('ConnectAppPassword', () => {
     expect(note.classes()).toContain('cf-error')
     expect(note.attributes('role')).toBe('alert')
     expect(note.text()).toBe('Paste the app password you made at Apple.')
+    expect(wrapper.get('label').text()).toBe('App password for kim@icloud.com')
   })
 
   it('says under the field when the provider refused the password', () => {
@@ -131,18 +153,47 @@ describe('ConnectAppPassword', () => {
     expect(input.attributes('aria-invalid')).toBe('true')
     expect(note.classes()).toContain('cf-error')
     expect(note.text()).toBe('Yahoo did not accept this password. Check that you copied all of it, or make a new one.')
+    // The field takes focus and reads it; an alert as well would be cut short by the heading the dialog focuses.
+    expect(note.attributes('role')).toBeUndefined()
     expect(wrapper.find('.cf-danger-row').exists()).toBe(false)
+  })
+
+  it('hands focus on to the refused field once the dialog has focused the heading', async () => {
+    const wrapper = mountStep({ passwordError: 'refused', password: 'abcd-efgh-ijkl' }, { attach: true })
+    // The dialog focuses the heading of every step it shows; the step moves on from there.
+    ;(wrapper.get('h1').element as HTMLElement).focus()
+    await flushPromises()
+
+    expect(document.activeElement).toBe(wrapper.get('input[type="password"]').element)
+  })
+
+  it('leaves focus at the heading when nothing needs fixing', async () => {
+    const wrapper = mountStep({}, { attach: true })
+    ;(wrapper.get('h1').element as HTMLElement).focus()
+    await flushPromises()
+
+    expect(document.activeElement).toBe(wrapper.get('h1').element)
   })
 
   it("shows any other failure the dialog reports as one red row, in the dialog's words", () => {
     const wrapper = mountStep({ formError: "Tresso could not reach Apple's incoming mail server. Try again in a moment." })
     const row = wrapper.get('.cf-danger-row')
 
+    expect(row.classes()).toContain('top')
     expect(row.attributes('role')).toBe('alert')
-    expect(row.get('span').text()).toBe("Tresso could not reach Apple's incoming mail server. Try again in a moment.")
+    expect(row.text()).toBe("Tresso could not reach Apple's incoming mail server. Try again in a moment.")
+    expect(row.find('.cf-technical').exists()).toBe(false)
     expect(row.get('svg').attributes('aria-hidden')).toBe('true')
     expect(wrapper.get('input[type="password"]').attributes('aria-invalid')).toBeUndefined()
     expect(wrapper.findAll('.button-primary').map((button) => button.text())).toEqual(['Connect'])
+  })
+
+  it("puts the server's own words under the sentence, in small type", () => {
+    const wrapper = mountStep({ formError: "Tresso could not reach Apple's incoming mail server. Try again in a moment.", formDetail: 'Connection timed out' })
+    const row = wrapper.get('.cf-danger-row')
+
+    expect(row.findAll('.row-lines > span').map((line) => line.text())).toEqual(["Tresso could not reach Apple's incoming mail server. Try again in a moment.", 'Connection timed out'])
+    expect(row.get('.cf-technical').text()).toBe('Connection timed out')
   })
 
   it('asks for the address when none was typed yet, with its error tied to the field', async () => {
@@ -150,14 +201,15 @@ describe('ConnectAppPassword', () => {
     const input = wrapper.get('input[type="email"]')
 
     expect(input.attributes('autocomplete')).toBe('email')
-    expect(wrapper.text()).toContain('App password for this address')
+    expect(field(wrapper, 'input[type="email"]')).toEqual({ name: 'Email address', description: null })
+    expect(field(wrapper, 'input[type="password"]').name).toBe('App password for this address')
     await input.setValue('kim@icloud.com')
     expect(wrapper.emitted('update:email')).toEqual([['kim@icloud.com']])
 
     await wrapper.setProps({ emailError: 'Enter a valid email address.' })
     const invalid = wrapper.get('input[type="email"]')
     expect(invalid.attributes('aria-invalid')).toBe('true')
-    expect(wrapper.get(`#${invalid.attributes('aria-describedby')}`).text()).toBe('Enter a valid email address.')
+    expect(field(wrapper, 'input[type="email"]')).toEqual({ name: 'Email address', description: 'Enter a valid email address.' })
   })
 
   it('leaves out the address field when the address is known', () => {

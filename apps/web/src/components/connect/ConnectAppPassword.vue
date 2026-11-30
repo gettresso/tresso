@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useId } from 'vue'
+import { nextTick, onMounted, ref, useId } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { APP_PASSWORD_GUIDES, PROVIDERS } from './providers'
 
@@ -8,8 +8,8 @@ import { APP_PASSWORD_GUIDES, PROVIDERS } from './providers'
  * page, and the field to paste it in. The dialog (ConnectMailDialog.vue) checks and creates the account; this step
  * shows what it reports: an empty or refused password under the field, any other failure as one red row.
  *
- * Security: the app password is a password for the provider, not for Tresso. The field stays a password field, but
- * asks browsers and password managers not to fill or save it, so it is never stored as the Tresso password. The page
+ * Security: the app password is a password for the provider, not for Tresso. The field stays a password field and
+ * asks password managers not to fill or save it (as the Tresso password); the markup can only ask. The page
  * the button opens comes from the fixed guide in providers.ts, never from what the user typed; the dialog opens it.
  */
 const props = defineProps<{
@@ -21,7 +21,10 @@ const props = defineProps<{
   /** Problems to show: `refused` when the provider did not accept the password. */
   passwordError: 'refused' | 'empty' | null
   emailError: string | null
+  /** A failure of the whole step, in one plain sentence of the dialog's own. */
   formError: string | null
+  /** The server's own words about that failure, when it gave some: shown under the sentence, in small type. */
+  formDetail: string | null
   busy: boolean
 }>()
 const password = defineModel<string>('password', { required: true })
@@ -31,10 +34,19 @@ const id = useId()
 
 const guide = APP_PASSWORD_GUIDES[props.provider]
 const company = PROVIDERS[props.provider].company
+const form = ref<HTMLFormElement | null>(null)
+
+// The dialog focuses the heading of every step it shows (one tick after the step changed). When the step comes back
+// from a check with something to fix (a refused password, an address the server did not take), focus moves on to
+// that field, so a screen reader reads its error and typing goes straight there.
+onMounted(async () => {
+  await nextTick()
+  form.value?.querySelector<HTMLElement>('input[aria-invalid="true"]')?.focus()
+})
 </script>
 
 <template>
-  <form class="cf-form" novalidate @submit.prevent="emit('connect')">
+  <form ref="form" class="cf-form" novalidate @submit.prevent="emit('connect')">
     <div class="cf-heading">
       <h1 id="connect-title" tabindex="-1">Connect {{ guide.full }} with an app password</h1>
       <p class="cf-lead">{{ guide.why }}</p>
@@ -49,13 +61,17 @@ const company = PROVIDERS[props.provider].company
       Open {{ guide.site }}
       <AppIcon name="external" :size="14" />
     </button>
-    <div v-if="formError" class="cf-danger-row" role="alert">
-      <AppIcon name="error" :size="16" />
-      <span>{{ formError }}</span>
+    <div v-if="formError" class="cf-danger-row top" role="alert">
+      <AppIcon class="row-icon" name="error" :size="16" />
+      <span class="row-lines">
+        <span>{{ formError }}</span>
+        <span v-if="formDetail" class="cf-technical">{{ formDetail }}</span>
+      </span>
     </div>
-    <label v-if="askAddress" class="cf-field">
-      <span class="cf-label">Email address</span>
+    <div v-if="askAddress" class="cf-field">
+      <label :for="`${id}-email`" class="cf-label">Email address</label>
       <input
+        :id="`${id}-email`"
         v-model="email"
         type="email"
         autocomplete="email"
@@ -65,10 +81,11 @@ const company = PROVIDERS[props.provider].company
         :aria-describedby="emailError ? `${id}-email-note` : undefined"
       />
       <span v-if="emailError" :id="`${id}-email-note`" class="cf-error" role="alert">{{ emailError }}</span>
-    </label>
-    <label class="cf-field">
-      <span class="cf-label">App password for {{ address ?? 'this address' }}</span>
+    </div>
+    <div class="cf-field">
+      <label :for="`${id}-password`" class="cf-label">App password for {{ address ?? 'this address' }}</label>
       <input
+        :id="`${id}-password`"
         v-model="password"
         class="mono"
         type="password"
@@ -82,12 +99,13 @@ const company = PROVIDERS[props.provider].company
         :aria-invalid="passwordError ? 'true' : undefined"
         :aria-describedby="`${id}-note`"
       />
-      <span v-if="passwordError === 'refused'" :id="`${id}-note`" class="cf-error" role="alert"
+      <!-- A refused password comes back from the check: the field takes focus and reads it, so no second alert. -->
+      <span v-if="passwordError === 'refused'" :id="`${id}-note`" class="cf-error"
         >{{ company }} did not accept this password. Check that you copied all of it, or make a new one.</span
       >
       <span v-else-if="passwordError === 'empty'" :id="`${id}-note`" class="cf-error" role="alert">Paste the app password you made at {{ company }}.</span>
       <span v-else :id="`${id}-note`" class="cf-hint">{{ guide.needs }}</span>
-    </label>
+    </div>
     <div class="cf-footer">
       <button type="submit" class="button button-primary" :disabled="busy">Connect</button>
     </div>
@@ -115,5 +133,15 @@ const company = PROVIDERS[props.provider].company
 }
 .open {
   align-self: flex-start;
+}
+/* In line with the first line of the row. */
+.row-icon {
+  margin-top: 2px;
+}
+/* The sentence, and the server's own words under it. */
+.row-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 </style>

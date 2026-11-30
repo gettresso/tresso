@@ -21,7 +21,7 @@ import {
   type ServerSettings,
   type SuggestedServerSettings,
 } from '@tresso/core'
-import { ApiError, errorMessage } from '@/api/errors'
+import { ApiError, errorMessage, serverSaid } from '@/api/errors'
 import { displayNameSchema, emailSchema, EMAIL_MESSAGE, fieldErrors, manualSchema } from '@/forms/accounts'
 import { isDesktop, openInBrowser } from '@/platform/desktop'
 import { useAccountsStore } from '@/stores/accounts'
@@ -254,6 +254,7 @@ function choose(next: ProviderChoice): void {
   appPassword.value = ''
   appPasswordError.value = null
   formError.value = null
+  formDetail.value = null
   check.value = null
   oauthError.value = null
   if (PROVIDERS[next].kind === 'manual') fillManual()
@@ -536,6 +537,7 @@ function connectAppPassword(): void {
   const provider = appPasswordProvider.value
   if (provider === null) return
   formError.value = null
+  formDetail.value = null
   appPasswordError.value = null
   emailError.value = null
   if (address.value === null) {
@@ -565,6 +567,14 @@ const password = ref('')
 const manualErrors = ref<Record<string, string>>({})
 const check = ref<MailAccountCheck | null>(null)
 const formError = ref<string | null>(null)
+/** The server's own words about the failure in `formError`, when it gave some; shown under the sentence in small type. */
+const formDetail = ref<string | null>(null)
+
+/** A failure of the whole form step: one plain sentence, and the server's own words under it when it gave some. */
+function showFormError(sentence: string, detail: string | null): void {
+  formError.value = sentence
+  formDetail.value = detail
+}
 
 /** The found settings, else the usual guess for the domain; never what an earlier address left behind. */
 function fillManual(): void {
@@ -601,6 +611,7 @@ watch(address, (next, previous) => {
 
 function connectManual(): void {
   formError.value = null
+  formDetail.value = null
   check.value = null
   const errors: Record<string, string> = {}
   if (address.value === null) errors.emailAddress = EMAIL_MESSAGE
@@ -660,7 +671,7 @@ async function checkAndCreate(input: CheckMailAccount, from: FormStep): Promise<
     check.value = result
     if (from === 'app-password') {
       if (result.imap === 'auth_failed' || result.smtp === 'auth_failed') appPasswordError.value = 'refused'
-      else formError.value = checkFailure(result)
+      else showFormError(checkFailure(result), result.detail)
     }
     return
   }
@@ -690,15 +701,21 @@ async function removeCancelled(account: MailAccount): Promise<void> {
   try {
     await accounts.remove(account.id)
   } catch (e) {
-    formError.value = `The account was created before the cancel arrived and could not be removed: ${errorMessage(e)} Remove it under Settings, Accounts.`
+    showFormError('The account was created before the cancel arrived and could not be removed. Remove it under Settings, Accounts.', serverSaid(e))
   }
 }
 
-/** A failed check on the app password step: the provider's servers rarely fail, so one sentence and the detail. */
+/**
+ * A failed check on the app password step: the provider's servers rarely fail, so one sentence. The check's own words
+ * go under it (formDetail).
+ */
 function checkFailure(result: MailAccountCheck): string {
   const side = result.imap !== 'ok' ? 'incoming' : 'outgoing'
-  return `Tresso could not reach ${description.value.company}'s ${side} mail server. Try again in a moment.${result.detail ? ` (${result.detail})` : ''}`
+  return `Tresso could not reach ${description.value.company}'s ${side} mail server. Try again in a moment.`
 }
+
+/** A request of a form step that failed without field problems: our sentence, never the request line. */
+const REQUEST_FAILED = 'Tresso could not connect this account. Try again in a moment.'
 
 function failedRequest(e: unknown, from: FormStep): void {
   if (e instanceof ApiError && Object.keys(e.violations).length > 0) {
@@ -710,11 +727,21 @@ function failedRequest(e: unknown, from: FormStep): void {
         if (from === 'manual') manualErrors.value = { ...manualErrors.value, emailAddress: e.violations.emailAddress }
       }
     }
-    if (from === 'manual') manualErrors.value = { ...manualErrors.value, ...e.violations }
-    else formError.value = errorMessage(e)
+    if (from === 'manual') {
+      // The manual form shows every one of them under its field, or the address in its banner.
+      manualErrors.value = { ...manualErrors.value, ...e.violations }
+      return
+    }
+    // The app password step has a field only for the address, and only when it asks for it there; whatever has no
+    // field of its own goes under the sentence, so no message shows twice.
+    const shownAtField = !addressGiven.value
+    const unshown = Object.entries(e.violations)
+      .filter(([path]) => !(path === 'emailAddress' && shownAtField))
+      .map(([, message]) => message)
+    if (unshown.length > 0) showFormError(REQUEST_FAILED, unshown.join(' '))
     return
   }
-  formError.value = errorMessage(e)
+  showFormError(REQUEST_FAILED, serverSaid(e))
 }
 
 /** The name on sent mail to start from: the user's own name, else the address before the @. */
@@ -1048,6 +1075,7 @@ onBeforeUnmount(() => {
       :password-error="appPasswordError"
       :email-error="emailError"
       :form-error="formError"
+      :form-detail="formDetail"
       :busy="busy"
       @open="openSite"
       @back="back"
@@ -1078,6 +1106,7 @@ onBeforeUnmount(() => {
       :errors="manualErrors"
       :check="check"
       :form-error="formError"
+      :form-detail="formDetail"
       :allow-unencrypted="accounts.allowUnencrypted"
       :busy="busy"
       @back="back"

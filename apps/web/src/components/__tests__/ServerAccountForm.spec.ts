@@ -82,6 +82,16 @@ describe('ServerAccountForm calendar server', () => {
     expect((wrapper.get('input[type="url"]').element as HTMLInputElement).value).toBe('https://dav.studio-noord.example/caldav/?user=kim')
   })
 
+  it('keeps the password from being filled or saved by password managers', () => {
+    const input = mountForm({}).get('input[type="password"]')
+
+    expect(input.attributes('autocomplete')).toBe('off')
+    expect(input.attributes('data-1p-ignore')).toBeDefined()
+    expect(input.attributes('data-lpignore')).toBe('true')
+    expect(input.attributes('data-bwignore')).toBeDefined()
+    expect(input.attributes('data-form-type')).toBe('other')
+  })
+
   it('says when no calendar server was found', () => {
     expect(mountForm({ calendarStatus: 'unsupported' }).get('.calendar-state').text()).toBe('No calendar server found for this account. Enter its CalDAV address if your provider has one.')
   })
