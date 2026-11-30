@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h } from 'vue'
+import { computed, defineComponent, h } from 'vue'
+import { createMemoryHistory, createRouter, matchedRouteKey } from 'vue-router'
 import type { MailAccount } from '@tresso/core'
+import { hasUnsavedChanges } from '@/components/useDiscardGuard'
 import { useAccountsStore } from '@/stores/accounts'
 import ServerAccountForm from '../ServerAccountForm.vue'
 import source from '../ServerAccountForm.vue?raw'
+
+/**
+ * What the form has around it in the app: a router, and the routed page it sits in. Its discard guard asks before that
+ * page is left, so it registers on that page's route.
+ */
+function inPage() {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { render: () => null } }] })
+  return { plugins: [router], provide: { [matchedRouteKey as symbol]: computed(() => router.getRoutes()[0]) } }
+}
 
 const FOUND = 'A calendar server was found at https://dav.studio-noord.example/caldav/. To sync your calendars there, confirm this address in the account settings.'
 
@@ -61,7 +72,7 @@ describe('ServerAccountForm calendar server', () => {
 
   function mountForm(overrides: Partial<MailAccount>) {
     const value = account(overrides)
-    return mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } } })
+    return mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } }, global: inPage() })
   }
 
   it('offers the address the worker found, and saves it with the password', async () => {
@@ -176,7 +187,7 @@ describe('ServerAccountForm fields to fix', () => {
   /** The form on the page, so focus can be read. */
   function mountForm(): VueWrapper {
     const value = account()
-    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } }, attachTo: document.body })
+    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } }, attachTo: document.body, global: inPage() })
     return mounted
   }
 
@@ -420,7 +431,7 @@ describe('ServerAccountForm fields to fix', () => {
           return h(ServerAccountForm, { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } })
         },
       })
-      mounted = mount(page, { attachTo: document.body })
+      mounted = mount(page, { attachTo: document.body, global: inPage() })
       const wrapper = mounted.findComponent(ServerAccountForm)
       await field(wrapper, 'New password or app password').setValue('new-secret')
       await side(wrapper, 'imap').port.setValue('1993')
@@ -437,6 +448,112 @@ describe('ServerAccountForm fields to fix', () => {
       await save(wrapper)
       expect(wrapper.get('.done').text()).toBe('Nothing changed.')
       expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+    })
+  })
+
+  describe('what was typed, while what is saved moves', () => {
+    /** The form as AccountCard shows it: with the account the store holds, which a newer copy replaces. */
+    function mountFromStore(): VueWrapper {
+      const store = useAccountsStore()
+      store.accounts = [account()]
+      const page = defineComponent({
+        setup: () => () => {
+          const value = store.accounts[0]!
+          return h(ServerAccountForm, { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! } })
+        },
+      })
+      mounted = mount(page, { attachTo: document.body, global: inPage() })
+      return mounted.findComponent(ServerAccountForm)
+    }
+
+    function valueOf(input: { element: Element }): string {
+      return (input.element as HTMLInputElement).value
+    }
+
+    it('keeps what was typed when a newer copy of the account comes in, and moves only what is saved under it', async () => {
+      const wrapper = mountFromStore()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      await field(wrapper, 'New password or app password').setValue('new-secret')
+
+      // The page read the accounts again after a sync: a new copy, with nothing of the form in it changed.
+      useAccountsStore().accounts = [{ ...account(), status: 'error', statusDetail: 'Login refused' }]
+      await settle()
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
+      expect(valueOf(field(wrapper, 'New password or app password'))).toBe('new-secret')
+
+      // Another device changed the outgoing server, which the user did not touch: it follows, the rest stays.
+      useAccountsStore().accounts = [{ ...account(), smtp: { host: 'mail.studio-noord.example', port: 587, security: 'starttls' } }]
+      await settle()
+      expect(valueOf(side(wrapper, 'smtp').host)).toBe('mail.studio-noord.example')
+      expect(valueOf(side(wrapper, 'smtp').port)).toBe('587')
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
+      expect(valueOf(field(wrapper, 'New password or app password'))).toBe('new-secret')
+      expect(wrapper.find('.elsewhere').exists()).toBe(false)
+
+      // A save sends what the user changed, and never the server they did not change back to what it was.
+      await save(wrapper)
+      expect(requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([{ displayName: 'Kim at work', password: 'new-secret' }])
+    })
+
+    it('says so when what is saved changed under a field the user changed, keeps their change, and Undo changes shows what is saved now', async () => {
+      const wrapper = mountFromStore()
+      await field(wrapper, 'Display name').setValue('Kim at work')
+
+      useAccountsStore().accounts = [{ ...account(), displayName: 'Kim Visser' }]
+      await settle()
+
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
+      const note = wrapper.get('.elsewhere')
+      expect(note.attributes('role')).toBe('status')
+      expect(note.text()).toBe('These settings were changed elsewhere while you were editing them. Your changes are kept; saving them replaces the other changes.')
+
+      await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
+      await settle()
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim Visser')
+      expect(wrapper.find('.elsewhere').exists()).toBe(false)
+    })
+
+    it('keeps what was typed while a save ran, and empties the password once it is saved', async () => {
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (release = resolve))
+      answer = async () => {
+        await held
+        return Response.json({ ...account(), imap: { host: 'imap.studio-noord.example', port: 1993, security: 'tls' } })
+      }
+      const wrapper = mountFromStore()
+      await field(wrapper, 'New password or app password').setValue('new-secret')
+      await side(wrapper, 'imap').port.setValue('1993')
+      await save(wrapper)
+
+      // While it saves, the user corrects the name as well.
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      release()
+      await settle()
+
+      expect(wrapper.get('.done').text()).toBe('Saved. Tresso connects again with the new password.')
+      expect(valueOf(field(wrapper, 'New password or app password'))).toBe('')
+      expect(valueOf(side(wrapper, 'imap').port)).toBe('1993')
+      expect(valueOf(field(wrapper, 'Display name'))).toBe('Kim at work')
+      expect(hasUnsavedChanges()).toBe(true)
+
+      await save(wrapper)
+      expect(requests.filter((r) => r.method === 'PATCH').map((r) => r.body)).toEqual([
+        { password: 'new-secret', imap: { host: 'imap.studio-noord.example', port: 1993, security: 'tls' } },
+        { displayName: 'Kim at work' },
+      ])
+    })
+
+    it('counts a change as unsaved only when a save would send it, not for spaces around a name', async () => {
+      const wrapper = mountForm()
+      expect(hasUnsavedChanges()).toBe(false)
+
+      await field(wrapper, 'Display name').setValue(' Kim ')
+      expect(hasUnsavedChanges()).toBe(false)
+      await field(wrapper, 'Display name').setValue('Kim at work')
+      expect(hasUnsavedChanges()).toBe(true)
+
+      await wrapper.findAll('button').find((button) => button.text() === 'Undo changes')!.trigger('click')
+      expect(hasUnsavedChanges()).toBe(false)
     })
   })
 
@@ -520,7 +637,7 @@ describe('ServerAccountForm fields to fix', () => {
 
   it('draws Save changes quiet while the page gives its ink to another form, and saves with it all the same', async () => {
     const value = account()
-    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! }, primary: false }, attachTo: document.body })
+    mounted = mount(ServerAccountForm, { props: { account: value, servers: { username: value.username!, imap: value.imap!, smtp: value.smtp! }, primary: false }, attachTo: document.body, global: inPage() })
     const button = mounted.get('button[type="submit"]')
     expect(button.text()).toBe('Save changes')
     expect(button.classes()).toContain('button-quiet')

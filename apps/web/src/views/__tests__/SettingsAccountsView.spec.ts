@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { useAccountsStore } from '@/stores/accounts'
 import { useAuthStore } from '@/stores/auth'
 import { useChatsStore } from '@/stores/chats'
 import { useWhatsAppRelayStore } from '@/stores/whatsappRelay'
@@ -73,7 +75,8 @@ describe('SettingsAccountsView', () => {
     await router.push(path)
     await router.isReady()
 
-    const wrapper = mount(SettingsAccountsView, { global: { plugins: [router] }, ...(attach ? { attachTo: document.body } : {}) })
+    // In its route, as in the app: an account's open Server settings ask before the page is left.
+    const wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, ...(attach ? { attachTo: document.body } : {}) })
     return Object.assign(wrapper, { router })
   }
 
@@ -193,6 +196,65 @@ describe('SettingsAccountsView', () => {
       expect(saveChanges(wrapper, HOME.id).classes()).toContain('button-primary')
       await closeServerSettings(wrapper, HOME.id)
       expect(inkButtons(wrapper)).toEqual(['Add account'])
+      wrapper.unmount()
+    })
+  })
+
+  describe('unsaved changes in Server settings', () => {
+    type View = Awaited<ReturnType<typeof mountView>>
+
+    /** Opens the account's Server settings from its More menu and types a new name there. */
+    async function editing(wrapper: View): Promise<void> {
+      await wrapper.get(`#account-${KIM.id} button[aria-haspopup="menu"]`).trigger('click')
+      await flushPromises()
+      ;[...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.trim() === 'Server settings')!.click()
+      await settle()
+      await wrapper.get(`#account-${KIM.id} .server input`).setValue('Kim at work')
+    }
+
+    function nameField(wrapper: View): HTMLInputElement {
+      return wrapper.get<HTMLInputElement>(`#account-${KIM.id} .server input`).element
+    }
+
+    it('asks before the page is left: Keep editing stays with them, Discard changes leaves', async () => {
+      accounts = [KIM]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+      await editing(wrapper)
+
+      const staying = wrapper.router.push('/settings/accounts/new')
+      await settle()
+      const question = wrapper.get(`#account-${KIM.id} [role="alertdialog"]`)
+      expect(question.text()).toContain('Discard your changes to kim@company.example?')
+      expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts')
+
+      await question.findAll('button').find((button) => button.text() === 'Keep editing')!.trigger('click')
+      await staying
+      await settle()
+      expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts')
+      expect(nameField(wrapper).value).toBe('Kim at work')
+
+      const leaving = wrapper.router.push('/settings/accounts/new')
+      await settle()
+      await wrapper.get(`#account-${KIM.id} [role="alertdialog"]`).findAll('button').find((button) => button.text() === 'Discard changes')!.trigger('click')
+      await leaving
+      expect(wrapper.router.currentRoute.value.path).toBe('/settings/accounts/new')
+      wrapper.unmount()
+    })
+
+    it('keeps them when the page reads the accounts again, as it does after a sync', async () => {
+      accounts = [KIM]
+      const wrapper = await mountView('/settings/accounts', true)
+      await settle()
+      await editing(wrapper)
+
+      // A sync changed the account's status: the page reads the accounts again, and every account is a new copy.
+      accounts = [{ ...KIM, status: 'error', statusDetail: 'Login refused' }]
+      await useAccountsStore().load()
+      await settle()
+
+      expect(nameField(wrapper).value).toBe('Kim at work')
+      expect(wrapper.get(`#account-${KIM.id} .attention`).text()).toContain('Syncing failed')
       wrapper.unmount()
     })
   })

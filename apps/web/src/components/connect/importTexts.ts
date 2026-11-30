@@ -25,6 +25,64 @@ export function domainOf(address: string): string {
   return address.split('@')[1] ?? address
 }
 
+// ---- Sentences with free text in them ----------------------------------------------------------------------------------
+
+/**
+ * A part of a sentence: the page's own words, or free text in it (an app's name, an address, a domain, a host name, a
+ * link). The page sets free text apart in a <bdi>, so a right-to-left name keeps its own direction and the words,
+ * brackets and full stops around it stay in their places.
+ */
+export interface SentencePart {
+  text: string
+  free: boolean
+}
+
+/** A sentence as its parts, in order. */
+export type Sentence = readonly SentencePart[]
+
+/** Marks a value of a {@link sentence} as free text. */
+interface FreeText {
+  readonly freeText: string
+}
+
+/** Free text for a {@link sentence}: a name, an address, a domain, a host name or a link someone else wrote. */
+function free(text: string): FreeText {
+  return { freeText: text }
+}
+
+/**
+ * A sentence as its parts, written as a template: its words, and in it values that are words too (a count, a port, a
+ * choice of word) or free text, marked with {@link free}. Parts without text are left out; words next to each other
+ * are one part.
+ */
+function sentence(strings: TemplateStringsArray, ...values: (string | number | FreeText)[]): Sentence {
+  const parts: SentencePart[] = []
+  const add = (text: string, isFree: boolean): void => {
+    if (text === '') return
+    const last = parts[parts.length - 1]
+    if (!isFree && last !== undefined && !last.free) parts[parts.length - 1] = { text: last.text + text, free: false }
+    else parts.push({ text, free: isFree })
+  }
+  strings.forEach((text, index) => {
+    add(text, false)
+    const value = values[index]
+    if (value === undefined) return
+    if (typeof value === 'object') add(value.freeText, true)
+    else add(String(value), false)
+  })
+  return parts
+}
+
+/** A sentence of words only: what the page says itself, or a message as a whole. */
+export function words(text: string): Sentence {
+  return text === '' ? [] : [{ text, free: false }]
+}
+
+/** The sentence as one text, for a screen reader's live region or a test. */
+export function sentenceText(parts: Sentence): string {
+  return parts.map((part) => part.text).join('')
+}
+
 // ---- Step 1, paste ----------------------------------------------------------------------------------------------------
 
 export const PASTE = {
@@ -126,8 +184,8 @@ export const LIST = {
   looking: ['Checking which service handles each address', 'Choosing the easiest way to connect'],
 } as const
 
-export function nextLabel(address: string): string {
-  return `Next: ${address}`
+export function nextLabel(address: string): Sentence {
+  return sentence`Next: ${free(address)}`
 }
 
 export function summaryTitle(connected: number, total: number): string {
@@ -141,9 +199,11 @@ export function summaryLine(failed: number, todo: number): string {
   return parts.join(' ')
 }
 
-export function runLine(mode: 'all' | 'one', now: string, after: string | null): string {
-  if (mode === 'one') return `Signing in to ${now}. Nothing else starts after it.`
-  return after === null ? `Signing in one after another. Now: ${now}.` : `Signing in one after another. Now: ${now}. Next: ${after}. After each sign-in the next one starts by itself.`
+export function runLine(mode: 'all' | 'one', now: string, after: string | null): Sentence {
+  if (mode === 'one') return sentence`Signing in to ${free(now)}. Nothing else starts after it.`
+  return after === null
+    ? sentence`Signing in one after another. Now: ${free(now)}.`
+    : sentence`Signing in one after another. Now: ${free(now)}. Next: ${free(after)}. After each sign-in the next one starts by itself.`
 }
 
 /** The app's own name, cut at 60 characters: the user reads it as text, whatever the app called itself. */
@@ -153,8 +213,8 @@ export function appName(app: string): string {
 }
 
 /** `withToken`: made with a personal access token rather than by an app. */
-export function assistantNotice(app: string, withToken = false): string {
-  return `This list was made ${withToken ? 'with' : 'by'} ${appName(app)}. Check the addresses before you sign in.`
+export function assistantNotice(app: string, withToken = false): Sentence {
+  return sentence`This list was made ${withToken ? 'with' : 'by'} ${free(appName(app))}. Check the addresses before you sign in.`
 }
 
 /** The tab the provider sent back, while it finishes the sign-in and hands it to the page that waits. */
@@ -259,30 +319,33 @@ export function waitingHint(provider: OAuthProviderId): string {
 export const CANCELLED_HINT = 'You closed the page or did not give access. Nothing was connected.'
 export const ALREADY_HINT = 'This account is already in Tresso.'
 
-export function approveHint(address: string, approvalUrl: string | null): string {
-  const first = `The IT team of ${domainOf(address)} has to approve Tresso first.`
-  return approvalUrl === null ? first : `${first} Send them ${approvalUrl}`
+export function approveHint(address: string, approvalUrl: string | null): Sentence {
+  const domain = free(domainOf(address))
+  return approvalUrl === null
+    ? sentence`The IT team of ${domain} has to approve Tresso first.`
+    : sentence`The IT team of ${domain} has to approve Tresso first. Send them ${free(approvalUrl)}`
 }
 
-export function refusedHint(address: string): string {
-  return `${domainOf(address)} did not accept this password. Check that all of it was filled in.`
+export function refusedHint(address: string): Sentence {
+  return sentence`${free(domainOf(address))} did not accept this password. Check that all of it was filled in.`
 }
 
-export function unreachableHint(server: { host: string; port: number }): string {
-  return `${server.host} did not answer on port ${server.port}.`
+export function unreachableHint(server: { host: string; port: number }): Sentence {
+  return sentence`${free(server.host)} did not answer on port ${server.port}.`
 }
 
 /** How a server check failed: as the single connect flow's server form says it. */
 export type CheckProblem = 'unreachable' | 'certificate' | 'blocked' | 'failed'
 
-export function checkHint(problem: CheckProblem, server: { host: string; port: number }): string {
+export function checkHint(problem: CheckProblem, server: { host: string; port: number }): Sentence {
+  const host = free(server.host)
   switch (problem) {
     case 'certificate':
-      return `The security certificate of ${server.host} could not be verified.`
+      return sentence`The security certificate of ${host} could not be verified.`
     case 'blocked':
-      return `Tresso does not connect to ${server.host}: it is a private address.`
+      return sentence`Tresso does not connect to ${host}: it is a private address.`
     case 'failed':
-      return `${server.host} did not answer like a mail server.`
+      return sentence`${host} did not answer like a mail server.`
     default:
       return unreachableHint(server)
   }
@@ -295,35 +358,37 @@ export function failedHint(failure: ImportFailure | null, provider: OAuthProvide
 
 // ---- The run stopped ---------------------------------------------------------------------------------------------------
 
-export function stoppedTitle(address: string): string {
-  return `Stopped at ${address}`
+export function stoppedTitle(address: string): Sentence {
+  return sentence`Stopped at ${free(address)}`
 }
 
 /** The first sentence of the stop notice: why the row did not connect, in the row's own words. */
-export function stoppedReason(input: { state: RowState; address: string; provider: OAuthProviderId | null; failure: ImportFailure | null; check: { problem: CheckProblem; host: string } | null; error: string | null }): string {
-  if (input.error !== null && input.error !== '') return input.error
+export function stoppedReason(input: { state: RowState; address: string; provider: OAuthProviderId | null; failure: ImportFailure | null; check: { problem: CheckProblem; host: string } | null; error: string | null }): Sentence {
+  if (input.error !== null && input.error !== '') return words(input.error)
   switch (input.state) {
     case 'cancelled':
-      return 'Sign-in was cancelled. Nothing was connected for this address.'
-    case 'approve':
-      return `The IT team of ${domainOf(input.address)} has to approve Tresso first. Other addresses of ${domainOf(input.address)} will stop here too.`
+      return words('Sign-in was cancelled. Nothing was connected for this address.')
+    case 'approve': {
+      const domain = free(domainOf(input.address))
+      return sentence`The IT team of ${domain} has to approve Tresso first. Other addresses of ${domain} will stop here too.`
+    }
     case 'refused':
-      return `${domainOf(input.address)} did not accept the password for this address.`
+      return sentence`${free(domainOf(input.address))} did not accept the password for this address.`
     case 'unreachable': {
-      const host = input.check?.host ?? domainOf(input.address)
+      const host = free(input.check?.host ?? domainOf(input.address))
       switch (input.check?.problem) {
         case 'certificate':
-          return `The security certificate of ${host} could not be verified. Nothing was connected for this address.`
+          return sentence`The security certificate of ${host} could not be verified. Nothing was connected for this address.`
         case 'blocked':
-          return `Tresso does not connect to ${host}: it is a private address. Nothing was connected for this address.`
+          return sentence`Tresso does not connect to ${host}: it is a private address. Nothing was connected for this address.`
         case 'failed':
-          return `${host} did not answer like a mail server. Nothing was connected for this address.`
+          return sentence`${host} did not answer like a mail server. Nothing was connected for this address.`
         default:
-          return `${host} did not answer. Nothing was connected for this address.`
+          return sentence`${host} did not answer. Nothing was connected for this address.`
       }
     }
     default:
-      return input.provider === null ? NOTHING_CONNECTED : failedHint(input.failure, input.provider)
+      return words(input.provider === null ? NOTHING_CONNECTED : failedHint(input.failure, input.provider))
   }
 }
 

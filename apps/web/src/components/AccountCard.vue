@@ -16,7 +16,8 @@ import ServerAccountForm from '@/components/ServerAccountForm.vue'
  * One mail account in Settings, Accounts, as one calm row (the SettingsAccounts board): its mark, name and address,
  * when it last synced (or a Paused pill), and a More menu with the rare actions. Under it at most one attention line,
  * only when the user has to act (see accountAttention). Rename edits the name in place; Server settings opens the
- * server form of a mail-server account under the row; Remove account asks first.
+ * server form of a mail-server account under the row; Remove account asks first. Close, Rename and Remove account ask
+ * before they close Server settings that hold unsaved changes (the form's discard question).
  */
 const props = withDefaults(
   defineProps<{
@@ -43,6 +44,7 @@ const id = useId()
 const row = ref<InstanceType<typeof ListRow> | null>(null)
 const nameInput = ref<HTMLInputElement | null>(null)
 const signIn = ref<InstanceType<typeof ProviderAccountForm> | null>(null)
+const serverForm = ref<InstanceType<typeof ServerAccountForm> | null>(null)
 
 /** Gmail and Microsoft 365 accounts sign in with their provider; the others have a password and servers. */
 const provider = computed(() => signInProvider(props.account))
@@ -88,6 +90,22 @@ onBeforeUnmount(() => {
 /** The focus or a click went into the open Server settings: the user is at them now. */
 function serverSettingsUsed(): void {
   emit('serverSettings', true)
+}
+
+/** Counts the actions that waited on the Server settings' question: only the one asked for last goes ahead. */
+let lastAsked = 0
+
+/**
+ * Runs an action that closes the Server settings once what was typed there may go: at once when nothing was, else on
+ * "Discard changes" in the form's question (or once a save on its way has saved it). On "Keep editing" it does not
+ * run, and `kept` does. An action asked for while another waits takes its place.
+ */
+async function whenChangesMayGo(go: () => void, kept?: () => void): Promise<void> {
+  const asked = ++lastAsked
+  const mayGo = (await serverForm.value?.confirmLeave()) ?? true
+  if (asked !== lastAsked) return
+  if (mayGo) go()
+  else kept?.()
 }
 
 const renaming = ref(false)
@@ -152,8 +170,10 @@ function choose(item: string): void {
   message.value = null
   error.value = null
   switch (item) {
+    // Rename and Remove account close the Server settings: they ask first when something typed there would go. On
+    // "Keep editing" the focus goes back to the More button the choice came from.
     case 'rename':
-      void startRename()
+      void whenChangesMayGo(() => void startRename(), () => void focusMore())
       break
     case 'sign-in':
       void signInAgain()
@@ -166,7 +186,7 @@ function choose(item: string): void {
       void togglePause().then(focusMore)
       break
     case 'remove':
-      void askRemoval()
+      void whenChangesMayGo(() => void askRemoval(), () => void focusMore())
       break
   }
 }
@@ -234,9 +254,12 @@ async function openServerSettings(): Promise<void> {
   rowElement()?.querySelector<HTMLInputElement>('.server input')?.focus()
 }
 
+/** Close asks first when something typed in the settings would go; on "Keep editing" the focus is back on Close. */
 function closeServerSettings(): void {
-  serverSettingsOpen.value = false
-  void focusMore()
+  void whenChangesMayGo(() => {
+    serverSettingsOpen.value = false
+    void focusMore()
+  })
 }
 
 async function askRemoval(): Promise<void> {
@@ -335,7 +358,7 @@ function remove(): Promise<void> {
         <button type="button" class="button button-quiet row-button" @click="closeServerSettings">Close</button>
       </div>
       <p v-if="!oneClickUnsubscribeAvailable(account)" class="note">{{ NO_UNSUBSCRIBE_ON_IMAP }}</p>
-      <ServerAccountForm :account="account" :servers="servers" :primary="primarySave" />
+      <ServerAccountForm ref="serverForm" :account="account" :servers="servers" :primary="primarySave" />
     </section>
 
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>

@@ -1,19 +1,25 @@
 <script setup lang="ts">
 import FieldLabel from '@/forms/FieldLabel.vue'
 import { provideRequiredFields } from '@/forms/required'
-import { computed, nextTick, ref, useId, watch, type WritableComputedRef } from 'vue'
+import { computed, nextTick, ref, shallowRef, useId, watch, type WritableComputedRef } from 'vue'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import { foundCalendarUrl, type MailAccount, type MailAccountUpdate, type ServerSettings } from '@tresso/core'
 import { ApiError, serverSaid } from '@/api/errors'
 import { accountSchema, serverErrors, type AccountValues } from '@/forms/accounts'
 import { useAccountsStore } from '@/stores/accounts'
+import DiscardQuestion from '@/components/DiscardQuestion.vue'
 import ServerFields from '@/components/ServerFields.vue'
+import { useDiscardGuard } from '@/components/useDiscardGuard'
 
 /**
  * The name, password and servers of an IMAP account, and the address of its calendars. Each message is tied to its
  * field and is no alert of its own: after a save that failed, the first field to fix takes focus, so it is read there.
  * A failure no field can show is the red line, the form's one alert.
+ *
+ * What is typed is never thrown away silently. A newer copy of the account (the page reads the accounts again after a
+ * sync, for instance) moves only what is saved under the form; leaving the page asks first, and the row asks through
+ * `confirmLeave` before it closes the form (Close, Rename, Remove account).
  */
 const props = withDefaults(
   defineProps<{
@@ -38,20 +44,35 @@ const form = ref<HTMLFormElement | null>(null)
 const redLine = ref<HTMLElement | null>(null)
 const id = useId()
 
-function initialValues(): AccountValues {
+/**
+ * What is saved in an account, as the form's values: the password is never read back, so it is empty. The servers are
+ * the account's own; the page's `servers` stand in only where the account has none.
+ */
+function savedValues(account: MailAccount): AccountValues {
   return {
-    displayName: props.account.displayName,
-    username: props.servers.username,
+    displayName: account.displayName,
+    username: account.username ?? props.servers.username,
     password: '',
-    imap: { ...props.servers.imap },
-    smtp: { ...props.servers.smtp },
-    calendarUrl: props.account.calendarUrl ?? '',
+    imap: { ...(account.imap ?? props.servers.imap) },
+    smtp: { ...(account.smtp ?? props.servers.smtp) },
+    calendarUrl: account.calendarUrl ?? '',
   }
 }
 
-const { defineField, handleSubmit, errors, resetForm, setErrors } = useForm<AccountValues>({
+/** What is saved, as this form last took it in: the account the page handed in, or the answer to a save of its own. */
+const saved = shallowRef<AccountValues>(savedValues(props.account))
+
+const {
+  defineField,
+  handleSubmit,
+  errors,
+  resetForm,
+  setErrors,
+  setFieldValue,
+  values: formValues,
+} = useForm<AccountValues>({
   validationSchema: toTypedSchema(accountSchema),
-  initialValues: initialValues(),
+  initialValues: savedValues(props.account),
 })
 const [displayName] = defineField('displayName')
 const [username] = defineField('username')
@@ -97,34 +118,111 @@ const calendarState = computed<{ text: string; found: string | null } | null>(()
   }
 })
 
-function reset(): void {
-  resetForm({ values: initialValues() })
+/**
+ * The fields that what is saved fills, each read as a save sends it: the schema trims the spaces around names, servers
+ * and the address. The password is not one of them: it is never read back.
+ */
+const SAVED_FIELDS = {
+  displayName: (values: AccountValues) => values.displayName.trim(),
+  username: (values: AccountValues) => values.username.trim(),
+  'imap.host': (values: AccountValues) => values.imap.host.trim(),
+  'imap.port': (values: AccountValues) => values.imap.port,
+  'imap.security': (values: AccountValues) => values.imap.security,
+  'smtp.host': (values: AccountValues) => values.smtp.host.trim(),
+  'smtp.port': (values: AccountValues) => values.smtp.port,
+  'smtp.security': (values: AccountValues) => values.smtp.security,
+  calendarUrl: (values: AccountValues) => values.calendarUrl.trim(),
+} as const
+const SAVED_PATHS = Object.keys(SAVED_FIELDS) as (keyof typeof SAVED_FIELDS)[]
+
+/** Whether the form holds changes that are not saved: a field that differs from what is saved, or a new password. */
+const dirty = computed(() => formValues.password !== '' || SAVED_PATHS.some((path) => SAVED_FIELDS[path](formValues) !== SAVED_FIELDS[path](saved.value)))
+
+/** What is saved changed under a field the user had changed; their change is kept. */
+const changedElsewhere = ref(false)
+const CHANGED_ELSEWHERE = 'These settings were changed elsewhere while you were editing them. Your changes are kept; saving them replaces the other changes.'
+
+/**
+ * Takes in what is saved now (`next`) without throwing away what was typed: a field the user did not change follows
+ * it, a field they changed keeps their words. After a save of this form (`sent`: the values it sent), a field that
+ * still holds what was sent takes what was saved, and the password empties; what was typed while the save ran stays.
+ * When what is saved changed under a field the user had changed, the form says that their change is kept.
+ */
+function takeIn(next: AccountValues, sent: AccountValues | null): void {
+  const before = saved.value
+  let elsewhere = false
+  for (const path of SAVED_PATHS) {
+    const read = SAVED_FIELDS[path]
+    const mine = read(formValues)
+    const unchanged = sent === null ? mine === read(before) : mine === read(sent)
+    if (unchanged) {
+      if (mine !== read(next)) setFieldValue(path, read(next), false)
+    } else if (sent === null && read(before) !== read(next) && mine !== read(next)) {
+      elsewhere = true
+    }
+  }
+  if (sent !== null && formValues.password === sent.password) setFieldValue('password', '', false)
+  saved.value = next
+  if (sent !== null) changedElsewhere.value = false
+  else if (elsewhere) changedElsewhere.value = true
 }
-watch(() => props.account, reset)
+
+// A newer copy of the account (the page reads the accounts again after a sync, a pause, a change on another device):
+// what is saved moves under the form, and what was typed stays. While a save of this form runs, its outcome takes it in.
+watch(
+  () => props.account,
+  (account) => {
+    if (!saving.value) takeIn(savedValues(account), null)
+  },
+)
+
+// Nothing left to save (the user typed it back, or saved it): the note about other changes has done its work.
+watch(dirty, (now) => {
+  if (!now) changedElsewhere.value = false
+})
+
+/** Puts every field back to what is saved now, without any message under it. */
+function reset(): void {
+  const now = saved.value
+  resetForm({ values: { ...now, imap: { ...now.imap }, smtp: { ...now.smtp } } })
+  changedElsewhere.value = false
+}
 
 /**
  * A press on Undo changes. It is never `disabled` either: a click on Save changes does not move the focus in Safari and
  * the macOS app, so an Undo changes that had the focus would drop it to the page as the save starts. While a save runs
- * it is aria-disabled and a press does nothing; the account the page hands in once the save worked still resets the
- * form (the watch above), and after a save that failed what was typed stays until Undo changes is pressed again.
+ * it is aria-disabled and a press does nothing; after a save that failed what was typed stays until it is pressed.
  */
 function undo(): void {
   if (saving.value) return
   reset()
 }
 
+function sameServer(a: ServerSettings, b: ServerSettings): boolean {
+  return a.host === b.host && a.port === b.port && a.security === b.security
+}
+
+/** What a save sends: each value that differs from what is saved, and a new password. */
 function changes(values: AccountValues): MailAccountUpdate {
+  const now = saved.value
   const changed: MailAccountUpdate = {}
-  if (values.displayName !== props.account.displayName) changed.displayName = values.displayName
-  if (values.username !== props.servers.username) changed.username = values.username
+  if (values.displayName !== now.displayName) changed.displayName = values.displayName
+  if (values.username !== now.username) changed.username = values.username
   if (values.password !== '') changed.password = values.password
-  if (JSON.stringify(values.imap) !== JSON.stringify(props.servers.imap)) changed.imap = values.imap
-  if (JSON.stringify(values.smtp) !== JSON.stringify(props.servers.smtp)) changed.smtp = values.smtp
+  if (!sameServer(values.imap, now.imap)) changed.imap = values.imap
+  if (!sameServer(values.smtp, now.smtp)) changed.smtp = values.smtp
   // An empty address lets Tresso look for the calendar server again.
-  if (values.calendarUrl !== (props.account.calendarUrl ?? '')) changed.calendarUrl = values.calendarUrl
+  if (values.calendarUrl !== now.calendarUrl) changed.calendarUrl = values.calendarUrl
 
   return changed
 }
+
+/**
+ * Leaving the page asks before the changes go, as on the other settings pages; the row asks with `confirmLeave` before
+ * it closes the form. While a save runs, both wait for it.
+ */
+const { asking, question, confirmLeave, discard, keep } = useDiscardGuard({ dirty, saving, name: () => props.account.emailAddress })
+defineExpose({ confirmLeave })
 
 /** The fields of this form by the path the API names them with: what the API refuses on one of them shows under it. */
 const FIELD_PATHS: ReadonlySet<string> = new Set(['displayName', 'username', 'password', 'imap.host', 'imap.port', 'imap.security', 'smtp.host', 'smtp.port', 'smtp.security', 'calendarUrl'])
@@ -170,9 +268,12 @@ async function send(values: AccountValues): Promise<void> {
   }
   saving.value = true
   try {
-    await accounts.update(props.account.id, changed)
+    const account = await accounts.update(props.account.id, changed)
+    takeIn(savedValues(account), values)
     message.value = changed.password ? 'Saved. Tresso connects again with the new password.' : 'Saved.'
   } catch (e) {
+    // What is saved may have moved while the save ran: it moves under the form now, and what was typed stays.
+    takeIn(savedValues(props.account), null)
     await showFailure(e)
   } finally {
     saving.value = false
@@ -196,6 +297,7 @@ function submit(): void {
 
 <template>
   <form ref="form" class="form" novalidate @submit.prevent="submit">
+    <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
     <div class="pair">
       <div class="field">
         <FieldLabel name="displayName" tag="label" :for="`${id}-display-name`">Display name</FieldLabel>
@@ -265,6 +367,7 @@ function submit(): void {
     </div>
 
     <p v-if="error" ref="redLine" class="form-error" role="alert" tabindex="-1">{{ error }}</p>
+    <p v-if="changedElsewhere" class="elsewhere" role="status">{{ CHANGED_ELSEWHERE }}</p>
     <p v-if="message" class="done" role="status">{{ message }}</p>
 
     <div class="actions">
@@ -356,5 +459,13 @@ small.error {
   margin: 0;
   color: var(--know);
   font-weight: 500;
+}
+/* What is saved changed under the user's edits: content text, said once, next to the actions it is about. */
+.elsewhere {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+  color: var(--ink);
 }
 </style>
