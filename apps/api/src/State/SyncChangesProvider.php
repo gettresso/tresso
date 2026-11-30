@@ -683,7 +683,8 @@ final readonly class SyncChangesProvider implements ProviderInterface
     }
 
     /**
-     * Delivered notifications of the last week; planned ones are no business of clients until they are delivered.
+     * Delivered notifications of the last week; planned ones are no business of clients until they are delivered. Each
+     * names the channels it went to, so the desktop app shows the ones sent to the desktop.
      *
      * @param array{user: string, since: int, until: int} $range
      *
@@ -694,7 +695,7 @@ final readonly class SyncChangesProvider implements ProviderInterface
         $rows = $this->connection->fetchAllAssociative(
             // Delivered ones, and snoozed ones (a later round not delivered yet), so every device hides a snoozed
             // notification until it comes again.
-            'SELECT n.id, n.kind, n.event_id, n.occurrence_key, n.title, n.body, n.occurrence_starts_at, n.delivered_at, n.dismissed_at, n.silent, n.round, n.snoozed, n.fire_at
+            'SELECT n.id, n.kind, n.event_id, n.occurrence_key, n.title, n.body, n.occurrence_starts_at, n.delivered_at, n.dismissed_at, n.silent, n.round, n.snoozed, n.fire_at, n.channels
              FROM scheduled_notification n
              WHERE n.user_id = :user AND n.change_seq > :since AND n.change_seq <= :until
                AND (n.delivered_at > :recent OR (n.delivered_at IS NULL AND n.round > 0 AND n.fire_at > :recent))
@@ -716,6 +717,8 @@ final readonly class SyncChangesProvider implements ProviderInterface
             'round' => self::int($r['round']),
             // Not delivered in this round: snoozed until a time, or waiting for the occurrence's new time.
             'snoozedUntil' => null === $r['delivered_at'] && (bool) $r['snoozed'] ? self::date($r['fire_at']) : null,
+            // The reminder's own channels, or the user's for its kind, as the delivery used them.
+            'channels' => self::json($r['channels'], '[]'),
         ], $rows);
     }
 
