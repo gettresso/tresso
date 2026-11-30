@@ -194,7 +194,16 @@ describe('SettingsBriefView', () => {
     await phone.trigger('click')
     expect(phone.attributes('aria-checked')).toBe('false')
     expect(view.get('#brief-time').attributes('disabled')).toBeDefined()
-    expect(view.get('section').classes()).toContain('dim')
+    expect(view.get('#brief-time').element.closest('.dim')).not.toBeNull()
+    // The channel rows are not dimmed as a whole: only the locked switches are, by themselves (0.4), so the rows' text
+    // stays at full strength. No ancestor of a switch carries a dim or an opacity of its own.
+    expect(view.get('section').classes()).not.toContain('dim')
+    for (const channel of ['phone', 'desktop', 'email']) {
+      for (let parent = view.get(`#brief-channel-${channel}`).element.parentElement; parent !== null; parent = parent.parentElement) {
+        expect(parent.classList.contains('dim')).toBe(false)
+        expect(parent.style.opacity).toBe('')
+      }
+    }
     expect(view.get('#brief-channels-locked').text()).toBe('Off while the daily brief is off.')
     expect(view.get('#brief-channels-locked').classes()).toContain('visually-hidden')
     for (const channel of ['phone', 'desktop', 'email']) {
