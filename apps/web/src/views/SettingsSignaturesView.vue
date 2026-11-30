@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { SignatureUpdate, SyncedSignature } from '@tresso/core'
@@ -91,6 +92,14 @@ function describedWhileSaving(...ids: (string | null | undefined)[]): string | u
   return all.length > 0 ? all.join(' ') : undefined
 }
 
+/** Saves that succeeded on this page: a switch that waited for one keeps its result announced. */
+let savesDone = 0
+/** While a delete runs: its outcome, which leaving the page waits for (true once it deleted). */
+let deleteOutcome: Promise<boolean> | null = null
+// Registered before the guard: a leave during a delete waits for it, goes once the signature is deleted, and is dropped
+// when the delete failed, so the failure is shown on the page.
+onBeforeRouteLeave(() => deleteOutcome ?? true)
+
 // Picking another signature, New signature and leaving the page inside the app ask first while the draft has changes.
 // While a save is on its way they wait for it: they go ahead once the draft is saved, and ask if the save failed.
 const {
@@ -165,20 +174,22 @@ async function pick(id: string): Promise<void> {
     heldPick = id
     return
   }
-  const afterSave = saving.value
+  const saves = savesDone
   if (!(await confirmLeave())) {
     return
   }
-  select(id, afterSave)
+  // A save that ended while the switch waited (during it, or pressed instead of answering the question) stays said.
+  select(id, savesDone > saves)
   await focusSelectedOption()
 }
 
 /** New signature is aria-disabled while a save or a delete runs: a press then does nothing. */
 async function startNew(): Promise<void> {
+  const saves = savesDone
   if (busy.value || !(await confirmLeave())) {
     return
   }
-  select(NEW)
+  select(NEW, savesDone > saves)
   await focusName()
 }
 
@@ -308,6 +319,7 @@ const save = handleSubmit((current) => {
     return run(async () => {
       const created = await store.create({ name: current.name, html: current.html, defaultFor: current.defaultFor })
       selectedId.value = created.id
+      savesDone += 1
       reset()
     }, SAVED)
   }
@@ -321,6 +333,7 @@ const save = handleSubmit((current) => {
 
   return run(async () => {
     await store.update(id, changed)
+    savesDone += 1
     reset()
   }, SAVED)
 })
@@ -376,6 +389,10 @@ async function remove(): Promise<void> {
   }
 
   let picked = false
+  let decide!: (deleted: boolean) => void
+  deleteOutcome = new Promise<boolean>((resolve) => {
+    decide = resolve
+  })
   const done = await run(
     async () => {
       await store.remove(id)
@@ -387,8 +404,10 @@ async function remove(): Promise<void> {
     'Signature deleted.',
     true,
   )
-  // A pick made during a delete that failed is dropped: the signature stays open with its question.
+  // A pick or a leave made during a delete that failed is dropped: the signature stays open with its question.
   heldPick = null
+  deleteOutcome = null
+  decide(done)
   // The question closed with the signature: the focus goes to the picked signature, else the next one's More button,
   // or to New signature.
   if (done) {

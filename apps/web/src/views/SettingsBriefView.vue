@@ -254,7 +254,8 @@ function save(): void {
             />
           </template>
         </ListRow>
-        <ListRow wrap :class="{ dim: !enabled }">
+        <!-- While the brief is off only the time field dims; the row's label and line stay at full strength. -->
+        <ListRow wrap>
           <template #title><label for="brief-time">Time</label></template>
           <template #line>
             <span v-if="timeError" id="brief-time-note" class="field-error">{{ timeError }}</span>
@@ -395,10 +396,6 @@ h2 {
   font-weight: 600;
   color: var(--ink-2);
 }
-/* While the brief is off, its time is drawn dimmed and does nothing. (The channels' locked switches dim themselves.) */
-.dim {
-  opacity: 0.5;
-}
 .tile {
   display: flex;
   align-items: center;
@@ -423,10 +420,11 @@ h2 {
   border-color: var(--danger);
 }
 /*
- * Read only while a save runs: dimmed as the page's other controls that wait (Save). Not while the brief is off: then
- * its row is dimmed already, and both would multiply.
+ * Unavailable while the brief is off (disabled) or read only while a save runs: the field alone dims, as every
+ * unavailable control (Save, the locked switches). One rule, so the two never multiply.
  */
-.time[readonly]:not(:disabled) {
+.time:disabled,
+.time[readonly] {
   opacity: 0.4;
   cursor: default;
 }
