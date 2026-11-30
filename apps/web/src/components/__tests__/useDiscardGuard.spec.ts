@@ -3,7 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import DiscardQuestion from '../DiscardQuestion.vue'
-import { reloadWithoutAsking, useDiscardGuard, type DiscardGuard } from '../useDiscardGuard'
+import { hasUnsavedChanges, reloadWithoutAsking, useDiscardGuard, type DiscardGuard } from '../useDiscardGuard'
 
 const platform = vi.hoisted(() => ({ desktop: false }))
 vi.mock('@/platform/desktop', () => ({
@@ -504,6 +504,61 @@ describe('useDiscardGuard', () => {
       dirty.value = true
       await nextTick()
       expect(unload().defaultPrevented).toBe(false)
+    })
+  })
+
+  describe('what the desktop app asks before it quits or restarts', () => {
+    it('says whether the page holds changes or saves them, at the moment it is asked', () => {
+      expect(hasUnsavedChanges()).toBe(false)
+      dirty.value = true
+      expect(hasUnsavedChanges()).toBe(true)
+      dirty.value = false
+      saving.value = true
+      expect(hasUnsavedChanges()).toBe(true)
+      saving.value = false
+      expect(hasUnsavedChanges()).toBe(false)
+    })
+
+    it('says so in the desktop app, which has no unload question', async () => {
+      platform.desktop = true
+      wrapper!.unmount()
+      wrapper = mount({ render: () => h(RouterView) }, { global: { plugins: [router] }, attachTo: document.body })
+      await flushPromises()
+      dirty.value = true
+      expect(hasUnsavedChanges()).toBe(true)
+    })
+
+    it('counts every form with a guard, and none once its page is gone', async () => {
+      const first = ref(false)
+      const second = ref(true)
+      router.addRoute({
+        path: '/settings/two',
+        component: defineComponent({
+          setup() {
+            useDiscardGuard({ dirty: first })
+            useDiscardGuard({ dirty: second, saving: ref(false) })
+            return () => h('p', 'Two forms')
+          },
+        }),
+      })
+      await router.push('/settings/two')
+      await flushPromises()
+      expect(hasUnsavedChanges()).toBe(true)
+      second.value = false
+      expect(hasUnsavedChanges()).toBe(false)
+      first.value = true
+      expect(hasUnsavedChanges()).toBe(true)
+
+      wrapper!.unmount()
+      wrapper = null
+      expect(hasUnsavedChanges()).toBe(false)
+    })
+
+    it('says nothing is unsaved once the page that held changes went away', () => {
+      dirty.value = true
+      wrapper!.unmount()
+      wrapper = null
+      expect(hasUnsavedChanges()).toBe(false)
     })
   })
 })

@@ -49,6 +49,16 @@ export function answerRelaunch(proceed: boolean): Promise<boolean> {
   return invoke<boolean>('update_relaunch', { proceed })
 }
 
+/**
+ * Asks the user in the system's own question, on the app's window, before a restart for an update or a reload while a
+ * settings page holds unsaved changes: "You have unsaved changes in Settings." with "Restart anyway" or "Reload anyway"
+ * and "Cancel" (apps/desktop/src-tauri/src/quit.rs). Resolves true to go ahead; false for "Cancel", for a question that
+ * went away unanswered, and while another such question is open.
+ */
+export function askBeforeLeaving(leave: 'restart' | 'reload'): Promise<boolean> {
+  return invoke<boolean>('ask_before_leaving', { leave })
+}
+
 /** A newer signed release, or null when this is the latest (Windows and Linux). */
 export function findUpdate(): Promise<Update | null> {
   return check()

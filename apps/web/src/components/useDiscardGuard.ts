@@ -46,6 +46,20 @@ export interface DiscardGuard {
 /** The browser's unload question of every page that holds changes now, so a forced leave can switch them all off. */
 const unloadQuestions = new Set<(event: BeforeUnloadEvent) => void>()
 
+/** For each guard whose page is there: whether its form holds unsaved changes, or a save of them is on its way. */
+const holding = new Set<() => boolean>()
+
+/**
+ * Whether a page with a guard holds changes that are not saved, or is saving them, right now. The desktop app asks
+ * before it quits, restarts for an update or reloads from its menu bar (main.ts, stores/updates.ts).
+ */
+export function hasUnsavedChanges(): boolean {
+  for (const holds of holding) {
+    if (holds()) return true
+  }
+  return false
+}
+
 function switchOffUnloadQuestions(): void {
   for (const question of unloadQuestions) window.removeEventListener('beforeunload', question)
   unloadQuestions.clear()
@@ -100,9 +114,10 @@ export function assignWithoutAsking(url: string): void {
  * Closing the tab or reloading in a browser asks the browser's own question while the form holds changes or a save is
  * on its way, which an unload would cut off (a `beforeunload` handler, present only then, so the back-forward cache
  * keeps working otherwise). A reload or leave the app forces itself goes through `reloadWithoutAsking` or
- * `assignWithoutAsking`. The desktop app gets
- * none: closing its window only hides it, and a web view's unload question is not reliable. Quitting the desktop app,
- * or the restart of an update, still loses unsaved settings.
+ * `assignWithoutAsking`. The desktop app gets none of that: closing its window only hides it, and a web view's unload
+ * question is not reliable. It asks in its own way instead: quitting it (macOS), its restart for an update and Reload
+ * in its menu bar ask `hasUnsavedChanges` and then show the system's question (apps/desktop/src-tauri/src/quit.rs,
+ * stores/updates.ts).
  */
 export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
   const router = useRouter()
@@ -119,6 +134,10 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
     name: toValue(options.name)?.trim() || null,
     title: toValue(options.title)?.trim() || null,
   }))
+
+  /** The form holds changes, or a save of them is on its way: leaving would lose them, or cut the save off. */
+  const holds = (): boolean => Boolean(toValue(options.dirty)) || Boolean(toValue(options.saving))
+  holding.add(holds)
 
   /**
    * Lets the navigations the user discarded for, and the ones a later guard redirects them to, through until they are
@@ -224,13 +243,14 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
     },
   )
 
-  watch(() => Boolean(toValue(options.dirty)) || Boolean(toValue(options.saving)), setUnloadQuestion, { immediate: true })
+  watch(holds, setUnloadQuestion, { immediate: true })
 
   // The page went away while asking (signed out): nothing waits on the question any more.
   onScopeDispose(() => {
     settle(false)
     endPass?.()
     setUnloadQuestion(false)
+    holding.delete(holds)
   })
 
   return { asking, question, confirmLeave, discard: () => settle(true), keep: () => settle(false), withoutAsking }

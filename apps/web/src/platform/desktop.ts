@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrent, onOpenUrl } from '@tauri-apps/plugin-deep-link'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { markHandled, wasHandled } from '@/platform/handledLinks'
@@ -61,6 +62,29 @@ export async function onDeepLinks(handle: (url: string) => void): Promise<void> 
     }
   }
   await onOpenUrl((urls) => urls.forEach(handleAndRemember))
+}
+
+/** Sent by the shell, with the question's id, before the app quits (apps/desktop/src-tauri/src/quit.rs). */
+export const UNSAVED_CHANGES_QUESTION = 'tresso://unsaved-changes-question'
+
+/**
+ * Answers the shell's question before the app quits: whether a page holds changes that are not saved, or is saving
+ * them (`unsaved`, read when the shell asks). With them, the shell asks the user; without, it quits. Until this page
+ * says it listens, and again while a page loads, the shell quits without asking, since nobody would answer.
+ */
+export async function answerUnsavedChangesQuestions(unsaved: () => boolean): Promise<() => void> {
+  const unlisten = await listen<number>(UNSAVED_CHANGES_QUESTION, (event) => {
+    invoke('unsaved_changes_answer', { id: event.payload, unsaved: unsaved() }).catch((error: unknown) =>
+      console.error('Telling the app about unsaved changes before it quits failed', error),
+    )
+  })
+  try {
+    await invoke('unsaved_changes_listening')
+  } catch (error) {
+    unlisten()
+    throw error
+  }
+  return unlisten
 }
 
 /**
