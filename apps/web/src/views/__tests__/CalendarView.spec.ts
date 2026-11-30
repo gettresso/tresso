@@ -166,19 +166,30 @@ describe('Shift J', () => {
 // Where a calendar notification leads: /calendar/events/{id}?occurrence={key}, which the router turns into this query.
 describe('a link to an event', () => {
   const AMS = 'Europe/Amsterdam'
+  const GONE = 'This event is no longer in your calendar, or its calendar is hidden.'
+
+  /** The delta: pages by cursor, an empty one past the last, or nothing while the server is down. */
+  interface Server {
+    pages: ChangePage[]
+    down: boolean
+  }
+
+  /** A page of the delta that brings these events. */
+  function bringing(cursor: number, events: ChangePage['calendarEvents']): ChangePage {
+    return { ...page(cursor), calendars: [calendarRow('work', null, { name: 'Work', isDefault: true })], calendarEvents: events }
+  }
 
   async function screenAt(path: string, events: ChangePage['calendarEvents']) {
     sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
     setActivePinia(createPinia())
-    const changes = page(1)
-    changes.calendars = [calendarRow('work', null, { name: 'Work', isDefault: true })]
-    changes.calendarEvents = events
+    const server: Server = { pages: [bringing(1, events)], down: false }
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const address = new URL(String(input))
-        if (address.pathname === '/api/v1/sync/changes') {
-          return new Response(JSON.stringify(Number(address.searchParams.get('since')) === 0 ? changes : page(Number(address.searchParams.get('since')) + 1)))
+        if (address.pathname === '/api/v1/sync/changes' && !server.down) {
+          const since = Number(address.searchParams.get('since'))
+          return new Response(JSON.stringify(server.pages.find((candidate) => candidate.cursor > since) ?? page(since + 1)))
         }
         return new Response(JSON.stringify({ detail: 'unavailable' }), { status: 503 })
       }),
@@ -190,7 +201,7 @@ describe('a link to an event', () => {
     const wrapper = mount(CalendarView, { global: { plugins: [router] }, attachTo: document.body })
     await useMailStore().start('calendar-link-user')
     await flushPromises()
-    return { wrapper, router }
+    return { wrapper, router, server }
   }
 
   afterEach(async () => {
@@ -201,12 +212,24 @@ describe('a link to an event', () => {
     document.body.innerHTML = ''
   })
 
-  it('opens the event on its day', async () => {
+  it('opens the event on its day, with the focus on its heading so it is announced', async () => {
     const { wrapper, router } = await screenAt('/calendar?event=review', [calendarEvent('review', 'work', { summary: 'Product review' })])
 
     await vi.waitFor(() => expect(wrapper.find('.detail-panel').text()).toContain('Product review'))
     expect(router.currentRoute.value.params.date).toBe('2026-10-20')
     expect(router.currentRoute.value.query).toEqual({})
+    await vi.waitFor(() => expect(document.activeElement).toBe(wrapper.get('.detail-panel #detail-title').element))
+  })
+
+  it('leaves the focus where it was when the user opens an event with a click', async () => {
+    const { wrapper } = await screenAt('/calendar/day/2026-10-20', [calendarEvent('review', 'work', { summary: 'Product review' })])
+    await vi.waitFor(() => wrapper.get('.block'))
+
+    await wrapper.get('.block').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.detail-panel').text()).toContain('Product review')
+    expect(document.activeElement).not.toBe(wrapper.get('.detail-panel #detail-title').element)
   })
 
   it('opens the occurrence of a series it names, on its own day', async () => {
@@ -223,11 +246,45 @@ describe('a link to an event', () => {
     expect(wrapper.find('.detail-panel').text()).toContain('26 October')
   })
 
-  it('says so when the copy synced without the event, and stays where it is', async () => {
+  it('says on screen, once, that the event is gone when a pull after the link did not bring it, and stays where it is', async () => {
     const { wrapper, router } = await screenAt('/calendar/week/2026-10-19?event=gone', [calendarEvent('review', 'work')])
 
-    await vi.waitFor(() => expect(wrapper.findAll('[role="status"]').map((status) => status.text())).toContain('This event is no longer in your calendar, or its calendar is hidden.'))
+    await vi.waitFor(() => expect(wrapper.find('.link-notice').text()).toBe(GONE))
+    expect(wrapper.get('.link-notice').attributes('role')).toBe('status')
+    // Announced by the line on screen alone, not by the view's hidden status line too.
+    expect(wrapper.findAll('[role="status"]').filter((status) => status.text() === GONE)).toHaveLength(1)
     expect(router.currentRoute.value.fullPath).toBe('/calendar/week/2026-10-19')
     expect(wrapper.find('.detail-panel').exists()).toBe(false)
+
+    // Moving on to another week takes the line away.
+    await wrapper.get('button[aria-label="Next"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.link-notice').exists()).toBe(false)
+  })
+
+  it('pulls before it calls an event gone, so a tab whose copy is behind still opens it', async () => {
+    const { wrapper, router, server } = await screenAt('/calendar/week/2026-10-19', [calendarEvent('review', 'work')])
+    // Made on another device after this tab's last pull; no realtime message brought it here.
+    server.pages.push(bringing(2, [calendarEvent('planning', 'work', { summary: 'Planning' })]))
+
+    await router.push('/calendar?event=planning')
+
+    await vi.waitFor(() => expect(wrapper.find('.detail-panel').text()).toContain('Planning'))
+    expect(wrapper.find('.link-notice').exists()).toBe(false)
+  })
+
+  it('says the event opens once Tresso can sync again while the pull for it fails, and opens it when one works', async () => {
+    const { wrapper, router, server } = await screenAt('/calendar/week/2026-10-19', [])
+    server.pages.push(bringing(2, [calendarEvent('planning', 'work', { summary: 'Planning' })]))
+    server.down = true
+
+    await router.push('/calendar?event=planning')
+    await vi.waitFor(() => expect(wrapper.find('.link-notice').text()).toBe('This event opens once Tresso can sync again.'))
+    expect(wrapper.find('.detail-panel').exists()).toBe(false)
+
+    server.down = false
+    await useMailStore().syncNow()
+    await vi.waitFor(() => expect(wrapper.find('.detail-panel').text()).toContain('Planning'))
+    expect(wrapper.find('.link-notice').exists()).toBe(false)
   })
 })

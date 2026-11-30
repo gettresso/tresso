@@ -329,6 +329,11 @@ export const useCalendarStore = defineStore('calendar', () => {
    * The occurrence a link names (where a calendar notification leads: namedOccurrence), from the copy on this device.
    * Null while the copy does not have it (not synced yet, or removed) and when the views do not show it (a hidden
    * calendar, cancelled, declined).
+   *
+   * Known limit, accepted: it looks two days either side of where the named row puts the occurrence, so a link that
+   * names a series whose occurrence a row of its own (an override) moved further away finds nothing, and neither does
+   * a link that names such a row after it was removed (the occurrence went back to its series). Both are taken for
+   * gone; finding them would take reading the whole series from the copy.
    */
   async function named(eventId: string, recurrenceId: string | null): Promise<Occurrence | null> {
     const database = mail.currentStore()
