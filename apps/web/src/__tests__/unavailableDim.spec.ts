@@ -42,9 +42,11 @@ const DIMMED: { file: string; selector: string }[] = [
   { file: 'components/connect/AccountImportPaste.vue', selector: ".primary[aria-disabled='true']" },
   { file: 'components/connect/ConnectWhatsApp.vue', selector: '.place:disabled .ring' },
   { file: 'components/connect/ConnectWhatsApp.vue', selector: ".place[aria-disabled='true'] .ring" },
+  { file: 'components/connect/ConnectWhatsApp.vue', selector: ".button[aria-disabled='true']" },
   { file: 'views/SettingsWhatsAppView.vue', selector: 'select:disabled' },
   { file: 'views/SettingsWhatsAppView.vue', selector: "select[aria-disabled='true']" },
   { file: 'views/SettingsWhatsAppView.vue', selector: ".button[aria-disabled='true']" },
+  { file: 'views/SettingsWhatsAppBrowserView.vue', selector: ".button[aria-disabled='true']" },
   { file: 'components/ConversationList.vue', selector: '.check:disabled' },
   { file: 'components/TodoDetail.vue', selector: 'input:disabled' },
   { file: 'components/chat/ChatBubble.vue', selector: 'button.meta:disabled' },
@@ -55,8 +57,8 @@ const DIMMED: { file: string; selector: string }[] = [
 
 /**
  * Files whose only dims are their unavailable controls' above: no row, card, label or line around a control dims with
- * it, so what explains the control stays readable. The WhatsApp settings in the browser dims nothing of its own: its
- * Notify me is the shared ToggleSwitch, which dims itself, as on the Mac.
+ * it, so what explains the control stays readable. Notify me in the WhatsApp settings is the shared ToggleSwitch, which
+ * dims itself.
  */
 const ONLY_CONTROLS: string[] = [
   'components/connect/AccountImportPaste.vue',
