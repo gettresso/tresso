@@ -1233,6 +1233,59 @@ describe('SettingsWhatsAppView', () => {
       expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
     })
 
+    it('closes a number question the connect dialog left when it closes, so no question shows without its title', async () => {
+      // The dialog's flow ends with the store's cancel, which clears the flow's error: the question's words.
+      const cancel = vi.spyOn(wa, 'cancel').mockImplementation(async () => {
+        wa.error = null
+        wa.riskAccepted = false
+        return true
+      })
+      await router.push('/settings/whatsapp/connect')
+      const wrapper = open()
+      await flushPromises()
+      // A change of the place in the dialog stopped at the number question.
+      wa.error = NUMBER_QUESTION
+      wa.askNumber = 'mode'
+      await flushPromises()
+      expect(wrapper.get('dialog [aria-labelledby="wa-number-title"]').text()).toContain(NUMBER_QUESTION)
+
+      await wrapper.get('dialog button[aria-label="Close"]').trigger('click')
+      await flushPromises()
+      expect(cancel).toHaveBeenCalled()
+      expect(router.currentRoute.value.name).toBe('settings-whatsapp')
+      expect(wrapper.find('dialog').exists()).toBe(false)
+      expect(wa.askNumber).toBeNull()
+      expect(wrapper.find('[aria-labelledby="wa-number-title"]').exists()).toBe(false)
+      expect(wrapper.findAll('[role="alertdialog"]').filter((question) => question.text().trim() === '')).toEqual([])
+    })
+
+    it('closes the question about group chats once Relay from this Mac took over, the focus on the relay row', async () => {
+      const asked = refusedForNumber('take-over')
+      const useThisMac = vi.spyOn(wa, 'useThisMac').mockImplementation(asked.run)
+      wa.config = { ...CONFIG, mode: 'all', includeGroups: false }
+      wa.serverAccount = { ...OTHER_RELAY, includeGroups: true }
+      const wrapper = open()
+      await row(wrapper, 'Relaying Mac').element.get('button').trigger('click')
+      await flushPromises()
+      await press(button(wrapper, 'Use this Mac'))
+      asked.refuse()
+      expect(await atFirstMacrotask()).toBe(wrapper.get('[aria-labelledby="wa-number-title"]').findAll('button')[1]!.element)
+      expect(wrapper.find('[aria-labelledby="wa-takeover-title"]').exists()).toBe(true)
+
+      // Relay from this Mac: the take-over again, which gets through.
+      const relay = held('take-over')
+      useThisMac.mockImplementation(relay.run)
+      await press(button(wrapper, 'Relay from this Mac'))
+      expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('button').element)
+      expect(useThisMac).toHaveBeenLastCalledWith({ number: true, keepGroups: false })
+      wa.serverAccount = { ...ACCOUNT, includeGroups: true }
+      relay.finish(true)
+      expect(await atFirstMacrotask()).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+      await flushPromises()
+      expect(wrapper.find('[aria-labelledby="wa-takeover-title"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(row(wrapper, 'Relaying Mac').element.get('.value').element)
+    })
+
     it('names each Take back in with its chat, and gives the focus to the one before when the last chat is taken back', async () => {
       const task = held('take-back')
       vi.spyOn(wa, 'takeBackIn').mockImplementation(task.run)

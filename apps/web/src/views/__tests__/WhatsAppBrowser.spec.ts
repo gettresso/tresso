@@ -353,6 +353,46 @@ describe('WhatsApp in the browser', () => {
       expect(view.get('[role="alertdialog"] [role="alert"]').text()).toBe('Your Tresso server could not take this change just now. Try again.')
     })
 
+    it('says Loading WhatsApp… while the copy is closed, removes nothing it cannot see, and removes once it is back', async () => {
+      await relayed()
+      const view = await show('/settings/whatsapp', SettingsWhatsAppBrowserView)
+      await vi.waitFor(() => expect(view.find('.remove').exists()).toBe(true))
+      await view.get('.remove > button').trigger('click')
+      await flushPromises()
+
+      // The copy closes (it reopens): no account to show or remove, so the page says it is loading, not the old account.
+      const mail = useMailStore()
+      mail.ready = false
+      await vi.waitFor(() => expect(view.find('.state').exists()).toBe(true))
+      expect(useChatsStore().serverAccount).toBeNull()
+      expect(view.get('.state').text()).toBe('Loading WhatsApp…')
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+
+      // Back: the question as it was, Remove free.
+      mail.ready = true
+      await vi.waitFor(() => expect(view.find('[role="alertdialog"]').exists()).toBe(true))
+      const remove = () => view.get('[role="alertdialog"] .button-danger')
+      expect([remove().text(), remove().attributes('aria-disabled'), remove().attributes('aria-busy')]).toEqual(['Remove', undefined, undefined])
+      expect(view.get('[role="alertdialog"] .button-quiet').attributes('disabled')).toBeUndefined()
+
+      // A press in the moment the copy lets go of the account removes nothing and stays free.
+      useChatsStore().serverAccount = null
+      remove().element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      await flushPromises()
+      expect(server.callsOf('removeAccount')).toEqual([])
+      expect(view.get('.state').text()).toBe('Loading WhatsApp…')
+      mail.chatChanges++
+      await vi.waitFor(() => expect(view.find('[role="alertdialog"]').exists()).toBe(true))
+      expect(remove().text()).toBe('Remove')
+
+      // With the account there, Remove removes it.
+      ;(remove().element as HTMLButtonElement).focus()
+      await remove().trigger('click')
+      await flushPromises()
+      expect(server.callsOf('removeAccount')).toEqual([[ACCOUNT_ID]])
+      await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('settings-accounts'))
+    })
+
     it('removes WhatsApp from the server after a confirmation, then leaves for Accounts', async () => {
       await relayed()
       const view = await show('/settings/whatsapp', SettingsWhatsAppBrowserView)

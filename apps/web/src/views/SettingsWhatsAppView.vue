@@ -362,8 +362,11 @@ async function confirmTakeover(): Promise<void> {
 async function relayAnyway(): Promise<void> {
   const task = wa.askNumber
   if (task === 'take-over') {
-    // As a press of Use this Mac instead: it is busy ("Taking over…") with the focus while this Mac takes over.
-    await pressOn('take-over', () => wa.useThisMac({ number: true, keepGroups: keepGroups.value }))
+    // As a press of Use this Mac instead: it is busy ("Taking over…") with the focus while this Mac takes over. Done, the
+    // question about group chats it may have come from is answered too, and closes.
+    if (await pressOn('take-over', () => wa.useThisMac({ number: true, keepGroups: keepGroups.value }))) {
+      confirmingTakeover.value = false
+    }
   } else if (task === 'mode') {
     if (await pressOn('relay-anyway', () => savePlace('all', { copy: true, number: true, keepGroups: keepGroups.value }))) {
       confirmingMode.value = null
@@ -436,14 +439,26 @@ function takeBackIn(jid: string): Promise<boolean | undefined> {
   return pressOn(`take-back:${jid}`, () => chats.takeBackIn(jid))
 }
 
-async function closeConnect(): Promise<void> {
+/**
+ * The connect dialog leaves: its flow ends (the store's cancel), and with it the words of a question about an unknown
+ * number it left open (the flow's error). That question is closed too: nothing was done again, and no question shows
+ * without its title. A change of the place it stopped can be asked again from Messages.
+ */
+async function leaveConnect(): Promise<void> {
   await wa.cancel()
+  if (wa.askNumber !== null && wa.error === null) {
+    wa.askNumber = null
+  }
+}
+
+async function closeConnect(): Promise<void> {
+  await leaveConnect()
   await router.push({ name: 'settings-whatsapp' })
 }
 
 /** Done after connecting: the chats are what the user came for. */
 async function connectDone(): Promise<void> {
-  await wa.cancel()
+  await leaveConnect()
   await router.push({ name: wa.connected ? 'whatsapp' : 'settings-whatsapp' })
 }
 
