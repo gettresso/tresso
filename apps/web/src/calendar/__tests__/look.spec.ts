@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { SyncedCalendar } from '@tresso/core'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { calendarColor, FILL_TEXT, THEME_COLORS } from '../look'
+import { calendarColor, eventPanelTitle, FILL_TEXT, THEME_COLORS } from '../look'
 
 function calendar(color: string): SyncedCalendar {
   return { color } as SyncedCalendar
@@ -121,5 +121,24 @@ describe('calendarColor', () => {
     expect({ paper: token(light, 'paper'), ink: token(light, 'ink') }).toEqual(THEME_COLORS.light)
     expect({ paper: token(dark, 'paper'), ink: token(dark, 'ink') }).toEqual(THEME_COLORS.dark)
     expect({ light: token(light, 'fill-text-light'), dark: token(light, 'fill-text-dark') }).toEqual(FILL_TEXT)
+  })
+})
+
+describe('eventPanelTitle', () => {
+  /** An event panel as CalendarView renders it, in the state the panel Transition gives it. */
+  function panel(title: string, state: string): string {
+    return `<aside class="detail detail-panel ${state}" role="dialog"><header class="header"><h2 id="detail-title" tabindex="-1">${title}</h2></header></aside>`
+  }
+
+  it('finds the heading of the panel that opens, never that of one still leaving', () => {
+    const root = document.createElement('div')
+    root.innerHTML = panel('Product review', 'panel-leave-active panel-leave-to') + panel('Planning', 'panel-enter-active panel-enter-from')
+    expect(eventPanelTitle(root)?.textContent).toBe('Planning')
+
+    root.innerHTML = panel('Product review', 'panel-leave-active panel-leave-to')
+    expect(eventPanelTitle(root)).toBeNull()
+
+    root.innerHTML = panel('Planning', '')
+    expect(eventPanelTitle(root)?.textContent).toBe('Planning')
   })
 })

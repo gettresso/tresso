@@ -20,6 +20,7 @@ import {
 } from '@tresso/core'
 import { errorMessage } from '@/api/errors'
 import { JOIN_FAILED, openMeeting } from '@/calendar/join'
+import { eventPanelTitle } from '@/calendar/look'
 import AppIcon from '@/components/AppIcon.vue'
 import CalendarAccessNotices from '@/components/CalendarAccessNotices.vue'
 import FrameCapsule from '@/components/FrameCapsule.vue'
@@ -267,8 +268,9 @@ watch([link, () => mail.ready, () => mail.pulledAsOf, () => mail.calendarRevisio
 /** Moves the focus to the heading of the panel a link opened, once the panel shows that occurrence. */
 function focusLinkedTitle(): void {
   if (focusLinked.value === null || selected.value?.key !== focusLinked.value) return
-  // The panel may still be waiting for another one to leave (Transition out-in); its after-enter tries again.
-  const title = document.querySelector<HTMLElement>('.detail-panel #detail-title')
+  // Not a panel still leaving; while one does (the panel Transition, out-in), the panel that opens comes after it, and
+  // its after-enter tries again.
+  const title = eventPanelTitle()
   if (title === null) return
   focusLinked.value = null
   title.focus()
