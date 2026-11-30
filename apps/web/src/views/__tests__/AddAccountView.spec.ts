@@ -546,23 +546,30 @@ describe('connecting a mail account', () => {
       expect(dialog(wrapper).text()).toContain('Use a number from 1 to 65535.')
       expect(dialog(wrapper).text()).toContain('Enter the password for this mail account.')
       expect(requests.some((r) => r.path === '/api/v1/mail-account-checks')).toBe(false)
+      expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/mail-accounts')).toBe(false)
     })
 
     it('checks before creating, and shows a server that did not answer on the form', async () => {
       checkResult = { emailAddress: 'kim@fastmail.com', imap: 'unreachable', smtp: 'not_checked', folders: null, detail: 'No answer after 15 seconds (imap.fastmail.com:993).' }
-      const wrapper = await mountView()
+      const wrapper = await mountView('/settings/accounts/new', { attach: true })
+      // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+      dialog(wrapper).element.setAttribute('open', '')
       await enterAddress(wrapper, 'kim@fastmail.com')
       await dialog(wrapper).get('input[type="password"]').setValue('secret')
       await dialog(wrapper).get('form').trigger('submit')
       await settle()
 
       expect(dialog(wrapper).get('h1').text()).toBe('Set up manually')
-      const banner = dialog(wrapper).get('.banner')
+      const banner = dialog(wrapper).get('.cf-danger-row')
       expect(banner.text()).toContain('We could not reach imap.fastmail.com')
-      expect(banner.text()).toContain('The server did not answer on port 993. Check the server name and the port, or ask your mail provider for the right settings. Outgoing mail was not checked yet.')
-      expect(banner.text()).toContain('No answer after 15 seconds (imap.fastmail.com:993).')
-      expect(dialog(wrapper).findAll('legend .status').map((chip) => chip.text())).toEqual(['No answer', 'Not checked yet'])
+      expect(banner.text()).toContain('The server did not answer on port 993, so check the server name and the port. Outgoing mail was not checked yet.')
+      expect(banner.get('.cf-technical').text()).toBe('No answer after 15 seconds (imap.fastmail.com:993).')
+      expect(dialog(wrapper).findAll('legend .status')).toHaveLength(0)
+      expect(dialog(wrapper).findAll('input.mono').map((input) => input.attributes('aria-invalid'))).toEqual(['true', 'true', undefined, undefined])
+      // The dialog puts focus on the heading of the step it returns to; the step hands it on to the server to fix.
+      expect(document.activeElement).toBe(dialog(wrapper).get('input.mono').element)
       expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/mail-accounts')).toBe(false)
+      wrapper.unmount()
     })
 
     it('shows the checks while it connects, and Cancel goes back to the form', async () => {
