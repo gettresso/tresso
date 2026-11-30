@@ -11,6 +11,11 @@ export class ApiError extends Error {
     readonly retryAfterMs: number | null = null,
     /** The problem's `code` when the body named one (the chat endpoints' `not_the_relay`, say); null otherwise. */
     readonly code: string | null = null,
+    /**
+     * The server's own words for the failure: the body's non-empty `detail`, else its non-empty `title`; null when the
+     * server gave neither, so `message` holds a sentence of our own (or one a caller chose).
+     */
+    readonly serverMessage: string | null = null,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -18,11 +23,13 @@ export class ApiError extends Error {
 
   static async fromResponse(path: string, response: Response): Promise<ApiError> {
     let detail: string | null = null
+    let serverMessage: string | null = null
     let code: string | null = null
     const violations: Record<string, string> = {}
     try {
       const body = (await response.json()) as { detail?: unknown; title?: unknown; violations?: unknown; code?: unknown }
       detail = typeof body.detail === 'string' ? body.detail : typeof body.title === 'string' ? body.title : null
+      serverMessage = nonEmpty(body.detail) ?? nonEmpty(body.title)
       code = typeof body.code === 'string' ? body.code : null
       if (Array.isArray(body.violations)) {
         for (const violation of body.violations as { propertyPath?: unknown; message?: unknown }[]) {
@@ -35,8 +42,17 @@ export class ApiError extends Error {
       // Not JSON: keep the generic message.
     }
 
-    return new ApiError(response.status, detail ?? `Request to ${path} failed (${response.status}).`, violations, retryAfterMs(response.headers.get('Retry-After')), code)
+    return new ApiError(response.status, detail ?? `Request to ${path} failed (${response.status}).`, violations, retryAfterMs(response.headers.get('Retry-After')), code, serverMessage)
   }
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null
+}
+
+/** What the server itself said about a failed request, or null when it said nothing (or the failure never reached it). */
+export function serverSaid(error: unknown): string | null {
+  return error instanceof ApiError ? error.serverMessage : null
 }
 
 export function errorMessage(error: unknown): string {
