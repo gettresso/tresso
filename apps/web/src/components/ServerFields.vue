@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import FieldLabel from '@/forms/FieldLabel.vue'
-import { useId } from 'vue'
+import { computed, useId } from 'vue'
 import { defaultPort, type ConnectionSecurity, type ServerSettings } from '@tresso/core'
 
 const props = defineProps<{
@@ -17,9 +17,30 @@ const props = defineProps<{
   status?: { label: string; tone: 'danger' | 'neutral' } | null
   /** Marks the server and port as the part that failed. */
   failed?: boolean
+  /**
+   * The row as the 520px connect dialog draws it (ConnectFlow board, manual step): server flexible, port 84 and
+   * security 128 in one row, and the messages under the whole row so the narrow columns do not clip them. In a
+   * container narrower than a phone it stacks as the default layout does.
+   */
+  compact?: boolean
 }>()
 const settings = defineModel<ServerSettings>({ required: true })
 const id = useId()
+
+type Field = 'host' | 'port' | 'security'
+const FIELDS: readonly Field[] = ['host', 'port', 'security']
+
+function errorId(field: Field): string {
+  return `${id}-${field}-error`
+}
+
+/** The fields that have a message, in the order of the row. */
+const messages = computed(() =>
+  FIELDS.flatMap((field) => {
+    const text = props.errors?.[field]
+    return text ? [{ field, text }] : []
+  }),
+)
 
 function setSecurity(security: ConnectionSecurity): void {
   const usual = [defaultPort(props.protocol, 'tls'), defaultPort(props.protocol, 'starttls')]
@@ -30,7 +51,7 @@ function setSecurity(security: ConnectionSecurity): void {
 </script>
 
 <template>
-  <fieldset class="server">
+  <fieldset class="server" :class="{ compact }">
     <legend>
       <span>{{ title }} ({{ protocol.toUpperCase() }})</span>
       <span v-if="status" class="status" :class="status.tone">{{ status.label }}</span>
@@ -46,14 +67,15 @@ function setSecurity(security: ConnectionSecurity): void {
           spellcheck="false"
           required
           :aria-invalid="errors?.host || failed ? 'true' : undefined"
-          :aria-describedby="errors?.host ? `${id}-host-error` : undefined"
+          :aria-describedby="errors?.host ? errorId('host') : undefined"
           @input="settings = { ...settings, host: ($event.target as HTMLInputElement).value.trim() }"
         />
-        <small v-if="errors?.host" :id="`${id}-host-error`" class="error" role="alert">{{ errors.host }}</small>
+        <small v-if="errors?.host && !compact" :id="errorId('host')" class="error" role="alert">{{ errors.host }}</small>
       </label>
       <label class="field port">
         <FieldLabel :name="`${protocol}.port`">Port</FieldLabel>
         <input
+          :id="`${id}-port`"
           class="mono"
           :value="settings.port"
           type="number"
@@ -61,19 +83,29 @@ function setSecurity(security: ConnectionSecurity): void {
           max="65535"
           required
           :aria-invalid="errors?.port || failed ? 'true' : undefined"
+          :aria-describedby="errors?.port ? errorId('port') : undefined"
           @input="settings = { ...settings, port: Number(($event.target as HTMLInputElement).value) }"
         />
-        <small v-if="errors?.port" class="error" role="alert">{{ errors.port }}</small>
+        <small v-if="errors?.port && !compact" :id="errorId('port')" class="error" role="alert">{{ errors.port }}</small>
       </label>
       <label class="field security">
         <FieldLabel :name="`${protocol}.security`">Security</FieldLabel>
-        <select :value="settings.security" @change="setSecurity(($event.target as HTMLSelectElement).value as ConnectionSecurity)">
+        <select
+          :id="`${id}-security`"
+          :value="settings.security"
+          :aria-invalid="errors?.security ? 'true' : undefined"
+          :aria-describedby="errors?.security ? errorId('security') : undefined"
+          @change="setSecurity(($event.target as HTMLSelectElement).value as ConnectionSecurity)"
+        >
           <option value="tls">SSL/TLS</option>
           <option value="starttls">STARTTLS</option>
           <option v-if="allowUnencrypted || settings.security === 'none'" value="none">None (not recommended)</option>
         </select>
-        <small v-if="errors?.security" class="error" role="alert">{{ errors.security }}</small>
+        <small v-if="errors?.security && !compact" :id="errorId('security')" class="error" role="alert">{{ errors.security }}</small>
       </label>
+    </div>
+    <div v-if="compact && messages.length > 0" class="messages">
+      <small v-for="message in messages" :id="errorId(message.field)" :key="message.field" class="error" role="alert">{{ message.text }}</small>
     </div>
   </fieldset>
 </template>
@@ -123,6 +155,50 @@ legend {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
   .host {
+    grid-column: 1 / -1;
+  }
+}
+/* A security setting the form refused is marked like an input (main.css marks only inputs). */
+.field select[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+/*
+ * Compact (the connect dialog, ConnectFlow board): the fieldset is the container the row measures, so the row follows
+ * the dialog's width and not the window's. The labels keep wrapping their own inputs.
+ */
+.server.compact {
+  container: server-fields / inline-size;
+}
+.compact legend {
+  padding-bottom: 6px;
+}
+.compact .row {
+  grid-template-columns: minmax(0, 1fr) 84px 128px;
+  gap: 8px;
+}
+.compact .host {
+  grid-column: auto;
+}
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+}
+.messages .error {
+  font-size: 13px;
+  line-height: 19px;
+  font-weight: 500;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+/* Narrower than a phone: stacked as the default layout stacks, the server on a line of its own. */
+@container server-fields (max-width: 420px) {
+  .compact .row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .compact .host {
     grid-column: 1 / -1;
   }
 }
