@@ -703,8 +703,9 @@ describe('connecting a mail account', () => {
       await flushPromises()
 
       expect(dialog(wrapper).get('h1').text()).toBe('Finding your provider')
-      // The heading takes focus and says it; the live region does not repeat it.
-      expect(dialog(wrapper).findAll('[role="status"]').map((region) => region.text())).toEqual([''])
+      // The heading takes focus and says it; the dialog's live region does not repeat it, and the list of checks says
+      // only the line that started running since (the lookup answered at once).
+      expect(dialog(wrapper).findAll('[role="status"]').map((region) => region.text())).toEqual(['Choosing the easiest way to connect', ''])
       await settle()
       await vi.advanceTimersByTimeAsync(400)
       await settle()
