@@ -6,6 +6,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import type { Signature, SyncedMailAccount, SyncedSignature } from '@tresso/core'
 import { useMailStore } from '@/stores/mail'
 import SettingsSignaturesView from '../SettingsSignaturesView.vue'
+import source from '../SettingsSignaturesView.vue?raw'
 
 const UPDATED_AT = '2026-10-19T08:00:00+00:00'
 
@@ -99,6 +100,18 @@ describe('SettingsSignaturesView', () => {
     sessionStorage.clear()
     document.body.innerHTML = ''
   })
+
+  /** Holds the requests from now on; the returned function lets them answer. */
+  function holdRequests(): () => void {
+    let release!: () => void
+    held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return () => {
+      held = null
+      release()
+    }
+  }
 
   /** The page as the app shows it: under a router, so leaving it goes through its guard. */
   async function mountView(): Promise<VueWrapper> {
@@ -717,18 +730,6 @@ describe('SettingsSignaturesView', () => {
     })
 
     describe('while a save is on its way', () => {
-      /** Holds the requests from now on; the returned function lets them answer. */
-      function holdRequests(): () => void {
-        let release!: () => void
-        held = new Promise<void>((resolve) => {
-          release = resolve
-        })
-        return () => {
-          held = null
-          release()
-        }
-      }
-
       /** Saves a changed HTML of Support and holds the save; the synced copy brings the saved HTML once it is done. */
       async function startHeldSave(w: VueWrapper): Promise<() => void> {
         await w.get('textarea').setValue('<p>Support desk</p>')
@@ -814,6 +815,151 @@ describe('SettingsSignaturesView', () => {
         await stayed
         expect(router.currentRoute.value.path).toBe('/settings/signatures')
         expect(textarea(w).value).toBe('<p>Support desk</p>')
+      })
+
+      it('makes Discard changes, New signature and More unavailable without taking them out of the tab order', async () => {
+        const w = await mountView()
+        const release = await startHeldSave(w)
+
+        for (const label of ['Discard changes', 'New signature']) {
+          expect(button(w, label).attributes('aria-disabled')).toBe('true')
+          expect(button(w, label).attributes('disabled')).toBeUndefined()
+        }
+        const more = w.get('button[aria-haspopup="menu"]')
+        expect(more.attributes('disabled')).toBeUndefined()
+        expect(w.get('.more').classes()).toContain('unavailable')
+
+        await button(w, 'New signature').trigger('click')
+        await button(w, 'Discard changes').trigger('click')
+        await more.trigger('click')
+        await settle()
+        expect(document.body.querySelector('[role="menu"]')).toBeNull()
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('SupportDefault for 1 account')
+        expect(textarea(w).value).toBe('<p>Support desk</p>')
+
+        release()
+        await settle()
+        expect(button(w, 'New signature').attributes('aria-disabled')).toBeUndefined()
+        expect(w.get('.more').classes()).not.toContain('unavailable')
+      })
+
+      it('dims those buttons as Save, at 0.4', () => {
+        const css = source.slice(source.indexOf('<style'))
+
+        expect(css).toMatch(/\.header \.button\[aria-disabled='true'\],\s*\.more\.unavailable \{\s*opacity: 0\.4;/)
+        expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
+      })
+
+      it('keeps the focus on New signature when the shortcut saves from it', async () => {
+        const w = await mountView()
+        await w.get('textarea').setValue('<p>Support desk</p>')
+        const release = holdRequests()
+        const fresh = button(w, 'New signature').element as HTMLButtonElement
+        fresh.focus()
+
+        fresh.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }))
+        await settle()
+        expect(requests.filter((r) => r.method === 'PATCH')).toHaveLength(1)
+        expect(document.activeElement).toBe(fresh)
+
+        release()
+        await settle()
+        expect(document.activeElement).toBe(fresh)
+      })
+
+      it('moves the focus to Save signature when Discard changes goes with a save made from it', async () => {
+        const w = await mountView()
+        await w.get('textarea').setValue('<p>Support desk</p>')
+        afterSync = () => {
+          mail.signatures = [signature('sig-support', 'Support', '<p>Support desk</p>'), mail.signatures[1]!]
+        }
+        const release = holdRequests()
+        const discard = button(w, 'Discard changes').element as HTMLButtonElement
+        discard.focus()
+
+        discard.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }))
+        await settle()
+        expect(document.activeElement).toBe(discard)
+
+        release()
+        await settle()
+        expect(w.findAll('button').some((b) => b.text() === 'Discard changes')).toBe(false)
+        expect(document.activeElement).toBe(button(w, 'Save signature').element)
+        expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+      })
+
+      it('opens a signature picked meanwhile once the save is done, still saying it saved', async () => {
+        const w = await mountView()
+        const release = await startHeldSave(w)
+
+        await option(w, 1).trigger('click')
+        await settle()
+        expect(question(w).exists()).toBe(false)
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('SupportDefault for 1 account')
+
+        release()
+        await settle()
+
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('WorkDefault for 1 account')
+        expect(nameInput(w).value).toBe('Work')
+        expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+        expect(mail.signatures[0]!.html).toBe('<p>Support desk</p>')
+        expect(document.activeElement).toBe(w.get('[role="option"][aria-selected="true"]').element)
+      })
+    })
+
+    describe('while a delete is on its way', () => {
+      async function startHeldDelete(w: VueWrapper): Promise<() => void> {
+        await chooseDelete(w)
+        afterSync = () => {
+          mail.signatures = mail.signatures.filter((s) => s.id !== 'sig-support')
+        }
+        const release = holdRequests()
+        await w.get('[role="alertdialog"] button.button-danger').trigger('click')
+        await settle()
+        return release
+      }
+
+      beforeEach(() => {
+        mail.signatures = [...mail.signatures, signature('sig-home', 'Home', '<p>Home</p>')]
+      })
+
+      it('opens the signature picked meanwhile once the delete is done, instead of the next one', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+
+        await option(w, 2).trigger('click')
+        await settle()
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('SupportDefault for 1 account')
+
+        release()
+        await settle()
+
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('HomeNot a default')
+        expect(nameInput(w).value).toBe('Home')
+        expect(status(w)).toBe('Signature deleted.')
+        expect(document.activeElement).toBe(w.get('[role="option"][aria-selected="true"]').element)
+      })
+
+      it('drops the pick when the delete failed, and keeps the signature with its question', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+
+        await option(w, 2).trigger('click')
+        await settle()
+        offline = true
+        release()
+        await settle()
+
+        expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('SupportDefault for 1 account')
+        expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+
+        // A later pick is not taken over by the dropped one.
+        offline = false
+        await option(w, 1).trigger('click')
+        await settle()
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('WorkDefault for 1 account')
       })
     })
   })
