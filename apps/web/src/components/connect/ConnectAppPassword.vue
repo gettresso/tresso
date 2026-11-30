@@ -23,7 +23,7 @@ const props = defineProps<{
   emailError: string | null
   /** A failure of the whole step, in one plain sentence of the dialog's own. */
   formError: string | null
-  /** The server's own words about that failure, when it gave some: shown under the sentence, in small type. */
+  /** The mail server's own words from a failed check, when it gave some: shown under the sentence, in small type. */
   formDetail: string | null
   busy: boolean
 }>()
@@ -38,10 +38,12 @@ const form = ref<HTMLFormElement | null>(null)
 
 // The dialog focuses the heading of every step it shows (one tick after the step changed). When the step comes back
 // from a check with something to fix (a refused password, an address the server did not take), focus moves on to
-// that field, so a screen reader reads its error and typing goes straight there.
+// that field, so a screen reader reads its error and typing goes straight there. With no field to fix (the server was
+// not reached, the request failed) it moves to the failure row, so that is read in full.
 onMounted(async () => {
   await nextTick()
-  form.value?.querySelector<HTMLElement>('input[aria-invalid="true"]')?.focus()
+  const target = form.value?.querySelector<HTMLElement>('input[aria-invalid="true"]') ?? form.value?.querySelector<HTMLElement>('.cf-danger-row')
+  target?.focus()
 })
 </script>
 
@@ -61,7 +63,7 @@ onMounted(async () => {
       Open {{ guide.site }}
       <AppIcon name="external" :size="14" />
     </button>
-    <div v-if="formError" class="cf-danger-row top" role="alert">
+    <div v-if="formError" class="cf-danger-row top" role="alert" tabindex="-1">
       <AppIcon class="row-icon" name="error" :size="16" />
       <span class="row-lines">
         <span>{{ formError }}</span>
