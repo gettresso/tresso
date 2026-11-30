@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { watch } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { SqliteMailStore, type ChangePage, type MailStore } from '@tresso/core'
 import { draft, page } from '@tresso/core/testing'
@@ -102,7 +103,38 @@ function writes(requests: string[]): string[] {
   return requests.filter((request) => /sync\/changes|\/drafts|realtime/.test(request))
 }
 
+/**
+ * Settles as soon as `condition` holds (watched, not polled). A wait that never ends fails after `ms`, under the test's
+ * own time, saying what it waited for (`name`). Only the import of the app counted against the first test's time
+ * before, and that now happens in beforeAll; this limit is a backstop, not a wait.
+ */
+function until(name: string, condition: () => boolean, ms = 4_000): Promise<void> {
+  let stop: (() => void) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return new Promise<void>((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`Waited ${ms} ms for ${name}, and it did not happen.`)), ms)
+    stop = watch(
+      condition,
+      (holds) => {
+        if (holds) resolve()
+      },
+      { immediate: true },
+    )
+  }).finally(() => {
+    clearTimeout(timer)
+    stop?.()
+  })
+}
+
 describe('a start before the server says who is signed in', () => {
+  // The first import of the app and its stores transforms their modules, inside the first test's time: on a busy
+  // machine that alone took the first test past it. It happens once, here, with a time of its own, so each test's time
+  // covers what the test does. The first in-memory database (its engine loads then) is opened here too, so the first
+  // beforeEach does not carry that load either.
+  beforeAll(async () => {
+    await Promise.all([import('../App.vue'), import('@/stores/mail'), import('@/stores/auth'), memorySql()])
+  }, 60_000)
+
   beforeEach(async () => {
     vi.stubGlobal('localStorage', memoryStorage())
     device.copies.clear()
@@ -148,13 +180,13 @@ describe('a start before the server says who is signed in', () => {
     const { useMailStore } = await import('@/stores/mail')
     const mail = useMailStore()
     await app()
-    await vi.waitFor(() => expect(mail.ready).toBe(true))
+    await until('the copy to be shown (mail.ready)', () => mail.ready)
 
     expect(device.opened).toEqual(['anna'])
     expect(writes(server.requests)).toEqual([])
 
     server.answerMe('ben')
-    await vi.waitFor(() => expect(mail.synced).toBe(true))
+    await until('the first sync of the right copy (mail.synced)', () => mail.synced)
     await flushPromises()
 
     expect(device.closed).toContain('anna')
@@ -173,12 +205,12 @@ describe('a start before the server says who is signed in', () => {
     const { useMailStore } = await import('@/stores/mail')
     const mail = useMailStore()
     await app()
-    await vi.waitFor(() => expect(mail.ready).toBe(true))
+    await until('the copy to be shown (mail.ready)', () => mail.ready)
 
     expect(device.opened).toEqual(['ben'])
     expect(writes(server.requests)).toEqual([])
     server.answerMe('ben')
-    await vi.waitFor(() => expect(mail.synced).toBe(true))
+    await until('the first sync of the right copy (mail.synced)', () => mail.synced)
     await flushPromises()
 
     expect(device.opened).toEqual(['ben'])
@@ -194,7 +226,7 @@ describe('a start before the server says who is signed in', () => {
     const { useAuthStore } = await import('@/stores/auth')
     const mail = useMailStore()
     await app()
-    await vi.waitFor(() => expect(mail.ready).toBe(true))
+    await until('the copy to be shown (mail.ready)', () => mail.ready)
 
     await useAuthStore().signOut()
     await flushPromises()
