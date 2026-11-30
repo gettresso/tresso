@@ -187,6 +187,18 @@ describe('connecting a mail account', () => {
     return found
   }
 
+  /** jsdom has no modal dialogs: until the returned function runs, showModal opens the dialog so it can hold focus. */
+  function openModalsInJsdom(): () => void {
+    const own = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
+    HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+      this.setAttribute('open', '')
+    }
+    return () => {
+      if (own) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', own)
+      else delete (HTMLDialogElement.prototype as { showModal?: unknown }).showModal
+    }
+  }
+
   async function enterAddress(wrapper: VueWrapper, address: string): Promise<void> {
     await dialog(wrapper).get('input[type="email"]').setValue(address)
     await dialog(wrapper).get('form').trigger('submit')
@@ -226,15 +238,28 @@ describe('connecting a mail account', () => {
     expect(requests.some((r) => r.path.startsWith('/api/v1/mail-server-settings'))).toBe(false)
   })
 
-  it('says the provider could not be looked up when offline, without the browser\'s words', async () => {
+  it('says the provider could not be looked up when offline, in a row it moves focus to', async () => {
     failing = [{ method: 'GET', path: '/api/v1/mail-server-settings', answer: new TypeError('Failed to fetch') }]
-    const wrapper = await mountView()
+    const wrapper = await mountView('/settings/accounts/new', { attach: true })
+    // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+    dialog(wrapper).element.setAttribute('open', '')
 
     await enterAddress(wrapper, 'kim@company.example')
 
     expect(dialog(wrapper).get('h1').text()).toBe('Connect a mail account')
-    expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
+    const row = dialog(wrapper).get('.cf-danger-row')
+    expect(row.attributes('role')).toBe('alert')
+    expect(row.text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
+    expect(document.activeElement).toBe(row.element)
+    // The address itself is fine: the field is not marked.
+    expect(dialog(wrapper).get('input[type="email"]').attributes('aria-invalid')).toBeUndefined()
     expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+
+    // Trying again clears the row.
+    failing = []
+    await enterAddress(wrapper, 'kim@company.example')
+    expect(dialog(wrapper).find('.cf-danger-row').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('says the provider could not be looked up when the server failed, without the request line', async () => {
@@ -243,7 +268,7 @@ describe('connecting a mail account', () => {
 
     await enterAddress(wrapper, 'kim@company.example')
 
-    expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
+    expect(dialog(wrapper).get('.cf-danger-row').text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
     expect(dialog(wrapper).text()).not.toContain('Request to')
     expect(dialog(wrapper).text()).not.toContain('company.example')
   })
@@ -303,7 +328,7 @@ describe('connecting a mail account', () => {
     })
 
     it('says the sign-in page could not be opened, with the server\'s reason or what to do', async () => {
-      failing = [{ method: 'POST', path: '/api/v1/provider-authorizations', answer: new Response(JSON.stringify({ detail: 'Sign-in with Microsoft is turned off on this server.' }), { status: 503, headers: { 'Content-Type': 'application/json' } }) }]
+      failing = [{ method: 'POST', path: '/api/v1/provider-authorizations', answer: new Response(JSON.stringify({ detail: 'Sign-in with Microsoft is turned off on this server.' }), { status: 409, headers: { 'Content-Type': 'application/json' } }) }]
       const wrapper = await mountView()
       await enterAddress(wrapper, 'kim@company.example')
       await button(wrapper, 'Continue in browser').trigger('click')
@@ -362,6 +387,61 @@ describe('connecting a mail account', () => {
 
       expect(requests.find((r) => r.method === 'PATCH')).toMatchObject({ path: '/api/v1/mail-accounts/acc-g', body: { displayName: 'Kim V.' } })
       expect(wrapper.router.currentRoute.value.name).toBe('account')
+    })
+
+    it('says the sign-in could not be finished, in a row it moves focus to', async () => {
+      failing = [{ method: 'POST', path: '/api/v1/provider-connections', answer: new TypeError('Failed to fetch') }]
+      // The step changes while the view mounts: open the dialog as showModal would (jsdom has none) before that.
+      const restore = openModalsInJsdom()
+      const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1', { attach: true })
+      restore()
+      await settle()
+
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Google')
+      const row = dialog(wrapper).get('.cf-danger-row')
+      expect(row.text()).toBe('Tresso could not finish the sign-in. Check your connection and try again.')
+      expect(row.attributes('tabindex')).toBe('-1')
+      expect(document.activeElement).toBe(row.element)
+      expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+      wrapper.unmount()
+    })
+
+    it("says the sign-in could not be finished with the server's reason", async () => {
+      failing = [{ method: 'POST', path: '/api/v1/provider-connections', answer: new Response(JSON.stringify({ detail: 'This sign-in was already used.' }), { status: 409, headers: { 'Content-Type': 'application/json' } }) }]
+      const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1')
+
+      expect(dialog(wrapper).get('.cf-danger-row').text()).toBe('Tresso could not finish the sign-in. This sign-in was already used.')
+    })
+
+    it('says the account signed in with could not be loaded, in a row it moves focus to', async () => {
+      failing = [{ method: 'GET', path: '/api/v1/mail-accounts/acc-g', answer: new Response(null, { status: 502 }) }]
+      // The step changes while the view mounts: open the dialog as showModal would (jsdom has none) before that.
+      const restore = openModalsInJsdom()
+      const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1', { attach: true })
+      restore()
+      await settle()
+
+      expect(dialog(wrapper).get('h1').text()).toBe('Connect Google')
+      const row = dialog(wrapper).get('.cf-danger-row')
+      expect(row.text()).toBe('Tresso could not load the account you signed in with. Check your connection and try again.')
+      expect(document.activeElement).toBe(row.element)
+      expect(dialog(wrapper).text()).not.toContain('Request to')
+      wrapper.unmount()
+    })
+
+    it('says the calendar sign-in could not be opened, without the browser\'s words', async () => {
+      connected = connection({ missing: ['calendar'] })
+      accounts['acc-g'] = { ...gmail, calendarStatus: 'not_granted', calendarStatusDetail: 'Tresso is not allowed to use the calendars of this account yet.' }
+      const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1')
+      failing = [{ method: 'POST', path: '/api/v1/provider-authorizations', answer: new TypeError('Failed to fetch') }]
+
+      await button(wrapper, 'Allow calendar access').trigger('click')
+      await settle()
+
+      expect(dialog(wrapper).get('h1').text()).toBe("You're connected")
+      expect(dialog(wrapper).text()).toContain('Tresso could not open the calendar sign-in. Check your connection and try again.')
+      expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+      expect(opened).not.toHaveBeenCalled()
     })
 
     it('says the name could not be saved, without the request line', async () => {
