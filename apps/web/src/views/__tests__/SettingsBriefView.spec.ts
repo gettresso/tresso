@@ -335,20 +335,27 @@ describe('SettingsBriefView', () => {
     expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
 
     // Busy while it reads; a second press meanwhile does not read again, and a second failure is said in other words.
-    holdGet = () => undefined
-    view.get<HTMLButtonElement>('.attention button').element.focus()
-    await view.get('.attention button').trigger('click')
-    await settle()
-    expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
-    expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
-    await view.get('.attention button').trigger('click')
-    await settle()
-    expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
-    holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
-    await settle()
-    expect(view.get('.attention').text()).toContain('Your daily brief settings still could not be loaded.')
-    expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
-    expect(document.activeElement).toBe(view.get('.attention button').element)
+    // Every failure after that is announced again: the row is busy with its first words while it reads, and says
+    // "still" once the read failed.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      holdGet = () => undefined
+      view.get<HTMLButtonElement>('.attention button').element.focus()
+      await view.get('.attention button').trigger('click')
+      await settle()
+      expect(view.get('.attention').attributes('aria-busy')).toBe('true')
+      expect(view.get('.attention').text()).toContain('Your daily brief settings could not be loaded.')
+      expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
+      expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
+      await view.get('.attention button').trigger('click')
+      await settle()
+      expect(requests.filter((request) => request.method === 'GET')).toHaveLength(attempt + 1)
+      holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
+      await settle()
+      expect(view.get('.attention').text()).toContain('Your daily brief settings still could not be loaded.')
+      expect(view.get('.attention').attributes('aria-busy')).toBeUndefined()
+      expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
+      expect(document.activeElement).toBe(view.get('.attention button').element)
+    }
 
     failGet = false
     holdGet = null
@@ -358,6 +365,7 @@ describe('SettingsBriefView', () => {
     expect(view.find('.attention').exists()).toBe(false)
     expect(document.activeElement).toBe(view.get('#brief-enabled').element)
   })
+
   describe('leaving the page', () => {
     it('asks while a switch is changed, and Keep editing stays with the change', async () => {
       const view = await mountView()
@@ -404,7 +412,7 @@ describe('SettingsBriefView', () => {
       expect(view.find('[role="alertdialog"]').exists()).toBe(false)
     })
 
-    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+    it('waits for a save on its way without asking, and leaves once it is saved', async () => {
       const view = await mountView()
       await view.get('#brief-channel-phone').trigger('click')
       holdPut = () => undefined
@@ -412,11 +420,39 @@ describe('SettingsBriefView', () => {
       await settle()
 
       const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/brief')
+
+      holdPut(new Response(JSON.stringify({ ...stored, channels: ['phone'] })))
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
+    it('asks when a save on its way failed, as the changes are still not saved', async () => {
+      const view = await mountView()
+      await view.get('#brief-channel-phone').trigger('click')
+      holdPut = () => undefined
+      await view.get('form').trigger('submit')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      holdPut(new Response(JSON.stringify({ detail: 'Down' }), { status: 503 }))
+      await settle()
+
       expect(view.find('[role="alertdialog"]').exists()).toBe(true)
       await button(view, 'Keep editing').trigger('click')
       await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/brief')
+      expect(view.text()).toContain('Your changes were not saved.')
+    })
 
-      holdPut(new Response(JSON.stringify({ ...stored, channels: ['phone'] })))
+    it('leaves without asking after a save', async () => {
+      const view = await mountView()
+      await view.get('#brief-channel-phone').trigger('click')
+      await view.get('form').trigger('submit')
       await settle()
       expect(view.get('.result').text()).toMatch(/^Saved\./)
 
@@ -424,5 +460,38 @@ describe('SettingsBriefView', () => {
 
       expect(router.currentRoute.value.path).toBe('/elsewhere')
     })
+  })
+  it('locks the form while a save runs, so no edit is lost when the save fills it', async () => {
+    const view = await mountView()
+    await view.get('#brief-channel-phone').trigger('click')
+    holdPut = () => undefined
+    await view.get('form').trigger('submit')
+    await settle()
+
+    expect(view.get('#brief-saving').text()).toBe('Your changes are being saved.')
+    for (const id of ['#brief-enabled', '#brief-channel-phone', '#brief-channel-email']) {
+      expect(view.get(id).attributes('aria-disabled')).toBe('true')
+      expect(view.get(id).attributes('aria-describedby')).toContain('brief-saving')
+    }
+    expect(view.get('#brief-time').attributes('readonly')).toBeDefined()
+    expect(view.get('#brief-time').attributes('aria-describedby')).toBe('brief-time-note brief-saving')
+
+    await view.get('#brief-channel-email').trigger('click')
+    await view.get('#brief-channel-phone').trigger('click')
+    await view.get('#brief-enabled').trigger('click')
+    await settle()
+    expect(view.get('#brief-channel-email').attributes('aria-checked')).toBe('false')
+    expect(view.get('#brief-channel-phone').attributes('aria-checked')).toBe('true')
+    expect(view.get('#brief-enabled').attributes('aria-checked')).toBe('true')
+
+    holdPut(new Response(JSON.stringify({ ...stored, channels: ['phone'] })))
+    await settle()
+
+    expect(puts()).toHaveLength(1)
+    expect(puts()[0]!.body).toEqual({ enabled: true, deliverAt: '08:00', channels: ['phone'] })
+    expect(view.get('#brief-channel-phone').attributes('aria-checked')).toBe('true')
+    expect(view.get('#brief-channel-phone').attributes('aria-disabled')).toBeUndefined()
+    expect(view.get('#brief-time').attributes('readonly')).toBeUndefined()
+    expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
   })
 })

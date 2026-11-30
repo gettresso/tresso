@@ -115,9 +115,9 @@ describe('SettingsNotificationsView', () => {
           return new Response(JSON.stringify({ detail: 'The settings could not be read.' }), { status: 400 })
         }
         if (method === 'PATCH') {
+          if (patchGate !== null) await patchGate
           if (failPatch) throw new TypeError('Failed to fetch')
           if (refusePatch !== null) return refusePatch
-          if (patchGate !== null) await patchGate
           if (body !== undefined) {
             const channelsByKind = { ...(settings.channelsByKind as object), ...(body.channelsByKind as object) }
             settings = { ...settings, ...body, channelsByKind }
@@ -330,25 +330,30 @@ describe('SettingsNotificationsView', () => {
     expect(wrapper.findAll('[role="switch"]')).toHaveLength(0)
     expect(saveButton(wrapper).attributes('aria-disabled')).toBe('true')
 
-    // Busy while it reads: a second press is ignored.
+    // Busy while it reads: a second press is ignored, and the row holds its first words without reading them out as a
+    // failure. Every read that fails again keeps the row and its button, and the row says so each time.
     const gets = () => requests.filter((request) => request.method === 'GET' && request.path === '/api/v1/notification-settings').length
-    const before = gets()
-    let release: () => void = () => undefined
-    getGate = new Promise<void>((resolve) => (release = resolve))
-    row.get<HTMLButtonElement>('button').element.focus()
-    await row.get('button').trigger('click')
-    expect(wrapper.get('.attention button').attributes('aria-busy')).toBe('true')
-    expect(wrapper.get('.attention button').attributes('aria-disabled')).toBe('true')
-    await wrapper.get('.attention button').trigger('click')
-    getGate = null
-    release()
-    await settle()
-    expect(gets()).toBe(before + 1)
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const before = gets()
+      let release: () => void = () => undefined
+      getGate = new Promise<void>((resolve) => (release = resolve))
+      wrapper.get<HTMLButtonElement>('.attention button').element.focus()
+      await wrapper.get('.attention button').trigger('click')
+      expect(wrapper.get('.attention').attributes('aria-busy')).toBe('true')
+      expect(wrapper.get('.attention').text()).toContain('Your notification settings could not be loaded.')
+      expect(wrapper.get('.attention button').attributes('aria-busy')).toBe('true')
+      expect(wrapper.get('.attention button').attributes('aria-disabled')).toBe('true')
+      await wrapper.get('.attention button').trigger('click')
+      getGate = null
+      release()
+      await settle()
+      expect(gets()).toBe(before + 1)
 
-    // A read that fails again keeps the row and its button, and the row says so.
-    expect(wrapper.get('.attention button').attributes('aria-busy')).toBeUndefined()
-    expect(wrapper.get('.attention').text()).toContain('Your notification settings could still not be loaded. Check your connection and try again.')
-    expect(document.activeElement).toBe(wrapper.get('.attention button').element)
+      expect(wrapper.get('.attention').attributes('aria-busy')).toBeUndefined()
+      expect(wrapper.get('.attention button').attributes('aria-busy')).toBeUndefined()
+      expect(wrapper.get('.attention').text()).toContain('Your notification settings could still not be loaded. Check your connection and try again.')
+      expect(document.activeElement).toBe(wrapper.get('.attention button').element)
+    }
 
     failGet = false
     await wrapper.get('.attention button').trigger('click')
@@ -495,6 +500,7 @@ describe('SettingsNotificationsView', () => {
       expect(button.attributes('aria-disabled')).toBeUndefined()
     })
   })
+
   describe('leaving the page', () => {
     it('asks while a switch is changed, and Keep editing stays with the change', async () => {
       const wrapper = await mountPage(true)
@@ -550,7 +556,7 @@ describe('SettingsNotificationsView', () => {
       expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
     })
 
-    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+    it('waits for a save on its way without asking, and leaves once it is saved', async () => {
       const wrapper = await mountPage(true)
       await settle()
       await switchFor(wrapper, 'Phone').trigger('click')
@@ -560,12 +566,45 @@ describe('SettingsNotificationsView', () => {
       await settle()
 
       const leaving = (await leave()).done
-      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
-      await button(wrapper, 'Keep editing').trigger('click')
-      await leaving
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/notifications')
 
       patchGate = null
       release()
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+      expect(requests.filter((request) => request.method === 'PATCH')).toHaveLength(1)
+    })
+
+    it('asks when a save on its way failed, as the changes are still not saved', async () => {
+      const wrapper = await mountPage(true)
+      await settle()
+      await switchFor(wrapper, 'Phone').trigger('click')
+      let release: () => void = () => undefined
+      patchGate = new Promise<void>((resolve) => (release = resolve))
+      await saveButton(wrapper).trigger('click')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+      refusePatch = new Response(JSON.stringify({ detail: 'Not now.' }), { status: 503 })
+      patchGate = null
+      release()
+      await settle()
+
+      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(true)
+      await button(wrapper, 'Keep editing').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/notifications')
+    })
+
+    it('leaves without asking after a save', async () => {
+      const wrapper = await mountPage(true)
+      await settle()
+      await switchFor(wrapper, 'Phone').trigger('click')
+      await saveButton(wrapper).trigger('click')
       await settle()
       expect(wrapper.get('.result').text()).toBe('Saved.')
 

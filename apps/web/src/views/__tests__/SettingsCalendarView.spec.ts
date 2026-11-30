@@ -250,20 +250,27 @@ describe('SettingsCalendarView', () => {
     expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
 
     // Busy while it reads; a second press meanwhile does not read again, and a second failure is said in other words.
-    holdGet = () => undefined
-    view.get<HTMLButtonElement>('.attention button').element.focus()
-    await view.get('.attention button').trigger('click')
-    await settle()
-    expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
-    expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
-    await view.get('.attention button').trigger('click')
-    await settle()
-    expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
-    holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
-    await settle()
-    expect(view.get('.attention').text()).toContain('Your calendar settings still could not be loaded.')
-    expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
-    expect(document.activeElement).toBe(view.get('.attention button').element)
+    // Every failure after that is announced again: the row is busy with its first words while it reads, and says
+    // "still" once the read failed.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      holdGet = () => undefined
+      view.get<HTMLButtonElement>('.attention button').element.focus()
+      await view.get('.attention button').trigger('click')
+      await settle()
+      expect(view.get('.attention').attributes('aria-busy')).toBe('true')
+      expect(view.get('.attention').text()).toContain('Your calendar settings could not be loaded.')
+      expect(view.get('.attention button').attributes('aria-busy')).toBe('true')
+      expect(view.get('.attention button').attributes('aria-disabled')).toBe('true')
+      await view.get('.attention button').trigger('click')
+      await settle()
+      expect(requests.filter((request) => request.method === 'GET')).toHaveLength(attempt + 1)
+      holdGet(new Response(JSON.stringify({ detail: 'Down' }), { status: 500 }))
+      await settle()
+      expect(view.get('.attention').text()).toContain('Your calendar settings still could not be loaded.')
+      expect(view.get('.attention').attributes('aria-busy')).toBeUndefined()
+      expect(view.get('.attention button').attributes('aria-busy')).toBeUndefined()
+      expect(document.activeElement).toBe(view.get('.attention button').element)
+    }
 
     failGet = false
     holdGet = null
@@ -289,6 +296,7 @@ describe('SettingsCalendarView', () => {
     const withZoom = await mountView()
     expect(withZoom.findAll('[role="listitem"]')[1]!.text()).toContain('Google Meet, Microsoft Teams, Zoom and your own link.')
   })
+
   describe('leaving the page', () => {
     it('asks while the switch is changed, and Keep editing stays with the change', async () => {
       const view = await mountView()
@@ -334,7 +342,7 @@ describe('SettingsCalendarView', () => {
       expect(view.find('[role="alertdialog"]').exists()).toBe(false)
     })
 
-    it('asks while a save is on its way, and leaves without asking once it is saved', async () => {
+    it('waits for a save on its way without asking, and leaves once it is saved', async () => {
       const view = await mountView()
       await view.get('#calendar-plan-todos').trigger('click')
       holdPatch = () => undefined
@@ -342,11 +350,39 @@ describe('SettingsCalendarView', () => {
       await settle()
 
       const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/calendar')
+
+      holdPatch(new Response(JSON.stringify({ ...stored, planTodos: true })))
+      await leaving
+      await settle()
+
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
+    it('asks when a save on its way failed, as the changes are still not saved', async () => {
+      const view = await mountView()
+      await view.get('#calendar-plan-todos').trigger('click')
+      holdPatch = () => undefined
+      await view.get('form').trigger('submit')
+      await settle()
+
+      const leaving = (await leave()).done
+      expect(view.find('[role="alertdialog"]').exists()).toBe(false)
+      holdPatch(new Response(JSON.stringify({ detail: 'Down' }), { status: 503 }))
+      await settle()
+
       expect(view.find('[role="alertdialog"]').exists()).toBe(true)
       await button(view, 'Keep editing').trigger('click')
       await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/calendar')
+      expect(view.text()).toContain('Your changes were not saved.')
+    })
 
-      holdPatch(new Response(JSON.stringify({ ...stored, planTodos: true })))
+    it('leaves without asking after a save', async () => {
+      const view = await mountView()
+      await view.get('#calendar-plan-todos').trigger('click')
+      await view.get('form').trigger('submit')
       await settle()
       expect(view.get('.result').text()).toBe('Saved. Your open todos are being planned.')
 
@@ -354,5 +390,31 @@ describe('SettingsCalendarView', () => {
 
       expect(router.currentRoute.value.path).toBe('/elsewhere')
     })
+  })
+  it('locks the switch while a save runs, so no edit is lost when the save fills it', async () => {
+    const view = await mountView()
+    await view.get('#calendar-plan-todos').trigger('click')
+    holdPatch = () => undefined
+    await view.get('form').trigger('submit')
+    await settle()
+
+    const toggle = view.get('#calendar-plan-todos')
+    expect(toggle.attributes('aria-disabled')).toBe('true')
+    expect(toggle.attributes('aria-describedby')).toBe('calendar-plan-todos-line calendar-saving')
+    expect(view.get('#calendar-saving').text()).toBe('Your changes are being saved.')
+
+    await toggle.trigger('click')
+    await settle()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
+    holdPatch(new Response(JSON.stringify({ ...stored, planTodos: true })))
+    await settle()
+
+    expect(patches()).toHaveLength(1)
+    expect(patches()[0]!.body).toEqual({ planTodos: true })
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(toggle.attributes('aria-disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-describedby')).toBe('calendar-plan-todos-line')
+    expect(view.get('button[type="submit"]').attributes('aria-disabled')).toBe('true')
   })
 })

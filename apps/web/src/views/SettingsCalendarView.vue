@@ -44,8 +44,13 @@ const [planTodos] = defineField('planTodos')
 
 /** Save is on once the switch differs from what is stored, and off while a save is on its way. */
 const canSave = computed(() => !loading.value && !loadFailed.value && !saving.value && meta.value.dirty)
-/** Leaving asks while the form differs from what is stored, also while a save is on its way. */
-const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty })
+/** Leaving asks while the form differs from what is stored; while a save is on its way it waits for that save first. */
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: () => meta.value.dirty, saving })
+
+/** The switch's line, why it does not move while a save runs, and what the server refused. */
+const planTodosDescribedBy = computed(() =>
+  ['calendar-plan-todos-line', ...(saving.value ? ['calendar-saving'] : []), ...(errors.value.planTodos ? ['calendar-plan-todos-error'] : [])].join(' '),
+)
 
 const savedText = computed(() => {
   if (savedPlan.value === null) return ''
@@ -154,13 +159,17 @@ function save(): void {
 
     <DiscardQuestion v-if="asking" v-bind="question" @discard="discard" @keep="keep" />
 
-    <!-- Busy while Try again reads; a second failure changes the words, so it is announced again. -->
+    <!--
+      Busy while Try again reads, the row too, so its first words meanwhile are not read out as a failure; every failure
+      after it ends turns them into "still", so each one is announced.
+    -->
     <AttentionRow
       v-if="loadFailed"
       tone="danger"
-      :text="retryFailed ? 'Your calendar settings still could not be loaded.' : 'Your calendar settings could not be loaded.'"
+      :text="retryFailed && !retrying ? 'Your calendar settings still could not be loaded.' : 'Your calendar settings could not be loaded.'"
       action="Try again"
       :busy="retrying"
+      :aria-busy="retrying ? 'true' : undefined"
       @act="retry"
     />
     <p v-else-if="loading" class="state" role="status"><LogoLoader /> Loading…</p>
@@ -168,6 +177,8 @@ function save(): void {
     <template v-else>
       <AttentionRow v-if="saveFailure !== null" tone="danger" :text="saveFailure" />
 
+      <!-- Why the fields do not change while a save runs: read with each locked one. -->
+      <span id="calendar-saving" hidden>Your changes are being saved.</span>
       <div role="list" aria-label="Calendar" class="card">
         <ListRow wrap>
           <template #title><span id="calendar-plan-todos-title">Plan todos in my calendar</span></template>
@@ -182,8 +193,9 @@ function save(): void {
               id="calendar-plan-todos"
               v-model="planTodos"
               labelledby="calendar-plan-todos-title"
-              :describedby="errors.planTodos ? 'calendar-plan-todos-line calendar-plan-todos-error' : 'calendar-plan-todos-line'"
+              :describedby="planTodosDescribedBy"
               :aria-invalid="errors.planTodos ? 'true' : undefined"
+              :locked="saving"
             />
           </template>
           <p v-if="errors.planTodos" id="calendar-plan-todos-error" class="field-error">{{ errors.planTodos }}</p>

@@ -72,10 +72,10 @@ const changed = computed(() => {
 })
 const canSave = computed(() => changed.value && !saving.value)
 /**
- * Leaving asks while the switches differ from what is saved, also while a save is on its way. The browser's row acts
- * at once, so it never holds a change.
+ * Leaving asks while the switches differ from what is saved; while a save is on its way it waits for that save first.
+ * The browser's row acts at once, so it never holds a change.
  */
-const { asking, question, discard, keep } = useDiscardGuard({ dirty: changed })
+const { asking, question, discard, keep } = useDiscardGuard({ dirty: changed, saving })
 
 function applySaved(settings: NotificationSettings): void {
   const next = mailNotificationValues(settings)
@@ -202,8 +202,9 @@ async function retry(): Promise<void> {
 }
 
 /**
- * The row's sentence. While Try again reads, it is the first one again (and the row is aria-busy); a read that fails
- * again turns it into "still", so the row's polite status changes and says the outcome after every press.
+ * The row's sentence. While Try again reads it is the first one again, but the row is aria-busy then, so that change is
+ * not read out as a failure; a read that fails again turns it into "still" as the row stops being busy, so the row's
+ * polite status changes and says the outcome after every press.
  */
 const loadFailedText = computed(() =>
   failedRetries.value === 0 || retrying.value
@@ -246,7 +247,7 @@ onMounted(async () => {
 
     <p v-if="loading" class="state" role="status"><LogoLoader /> Loading your settings…</p>
     <template v-else>
-      <AttentionRow v-if="loadFailed" tone="danger" :text="loadFailedText" action="Try again" :busy="retrying" @act="retry" />
+      <AttentionRow v-if="loadFailed" tone="danger" :text="loadFailedText" action="Try again" :busy="retrying" :aria-busy="retrying ? 'true' : undefined" @act="retry" />
       <AttentionRow v-if="saveError" tone="danger" :text="saveError" />
 
       <template v-if="saved">

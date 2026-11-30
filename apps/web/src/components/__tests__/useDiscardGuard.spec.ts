@@ -3,7 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router'
 import DiscardQuestion from '../DiscardQuestion.vue'
-import { useDiscardGuard, type DiscardGuard } from '../useDiscardGuard'
+import { reloadWithoutAsking, useDiscardGuard, type DiscardGuard } from '../useDiscardGuard'
 
 const platform = vi.hoisted(() => ({ desktop: false }))
 vi.mock('@/platform/desktop', () => ({
@@ -15,11 +15,12 @@ vi.mock('@/platform/desktop', () => ({
 /** A settings page with a form, as the pages adopt the guard: the question shows under the form while asking. */
 const dirty = ref(false)
 const name = ref<string | null>('Work')
+const saving = ref(false)
 let guard: DiscardGuard
 
 const Page = defineComponent({
   setup() {
-    guard = useDiscardGuard({ dirty, name })
+    guard = useDiscardGuard({ dirty, name, saving })
     return () => [
       h('h2', 'Settings'),
       h('button', { class: 'save', type: 'button' }, 'Save'),
@@ -34,6 +35,7 @@ describe('useDiscardGuard', () => {
 
   beforeEach(async () => {
     dirty.value = false
+    saving.value = false
     name.value = 'Work'
     platform.desktop = false
     router = createRouter({
@@ -319,6 +321,89 @@ describe('useDiscardGuard', () => {
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/other'))
   })
 
+  describe('while a save is on its way', () => {
+    it('holds a leave without asking, and lets it go once the save stored the form', async () => {
+      dirty.value = true
+      saving.value = true
+      const leaving = router.push('/elsewhere')
+      await flushPromises()
+      expect(question().exists()).toBe(false)
+      expect(router.currentRoute.value.path).toBe('/settings/page/1')
+
+      dirty.value = false
+      saving.value = false
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/elsewhere')
+    })
+
+    it('asks once the save ended with the changes still there (it failed)', async () => {
+      dirty.value = true
+      saving.value = true
+      const leaving = router.push('/elsewhere')
+      await flushPromises()
+      expect(question().exists()).toBe(false)
+
+      saving.value = false
+      await flushPromises()
+      expect(question().exists()).toBe(true)
+      await question().find('.button-quiet').trigger('click')
+      await leaving
+      expect(router.currentRoute.value.path).toBe('/settings/page/1')
+    })
+
+    it('holds a switch inside the page the same way', async () => {
+      dirty.value = true
+      saving.value = true
+      const answer = guard.confirmLeave()
+      await nextTick()
+      expect(guard.asking.value).toBe(false)
+      dirty.value = false
+      saving.value = false
+      await expect(answer).resolves.toBe(true)
+    })
+
+    it('lets a second navigation join the same wait, and goes to the latest', async () => {
+      dirty.value = true
+      saving.value = true
+      const first = router.push('/elsewhere')
+      await flushPromises()
+      const second = router.push('/other')
+      await flushPromises()
+      expect(guard.confirmLeave()).toBe(guard.confirmLeave())
+      expect(question().exists()).toBe(false)
+
+      saving.value = false
+      await flushPromises()
+      expect(wrapper!.findAll('[role="alertdialog"]')).toHaveLength(1)
+      await question().find('.button-danger').trigger('click')
+      await Promise.all([first, second])
+      expect(router.currentRoute.value.path).toBe('/other')
+    })
+
+    it('waits also when the form shows no changes while the save runs', async () => {
+      saving.value = true
+      const answer = guard.confirmLeave()
+      let answered = false
+      void answer.then(() => (answered = true))
+      await flushPromises()
+      expect(answered).toBe(false)
+      saving.value = false
+      await expect(answer).resolves.toBe(true)
+      expect(guard.asking.value).toBe(false)
+    })
+
+    it('answers "Keep editing" when the page goes away during the wait', async () => {
+      dirty.value = true
+      saving.value = true
+      const answer = guard.confirmLeave()
+      wrapper!.unmount()
+      wrapper = null
+      await expect(answer).resolves.toBe(false)
+      saving.value = false
+      await nextTick()
+    })
+  })
+
   describe('closing the tab in a browser', () => {
     function unload(): Event {
       const event = new Event('beforeunload', { cancelable: true })
@@ -349,6 +434,32 @@ describe('useDiscardGuard', () => {
       wrapper.unmount()
       wrapper = null
       expect(unload().defaultPrevented).toBe(false)
+    })
+
+    it('asks the browser to hold the page while a save is on its way, which an unload would cut off', async () => {
+      saving.value = true
+      await nextTick()
+      expect(unload().defaultPrevented).toBe(true)
+      saving.value = false
+      await nextTick()
+      expect(unload().defaultPrevented).toBe(false)
+    })
+
+    it('reloads without the question when the app forces the reload', async () => {
+      const reload = vi.fn<() => void>()
+      vi.stubGlobal('location', { ...window.location, reload })
+      try {
+        dirty.value = true
+        await nextTick()
+        expect(unload().defaultPrevented).toBe(true)
+
+        reloadWithoutAsking()
+
+        expect(reload).toHaveBeenCalledOnce()
+        expect(unload().defaultPrevented).toBe(false)
+      } finally {
+        vi.unstubAllGlobals()
+      }
     })
 
     it('does nothing in the desktop app', async () => {
