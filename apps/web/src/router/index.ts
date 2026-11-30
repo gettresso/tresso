@@ -40,6 +40,15 @@ async function notConnectedYet(): Promise<true | RouteLocationRaw> {
   return whatsapp.connected ? { name: 'settings-whatsapp' } : true
 }
 
+/**
+ * The calendar's query for one occurrence to open: the event (the row the occurrence takes its fields from) and, for
+ * one of a series, its recurrence id (see CalendarView).
+ */
+function eventQuery(eventId: unknown, occurrence: unknown): Record<string, string> {
+  const event = typeof eventId === 'string' ? eventId : ''
+  return typeof occurrence === 'string' && occurrence !== '' ? { event, occurrence } : { event }
+}
+
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
@@ -71,6 +80,8 @@ const router = createRouter({
         { path: 'brief', name: 'brief', component: () => import('@/views/DailyBriefView.vue'), meta: { requiresAuth: true } },
         { path: 'brief/:briefId', name: 'brief-edition', component: () => import('@/views/DailyBriefView.vue'), meta: { requiresAuth: true } },
         { path: 'calendar/:view(day|week|month|agenda)?/:date(\\d{4}-\\d{2}-\\d{2})?', name: 'calendar', component: () => import('@/views/CalendarView.vue'), meta: { requiresAuth: true } },
+        // Where calendar notifications lead (calendarNotificationTarget): the calendar opens the event at its occurrence.
+        { path: 'calendar/events/:eventId', redirect: (to) => ({ name: 'calendar', query: eventQuery(to.params.eventId, to.query.occurrence) }) },
         { path: 'drafts', name: 'drafts', component: () => import('@/views/DraftsView.vue'), meta: { requiresAuth: true } },
         { path: 'outbox', name: 'outbox', component: () => import('@/views/OutboxView.vue'), meta: { requiresAuth: true } },
         { path: 'waiting', name: 'waiting', component: () => import('@/views/WaitingOnView.vue'), meta: { requiresAuth: true } },

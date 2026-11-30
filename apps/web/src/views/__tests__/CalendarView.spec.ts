@@ -162,3 +162,72 @@ describe('Shift J', () => {
     wrapper.unmount()
   })
 })
+
+// Where a calendar notification leads: /calendar/events/{id}?occurrence={key}, which the router turns into this query.
+describe('a link to an event', () => {
+  const AMS = 'Europe/Amsterdam'
+
+  async function screenAt(path: string, events: ChangePage['calendarEvents']) {
+    sessionStorage.setItem('auth.tokens', JSON.stringify({ accessToken: 'token', refreshToken: null, expiresAt: Date.now() + 3_600_000 }))
+    setActivePinia(createPinia())
+    const changes = page(1)
+    changes.calendars = [calendarRow('work', null, { name: 'Work', isDefault: true })]
+    changes.calendarEvents = events
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const address = new URL(String(input))
+        if (address.pathname === '/api/v1/sync/changes') {
+          return new Response(JSON.stringify(Number(address.searchParams.get('since')) === 0 ? changes : page(Number(address.searchParams.get('since')) + 1)))
+        }
+        return new Response(JSON.stringify({ detail: 'unavailable' }), { status: 503 })
+      }),
+    )
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/calendar/:view(day|week|month|agenda)?/:date(\\d{4}-\\d{2}-\\d{2})?', name: 'calendar', component: CalendarView }] })
+    await router.push(path)
+    await router.isReady()
+    // Opened before the copy on this device is: the view waits for it.
+    const wrapper = mount(CalendarView, { global: { plugins: [router] }, attachTo: document.body })
+    await useMailStore().start('calendar-link-user')
+    await flushPromises()
+    return { wrapper, router }
+  }
+
+  afterEach(async () => {
+    await useMailStore().stop()
+    await deleteMailDatabase('calendar-link-user')
+    vi.unstubAllGlobals()
+    sessionStorage.clear()
+    document.body.innerHTML = ''
+  })
+
+  it('opens the event on its day', async () => {
+    const { wrapper, router } = await screenAt('/calendar?event=review', [calendarEvent('review', 'work', { summary: 'Product review' })])
+
+    await vi.waitFor(() => expect(wrapper.find('.detail-panel').text()).toContain('Product review'))
+    expect(router.currentRoute.value.params.date).toBe('2026-10-20')
+    expect(router.currentRoute.value.query).toEqual({})
+  })
+
+  it('opens the occurrence of a series it names, on its own day', async () => {
+    const series = calendarEvent('standup', 'work', {
+      summary: 'Standup',
+      start: { dateTime: '2026-10-05T09:00:00', timeZone: AMS },
+      end: { dateTime: '2026-10-05T09:15:00', timeZone: AMS },
+      recurrence: 'FREQ=WEEKLY;BYDAY=MO',
+    })
+    const { wrapper, router } = await screenAt('/calendar?event=standup&occurrence=20261026T080000Z', [series])
+
+    await vi.waitFor(() => expect(wrapper.find('.detail-panel').text()).toContain('Standup'))
+    expect(router.currentRoute.value.params.date).toBe('2026-10-26')
+    expect(wrapper.find('.detail-panel').text()).toContain('26 October')
+  })
+
+  it('says so when the copy synced without the event, and stays where it is', async () => {
+    const { wrapper, router } = await screenAt('/calendar/week/2026-10-19?event=gone', [calendarEvent('review', 'work')])
+
+    await vi.waitFor(() => expect(wrapper.findAll('[role="status"]').map((status) => status.text())).toContain('This event is no longer in your calendar, or its calendar is hidden.'))
+    expect(router.currentRoute.value.fullPath).toBe('/calendar/week/2026-10-19')
+    expect(wrapper.find('.detail-panel').exists()).toBe(false)
+  })
+})

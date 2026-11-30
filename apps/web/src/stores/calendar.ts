@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import {
   addDays,
   addMonths,
+  DAY,
   daysFrom,
   defaultCalendar,
   deleteRequest,
@@ -10,6 +11,8 @@ import {
   copyStart,
   expandOccurrences,
   expandRange,
+  namedOccurrence,
+  namedOccurrenceNear,
   occurrenceFromServer,
   saveRequest,
   startOfMonth,
@@ -139,10 +142,13 @@ export const useCalendarStore = defineStore('calendar', () => {
     return []
   })
 
+  /** Whether the views show an occurrence: on a visible calendar, and neither cancelled nor declined by the user. */
+  function shows(occurrence: Occurrence): boolean {
+    return visibleCalendarIds.value.has(occurrence.event.calendarId) && occurrence.event.status !== 'cancelled' && occurrence.event.selfResponse !== 'declined'
+  }
+
   /** Occurrences on visible calendars; cancelled ones and ones the user declined are left out. */
-  const occurrences = computed(() =>
-    loaded.value.filter((occurrence) => visibleCalendarIds.value.has(occurrence.event.calendarId) && occurrence.event.status !== 'cancelled' && occurrence.event.selfResponse !== 'declined'),
-  )
+  const occurrences = computed(() => loaded.value.filter(shows))
 
   /** Time planned for open todos on the days on screen; Tresso keeps it, in no calendar. */
   const todoBlocks = computed(() => {
@@ -316,9 +322,26 @@ export const useCalendarStore = defineStore('calendar', () => {
     const from = Date.now()
     const to = from + daysAhead * 86_400_000
     const events = await database.calendarEvents(from, to)
-    return expandOccurrences(events, from, to, zone.value).filter(
-      (occurrence) => visibleCalendarIds.value.has(occurrence.event.calendarId) && occurrence.event.status !== 'cancelled' && occurrence.event.selfResponse !== 'declined',
-    )
+    return expandOccurrences(events, from, to, zone.value).filter(shows)
+  }
+
+  /**
+   * The occurrence a link names (where a calendar notification leads: namedOccurrence), from the copy on this device.
+   * Null while the copy does not have it (not synced yet, or removed) and when the views do not show it (a hidden
+   * calendar, cancelled, declined).
+   */
+  async function named(eventId: string, recurrenceId: string | null): Promise<Occurrence | null> {
+    const database = mail.currentStore()
+    const row = database === null ? null : await database.calendarEvent(eventId)
+    const near = row === null ? null : namedOccurrenceNear(row, recurrenceId, zone.value)
+    if (database === null || near === null) {
+      return null
+    }
+    // With room either way: a floating or all-day recurrence id is read in UTC, hours from the reader's zone.
+    const from = near - 2 * DAY
+    const to = near + 2 * DAY
+    const found = namedOccurrence(expandOccurrences(await database.calendarEvents(from, to), from, to, zone.value), eventId, recurrenceId)
+    return found !== null && shows(found) ? found : null
   }
 
   /** One event as the server has it now, for the editor's save (the copy on this device may predate a new link). */
@@ -397,6 +420,7 @@ export const useCalendarStore = defineStore('calendar', () => {
     invitation,
     applyInvitation,
     upcoming,
+    named,
     complete,
     event,
     requestMeetingLink,

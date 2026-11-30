@@ -87,7 +87,7 @@ if (isDesktop) {
     },
     { listen, invoke },
   ).catch((error: unknown) => console.error('The menu bar could not be connected to the app', error))
-  // A click on a mail notification opens its conversation.
+  // A click on a notification opens what it is about: a conversation, an event.
   startNotificationClicks(
     (path) => void router.push(path),
     (error) => useComposeStore().notify({ text: `Clicking a notification will not open it: ${error instanceof Error ? error.message : String(error)}`, tone: 'error' }),
