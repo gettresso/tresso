@@ -418,6 +418,11 @@ h2 {
 .time[aria-invalid='true'] {
   border-color: var(--danger);
 }
+/* Read only while a save runs: dimmed as the page's other controls that wait (Save). */
+.time[readonly] {
+  opacity: 0.4;
+  cursor: default;
+}
 .field-error {
   margin: 0;
   font-size: 13px;

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import type { Me, TokenSet } from '@tresso/core'
 
 const desktop = vi.hoisted(() => ({
@@ -1003,6 +1006,39 @@ describe('auth store', () => {
         window.dispatchEvent(new StorageEvent('storage', { key: 'auth.tokens', newValue: JSON.stringify({ ...TOKENS, accessToken: 'access-2', refreshToken: 'refresh-2' }) }))
 
         await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce())
+      })
+
+      it('starts again without the unload question of a page with unsaved changes', async () => {
+        stubServer({ api: () => Response.json({ id: 'user-2' }) })
+        const unloadAsks = (): boolean => {
+          const event = new Event('beforeunload', { cancelable: true })
+          window.dispatchEvent(event)
+          return event.defaultPrevented
+        }
+        const asked: boolean[] = []
+        vi.stubGlobal('location', { ...window.location, reload: vi.fn<() => void>(() => void asked.push(unloadAsks())) })
+        localStorage.setItem('auth.tokens', JSON.stringify(TOKENS))
+        const auth = await authStore()
+        auth.me = { id: 'user-1' } as Me
+        // The guard of the same module instance the store uses (authStore() starts the modules afresh).
+        const { useDiscardGuard } = await import('@/components/useDiscardGuard')
+        const Page = defineComponent({
+          setup() {
+            useDiscardGuard({ dirty: true })
+            return () => h('p', 'Settings')
+          },
+        })
+        const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: Page }] })
+        await router.push('/')
+        const page = mount({ render: () => h(RouterView) }, { global: { plugins: [router] } })
+        expect(unloadAsks()).toBe(true)
+
+        window.dispatchEvent(new StorageEvent('storage', { key: 'auth.tokens', newValue: JSON.stringify({ ...TOKENS, accessToken: 'access-2', refreshToken: 'refresh-2' }) }))
+
+        // Stores of earlier tests (started from other module instances) still listen and reload too; this store's
+        // reload is the one that comes without the question.
+        await vi.waitFor(() => expect(asked).toContain(false))
+        page.unmount()
       })
     })
 

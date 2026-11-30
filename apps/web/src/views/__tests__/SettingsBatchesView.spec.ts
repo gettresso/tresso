@@ -7,6 +7,7 @@ import { batchTimeLabel, type BatchSchedule, type SyncedMailAccount } from '@tre
 import { useBatchesStore } from '@/stores/batches'
 import { useMailStore } from '@/stores/mail'
 import SettingsBatchesView from '../SettingsBatchesView.vue'
+import source from '../SettingsBatchesView.vue?raw'
 
 const BROWSER_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 /** A zone other than the browser's, so a test can tell which one the form took. */
@@ -500,6 +501,14 @@ describe('SettingsBatchesView', () => {
       expect(row().text()).toContain('Your batch times still could not be loaded.')
       expect(document.activeElement).toBe(button(view, 'Try again').element)
     }
+  })
+
+  it('dims the read-only times and the locked zone while a save runs, as Add and Remove', () => {
+    const css = source.slice(source.indexOf('<style'))
+
+    expect(css).toMatch(/\.time-input\[readonly\],\s*\.zone\[aria-disabled='true'\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).toMatch(/\.remove\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
+    expect(css).toMatch(/\.add\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
   })
 
   it('locks the form while a save runs, so no edit is lost when the save fills it', async () => {

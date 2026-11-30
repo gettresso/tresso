@@ -468,6 +468,12 @@ h2 {
 .zone[aria-invalid='true'] {
   border-color: var(--danger);
 }
+/* Locked while a save runs: dimmed as Add and Remove, so a zone that snaps back shows why. */
+.time-input[readonly],
+.zone[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
 .time .error {
   flex: 1 1 auto;
   min-width: 0;

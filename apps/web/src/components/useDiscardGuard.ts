@@ -43,6 +43,34 @@ export interface DiscardGuard {
   withoutAsking: <T>(navigate: () => Promise<T>) => Promise<T>
 }
 
+/** The browser's unload question of every page that holds changes now, so a forced leave can switch them all off. */
+const unloadQuestions = new Set<(event: BeforeUnloadEvent) => void>()
+
+function switchOffUnloadQuestions(): void {
+  for (const question of unloadQuestions) window.removeEventListener('beforeunload', question)
+  unloadQuestions.clear()
+}
+
+/**
+ * Reloads the page without the browser's unload question of any form with unsaved changes. Only for a reload the app
+ * forces because staying would leave the page in a wrong or unsafe state (another user signed in in another tab): the
+ * user could otherwise stay, and a Save would then write the previous user's form into the new user's settings. A
+ * reload the user asked for keeps the question and calls `window.location.reload()` itself.
+ */
+export function reloadWithoutAsking(): void {
+  switchOffUnloadQuestions()
+  window.location.reload()
+}
+
+/**
+ * Leaves for another address without the browser's unload question, for the same kind of case as `reloadWithoutAsking`:
+ * where staying could only keep a page the user cannot use (the payment screen covers the app and it ignores input).
+ */
+export function assignWithoutAsking(url: string): void {
+  switchOffUnloadQuestions()
+  window.location.assign(url)
+}
+
 /**
  * Unsaved edits are never thrown away silently. A settings page with a Save calls this once in its setup and shows
  * DiscardQuestion while `asking`: leaving the page (any in-app navigation, also to the same page for another item, and
@@ -52,7 +80,7 @@ export interface DiscardGuard {
  * closes and whatever waited on it goes ahead.
  *
  * While a save is on its way (`saving`), a leave or a switch waits for it without a question, and a second one joins
- * the same wait. Once the save ends it goes ahead when the form holds no changes any more, and asks only when it still
+ * the same wait; a question that was open when the save started closes and its leave waits too. Once the save ends it goes ahead when the form holds no changes any more, and asks only when it still
  * does (the save failed). A page that locks its form while saving can pass its own flag.
  *
  * After a save or delete the page leaves with `withoutAsking(() => router.push(...))`: the form may still count as
@@ -71,25 +99,11 @@ export interface DiscardGuard {
  *
  * Closing the tab or reloading in a browser asks the browser's own question while the form holds changes or a save is
  * on its way, which an unload would cut off (a `beforeunload` handler, present only then, so the back-forward cache
- * keeps working otherwise). A reload the app forces itself goes through `reloadWithoutAsking`. The desktop app gets
+ * keeps working otherwise). A reload or leave the app forces itself goes through `reloadWithoutAsking` or
+ * `assignWithoutAsking`. The desktop app gets
  * none: closing its window only hides it, and a web view's unload question is not reliable. Quitting the desktop app,
  * or the restart of an update, still loses unsaved settings.
  */
-/** The browser's unload question of every page that holds changes now, so a forced reload can switch them all off. */
-const unloadQuestions = new Set<(event: BeforeUnloadEvent) => void>()
-
-/**
- * Reloads the page without the browser's unload question of any form with unsaved changes. Only for a reload the app
- * forces because staying would leave the page in a wrong or unsafe state (another user signed in in another tab): the
- * user could otherwise stay, and a Save would then write the previous user's form into the new user's settings. A
- * reload the user asked for keeps the question and calls `window.location.reload()` itself.
- */
-export function reloadWithoutAsking(): void {
-  for (const question of unloadQuestions) window.removeEventListener('beforeunload', question)
-  unloadQuestions.clear()
-  window.location.reload()
-}
-
 export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
   const router = useRouter()
   const asking = ref(false)
@@ -194,11 +208,17 @@ export function useDiscardGuard(options: DiscardGuardOptions): DiscardGuard {
     { immediate: true },
   )
 
-  // The save a leave waited for ended: with the form saved it goes ahead, with changes left (it failed) it asks.
+  // A save started while the question was open (the user pressed Save instead of answering): the question closes and
+  // the leave waits for the save like one made during it. The save a leave waited for ended: with the form saved it
+  // goes ahead, with changes left (it failed) it asks.
   watch(
     () => Boolean(toValue(options.saving)),
     (saving) => {
-      if (saving || pending === null || asking.value) return
+      if (saving) {
+        asking.value = false
+        return
+      }
+      if (pending === null || asking.value) return
       if (toValue(options.dirty)) asking.value = true
       else settle(true)
     },
