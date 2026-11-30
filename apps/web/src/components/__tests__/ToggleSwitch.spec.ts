@@ -114,7 +114,7 @@ describe('ToggleSwitch', () => {
     button.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await view.vm.$nextTick()
     expect(view.emitted('update:modelValue')).toBeUndefined()
-    expect(rule('.toggle-switch[data-v-test]:disabled')).toMatch(/opacity:\s*0\.55/)
+    expect(rule('.toggle-switch[data-v-test]:disabled')).toMatch(/opacity:\s*0\.4;/)
   })
 
   it('stays focusable but refuses the change when locked, through aria-disabled', async () => {
@@ -129,6 +129,9 @@ describe('ToggleSwitch', () => {
     await button.trigger('click')
     expect(view.emitted('update:modelValue')).toBeUndefined()
     expect(button.attributes('aria-checked')).toBe('true')
+    // It looks unavailable too, dimmed as a disabled switch, so it does not look as if it would move.
+    expect(rule(".toggle-switch[aria-disabled='true'][data-v-test]")).toMatch(/opacity:\s*0\.4;/)
+    expect(rule(".toggle-switch[aria-disabled='true'][data-v-test]")).toBe(rule('.toggle-switch[data-v-test]:disabled'))
 
     await view.setProps({ locked: false })
     expect(button.attributes('aria-disabled')).toBeUndefined()
