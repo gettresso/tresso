@@ -223,6 +223,34 @@ describe('ConnectWhatsApp', () => {
     expect(place(0).attributes('aria-checked')).toBe('true')
   })
 
+  it('shows the place a yes is saving as picked while the switch runs, and the saved place again after a failure', async () => {
+    starts()
+    connects()
+    let finish!: (switched: boolean) => void
+    const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(() => {
+      wa.busy = 'mode'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    await toTheCode(wrapper)
+    wa.bridge = LINKED
+    await flushPromises()
+    const checked = () => wrapper.findAll('[role="radio"]').map((place) => place.attributes('aria-checked'))
+
+    await wrapper.findAll('[role="radio"]')[1]!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[role="alertdialog"]').findAll('button')[0]!.trigger('click')
+    expect(switchMode).toHaveBeenLastCalledWith('all', { copy: true })
+    // The question closed, the switch runs: All my devices reads as picked, not the place it leaves.
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
+    expect(checked()).toEqual(['false', 'true'])
+
+    wa.busy = null
+    finish(false)
+    await flushPromises()
+    expect(checked()).toEqual(['true', 'false'])
+  })
+
   it('keeps the words of a place outside its ring, the one part that dims while it cannot be picked', async () => {
     starts()
     connects()

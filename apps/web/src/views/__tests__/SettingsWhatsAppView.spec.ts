@@ -397,7 +397,7 @@ describe('SettingsWhatsAppView', () => {
     wa.busy = null
   })
 
-  it('keeps the focus on "Chats to bring in" while groups are turned on: locked, saying why, a second pick put back', async () => {
+  it('keeps the focus on "Chats to bring in" while groups are turned on: showing the pick, locked, saying why', async () => {
     let finish!: (saved: boolean) => void
     const setIncludeGroups = vi.spyOn(wa, 'setIncludeGroups').mockImplementation(() => {
       wa.busy = 'groups'
@@ -409,23 +409,62 @@ describe('SettingsWhatsAppView', () => {
     groups().element.focus()
     await groups().setValue('all')
     expect(setIncludeGroups).toHaveBeenCalledWith(true)
+    // It reads what is being saved, not the old value, and keeps the focus while locked.
+    expect(groups().element.value).toBe('all')
     expect(groups().attributes('aria-disabled')).toBe('true')
     expect(groups().attributes('disabled')).toBeUndefined()
     expect(document.activeElement).toBe(groups().element)
     expect(groups().attributes('aria-describedby')).toBe('wa-groups-note wa-saving')
-    // A pick while it is saved is put back and starts nothing.
-    await groups().setValue('all')
+    // A pick while it is saved is put back to what is being saved, and starts nothing (no question either).
+    await groups().setValue('direct')
+    expect(groups().element.value).toBe('all')
     expect(setIncludeGroups).toHaveBeenCalledTimes(1)
-    expect(groups().element.value).toBe('direct')
+    expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
 
+    // Refused: back to the saved setting, free again, the focus where it was, and the page says why.
+    wa.busy = null
+    wa.error = 'Tresso could not save this just now.'
+    finish(false)
+    await flushPromises()
+    expect(groups().element.value).toBe('direct')
+    expect(groups().attributes('aria-disabled')).toBeUndefined()
+    expect(groups().attributes('aria-describedby')).toBe('wa-groups-note')
+    expect(document.activeElement).toBe(groups().element)
+    expect(wrapper.get('.form-error').text()).toBe('Tresso could not save this just now.')
+
+    // Saved: the setting as saved.
+    await groups().setValue('all')
+    expect(groups().element.value).toBe('all')
     wa.config = { ...CONFIG, includeGroups: true }
     wa.busy = null
     finish(true)
     await flushPromises()
     expect(groups().element.value).toBe('all')
     expect(groups().attributes('aria-disabled')).toBeUndefined()
-    expect(groups().attributes('aria-describedby')).toBe('wa-groups-note')
     expect(document.activeElement).toBe(groups().element)
+  })
+
+  it('shows "Direct chats only" while the removal of the group chats is saved, and the saved setting after a failure', async () => {
+    let finish!: (saved: boolean) => void
+    const setIncludeGroups = vi.spyOn(wa, 'setIncludeGroups').mockImplementation(() => {
+      wa.busy = 'groups'
+      return new Promise((resolve) => (finish = resolve))
+    })
+    const wrapper = open()
+    const groups = () => wrapper.get<HTMLSelectElement>('#wa-groups')
+    await groups().setValue('direct')
+    // Asked first: the saved setting until the answer.
+    expect(groups().element.value).toBe('all')
+    await wrapper.get('[role="alertdialog"] .button-danger').trigger('click')
+    expect(setIncludeGroups).toHaveBeenCalledWith(false)
+    expect(groups().element.value).toBe('direct')
+    expect(groups().attributes('aria-disabled')).toBe('true')
+
+    wa.busy = null
+    finish(false)
+    await flushPromises()
+    expect(groups().element.value).toBe('all')
+    expect(groups().attributes('aria-disabled')).toBeUndefined()
   })
 
   it('lists the chats left out, and takes one back in', async () => {
@@ -511,7 +550,7 @@ describe('SettingsWhatsAppView', () => {
       expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
     })
 
-    it('keeps the focus on the place through a switch: locked while Copy saves, back on it after, locked while under way', async () => {
+    it('shows the place being saved in its select, locked while Copy saves, and focuses it again once switched', async () => {
       let finish!: (switched: boolean) => void
       const switchMode = vi.spyOn(wa, 'switchMode').mockImplementation(() => {
         wa.busy = 'mode'
@@ -522,34 +561,64 @@ describe('SettingsWhatsAppView', () => {
       place().element.focus()
       await place().setValue('all')
       await flushPromises()
+      // Asked first: the saved place until the answer.
+      expect(place().element.value).toBe('local')
       await wrapper.get('[role="alertdialog"]').findAll('button')[0]!.trigger('click')
       expect(switchMode).toHaveBeenCalledWith('all', { copy: true, keepGroups: false })
-      // Its own change is saved: locked, saying why.
+      // Its own change is saved: it reads the place being saved, locked, saying why.
+      expect(place().element.value).toBe('all')
       expect(place().attributes('aria-disabled')).toBe('true')
       expect(place().attributes('disabled')).toBeUndefined()
       expect(place().attributes('aria-describedby')).toBe('wa-place-note wa-saving')
+      // A pick meanwhile is put back to the place being saved, and asks nothing more.
+      await place().setValue('local')
+      await flushPromises()
+      expect(place().element.value).toBe('all')
+      expect(wrapper.findAll('[role="alertdialog"]')).toHaveLength(1)
 
-      // Saved while the server still takes the switch: the question closes and the focus is back on the place, which
-      // says what is under way and takes no pick until it is done.
-      wa.modeSwitch = { to: 'all', accountId: null, copy: true }
+      // Switched: the question closes and the focus is back on the place, free again.
+      wa.config = { ...CONFIG, mode: 'all' }
       wa.busy = null
       finish(true)
       await flushPromises()
       expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
       expect(document.activeElement).toBe(place().element)
+      expect(place().element.value).toBe('all')
+      expect(place().attributes('aria-disabled')).toBeUndefined()
+      expect(place().attributes('aria-describedby')).toBe('wa-place-note')
+      expect(switchMode).toHaveBeenCalledTimes(1)
+    })
+
+    it('shows the saved place again when the server did not take the switch yet, locked while it is under way', async () => {
+      let finish!: (switched: boolean) => void
+      vi.spyOn(wa, 'switchMode').mockImplementation(() => {
+        wa.busy = 'mode'
+        return new Promise((resolve) => (finish = resolve))
+      })
+      const wrapper = open()
+      const place = () => wrapper.get<HTMLSelectElement>('#wa-place')
+      await place().setValue('all')
+      await flushPromises()
+      await wrapper.get('[role="alertdialog"]').findAll('button')[0]!.trigger('click')
+      expect(place().element.value).toBe('all')
+
+      // Not taken yet: the switch stays marked and is tried again, so the place reads as saved and says what is under way.
+      wa.modeSwitch = { to: 'all', accountId: null, copy: true }
+      wa.busy = null
+      finish(false)
+      await flushPromises()
+      expect(place().element.value).toBe('local')
       expect(place().attributes('aria-disabled')).toBe('true')
       expect(place().attributes('aria-describedby')).toBe('wa-place-note wa-switching')
       expect(wrapper.get('#wa-switching').text()).toBe('Moving your WhatsApp chats to your Tresso server.')
       await place().setValue('all')
       await flushPromises()
       expect(place().element.value).toBe('local')
-      expect(wrapper.find('[role="alertdialog"]').exists()).toBe(false)
 
       wa.modeSwitch = null
       await flushPromises()
       expect(place().attributes('aria-disabled')).toBeUndefined()
       expect(place().attributes('aria-describedby')).toBe('wa-place-note')
-      expect(switchMode).toHaveBeenCalledTimes(1)
     })
 
     it('asks before removing the chats from the server, saying what goes', async () => {
