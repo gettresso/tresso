@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
 import type { NotificationChannel, NotificationSettings } from '@tresso/core'
-import { ApiError, errorMessage } from '@/api/errors'
+import { ApiError, serverSaid } from '@/api/errors'
 import { mailNotificationPatch, mailNotificationSchema, mailNotificationValues, type MailNotificationValues } from '@/forms/notifications'
 import { isDesktop } from '@/platform/desktop'
 import { currentSubscription, disableWebPush, enableWebPush, webPushSupported } from '@/platform/webPush'
@@ -25,6 +25,18 @@ const CHANNELS: Channel[] = [
 
 const NOT_SAVED = 'Your changes were not saved. Check your connection and save again.'
 const BLOCKED = 'Your browser blocks notifications for Tresso. Allow them in the browser settings.'
+const BROWSER_FAILED = 'This browser could not be set up. Check your connection and try again.'
+
+/**
+ * What to say when turning this browser on or off failed. The page's own sentences (webPush.ts and this file throw a
+ * plain Error with words written for the user) stay as they are. A failed request, or a browser part that gave up
+ * (a TypeError from fetch, a DOMException from the push service), says the server's reason when it gave one, else
+ * the plain sentence.
+ */
+function browserProblem(error: unknown): string {
+  if (error instanceof Error && error.constructor === Error) return error.message
+  return serverSaid(error) ?? BROWSER_FAILED
+}
 
 const auth = useAuthStore()
 
@@ -70,6 +82,11 @@ function setChannel(channel: NotificationChannel, on: boolean): void {
   edited()
 }
 
+/** A switch's description: its row's line, and while a save runs (the switch is locked) why it does not move. */
+function lockReason(line: string): string {
+  return saving.value ? `${line} notify-saving` : line
+}
+
 /** A change after a save makes the earlier "Saved." stale. */
 function edited(): void {
   message.value = ''
@@ -82,8 +99,9 @@ const submit = handleSubmit(async (current) => {
     applySaved(await auth.send<NotificationSettings>('PATCH', '/api/v1/notification-settings', mailNotificationPatch(current)))
     message.value = current.channels.length === 0 ? 'Saved. New mail no longer notifies you.' : 'Saved.'
   } catch (e) {
-    // A refusal the server explained says why; anything else (no connection, a server fault) is the shared line.
-    saveError.value = e instanceof ApiError && e.status < 500 ? `Your changes were not saved. ${errorMessage(e)}` : NOT_SAVED
+    // The server's own reason when it gave one; anything else (no connection, an answer without a reason) is the shared line.
+    const said = serverSaid(e)
+    saveError.value = said === null ? NOT_SAVED : `Your changes were not saved. ${said}`
     if (e instanceof ApiError) setErrors(e.violations)
   }
 })
@@ -134,7 +152,7 @@ async function switchBrowser(): Promise<void> {
     if (on && Notification.permission === 'denied') {
       browserBlocked.value = true
     } else {
-      browserError.value = errorMessage(e)
+      browserError.value = browserProblem(e)
     }
   } finally {
     browserBusy.value = false
@@ -152,17 +170,40 @@ async function loadSettings(): Promise<void> {
 }
 
 const channelList = ref<HTMLElement | null>(null)
+const retrying = ref(false)
+/** How often Try again failed: the row's sentence changes then, so its status says the outcome again. */
+const failedRetries = ref(0)
 
 /**
- * Reads the settings again from the attention row, which stays while it reads (so its button keeps the focus) and
- * again if the read fails. Once they are read the row goes, and the focus moves to the first switch, not to the page.
+ * Reads the settings again from the attention row, which stays while it reads (busy, a second press ignored, its button
+ * keeps the focus). A read that fails again says so in the row; once the settings are read the row goes, and the focus
+ * moves to the first switch, not to the page.
  */
 async function retry(): Promise<void> {
-  await loadSettings()
-  if (loadFailed.value) return
+  if (retrying.value) return
+  retrying.value = true
+  try {
+    await loadSettings()
+  } finally {
+    retrying.value = false
+  }
+  if (loadFailed.value) {
+    failedRetries.value += 1
+    return
+  }
   await nextTick()
   channelList.value?.querySelector<HTMLElement>('[role="switch"]')?.focus()
 }
+
+/**
+ * The row's sentence. While Try again reads, it is the first one again (and the row is aria-busy); a read that fails
+ * again turns it into "still", so the row's polite status changes and says the outcome after every press.
+ */
+const loadFailedText = computed(() =>
+  failedRetries.value === 0 || retrying.value
+    ? 'Your notification settings could not be loaded.'
+    : 'Your notification settings could still not be loaded. Check your connection and try again.',
+)
 
 onMounted(async () => {
   const reads: Promise<void>[] = [loadSettings()]
@@ -172,7 +213,7 @@ onMounted(async () => {
         try {
           browserOn.value = Notification.permission === 'granted' && (await currentSubscription()) !== null
         } catch (e) {
-          browserError.value = errorMessage(e)
+          browserError.value = browserProblem(e)
         }
       })(),
     )
@@ -197,14 +238,16 @@ onMounted(async () => {
 
     <p v-if="loading" class="state" role="status"><LogoLoader /> Loading your settings…</p>
     <template v-else>
-      <AttentionRow v-if="loadFailed" tone="danger" text="Your notification settings could not be loaded." action="Try again" @act="retry" />
+      <AttentionRow v-if="loadFailed" tone="danger" :text="loadFailedText" action="Try again" :aria-busy="retrying ? 'true' : undefined" @act="retry" />
       <AttentionRow v-if="saveError" tone="danger" :text="saveError" />
 
       <template v-if="saved">
+        <!-- Why the switches do not move while a save runs: read with each locked switch. -->
+        <span id="notify-saving" hidden>Your changes are being saved.</span>
         <section class="group" aria-labelledby="notify-channels">
           <h3 id="notify-channels" class="label">Notify me of new mail on</h3>
           <div ref="channelList" role="list" class="card">
-            <ListRow v-for="channel in CHANNELS" :key="channel.value" class="row">
+            <ListRow v-for="channel in CHANNELS" :key="channel.value" wrap>
               <template #mark><span class="tile"><AppIcon :name="channel.icon" :size="18" /></span></template>
               <template #title><span :id="`notify-${channel.value}`">{{ channel.label() }}</span></template>
               <template #line><span :id="`notify-${channel.value}-line`">{{ channel.hint }}</span></template>
@@ -212,7 +255,7 @@ onMounted(async () => {
                 <ToggleSwitch
                   :model-value="channels.includes(channel.value)"
                   :labelledby="`notify-${channel.value}`"
-                  :describedby="`notify-${channel.value}-line`"
+                  :describedby="lockReason(`notify-${channel.value}-line`)"
                   :locked="saving"
                   @update:model-value="(on: boolean) => setChannel(channel.value, on)"
                 />
@@ -222,31 +265,33 @@ onMounted(async () => {
         </section>
 
         <div role="list" aria-label="How notifications behave" class="card">
-          <ListRow class="row">
+          <ListRow wrap>
             <template #title><span id="notify-hold">Hold notifications while I am in a meeting</span></template>
             <template #line><span id="notify-hold-line">Focus blocks hold them too, and quiet hours make them silent.</span></template>
             <template #action>
-              <ToggleSwitch v-model="holdInMeetings" labelledby="notify-hold" describedby="notify-hold-line" :locked="saving" @update:model-value="edited" />
+              <ToggleSwitch v-model="holdInMeetings" labelledby="notify-hold" :describedby="lockReason('notify-hold-line')" :locked="saving" @update:model-value="edited" />
             </template>
           </ListRow>
-          <ListRow class="row">
+          <ListRow wrap>
             <template #title><span id="notify-previews">Show message content</span></template>
             <template #line>
-              <span id="notify-previews-line">Sender, subject and first words; on a phone these pass through Expo, Apple and Google unencrypted.</span>
+              <span id="notify-previews-line">Sender, subject and first words; on a phone these pass through Expo, Apple and Google unencrypted. Off, a
+                notification only says which account has new mail.</span
+              >
             </template>
             <template #action>
-              <ToggleSwitch v-model="previews" labelledby="notify-previews" describedby="notify-previews-line" :locked="saving" @update:model-value="edited" />
+              <ToggleSwitch v-model="previews" labelledby="notify-previews" :describedby="lockReason('notify-previews-line')" :locked="saving" @update:model-value="edited" />
             </template>
           </ListRow>
         </div>
       </template>
 
       <div v-if="browser" role="list" aria-label="This browser" class="card">
-        <ListRow class="row">
+        <ListRow wrap>
           <template #title>This browser</template>
           <template #line>
             <span aria-live="polite">{{
-              browserOn ? 'On. Notifications come here, also while Tresso is closed.' : 'Off. Turn it on only if you do not use the Tresso app on this computer.'
+              browserOn ? 'On. Notifications come here, also while Tresso is closed. If you also use the Tresso app here, you get each one twice.' : 'Off. Turn it on only if you do not use the Tresso app on this computer.'
             }}</span>
           </template>
           <template #action>
@@ -345,11 +390,6 @@ h2 {
   border-radius: var(--radius-panel);
   background: var(--paper);
   box-shadow: inset 0 0 0 1px var(--line);
-}
-/* A setting's title and its one sentence wrap rather than lose words (the privacy note above all). */
-.row :deep(.title),
-.row :deep(.line) {
-  white-space: normal;
 }
 .tile {
   display: flex;
