@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { MailAccount, MailAccountCheck, ProviderConnection, SuggestedServerSettings, SyncedMailAccount } from '@tresso/core'
+import { useAccountsStore } from '@/stores/accounts'
 import { useMailStore } from '@/stores/mail'
 import AddAccountView from '../AddAccountView.vue'
 
@@ -61,6 +62,8 @@ describe('connecting a mail account', () => {
   let busyChecks: number
   /** While set, a check answers with it (a Response) or fails with it (an Error) instead of `checkResult`. */
   let checkAnswer: Response | Error | null
+  /** Requests that fail: the first entry whose method and path start match answers (a Response) or throws (an Error). */
+  let failing: { method: string; path: string; answer: Response | Error }[]
   /** While set, creating an account waits for it. */
   let holdCreate: Promise<void> | null
   /** While set, the provider list waits for it. */
@@ -83,6 +86,7 @@ describe('connecting a mail account', () => {
     accounts = { 'acc-g': gmail, 'acc-1': created }
     holdCheck = null
     checkAnswer = null
+    failing = []
     holdCreate = null
     busyChecks = 0
     holdProviders = null
@@ -95,6 +99,9 @@ describe('connecting a mail account', () => {
         const method = init?.method ?? 'GET'
         const body = init?.body ? JSON.parse(String(init.body)) : undefined
         requests.push({ method, path: url.pathname + url.search, body })
+        const fails = failing.find((entry) => entry.method === method && url.pathname.startsWith(entry.path))
+        if (fails?.answer instanceof Error) throw fails.answer
+        if (fails) return fails.answer.clone()
         const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
         if (url.pathname === '/api/v1/mail-server-settings') {
           const address = url.searchParams.get('emailAddress') ?? ''
@@ -219,6 +226,28 @@ describe('connecting a mail account', () => {
     expect(requests.some((r) => r.path.startsWith('/api/v1/mail-server-settings'))).toBe(false)
   })
 
+  it('says the provider could not be looked up when offline, without the browser\'s words', async () => {
+    failing = [{ method: 'GET', path: '/api/v1/mail-server-settings', answer: new TypeError('Failed to fetch') }]
+    const wrapper = await mountView()
+
+    await enterAddress(wrapper, 'kim@company.example')
+
+    expect(dialog(wrapper).get('h1').text()).toBe('Connect a mail account')
+    expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
+    expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+  })
+
+  it('says the provider could not be looked up when the server failed, without the request line', async () => {
+    failing = [{ method: 'GET', path: '/api/v1/mail-server-settings', answer: new Response(null, { status: 502 }) }]
+    const wrapper = await mountView()
+
+    await enterAddress(wrapper, 'kim@company.example')
+
+    expect(dialog(wrapper).get('[role="alert"]').text()).toBe('Tresso could not look up how to connect this address. Check your connection and try again.')
+    expect(dialog(wrapper).text()).not.toContain('Request to')
+    expect(dialog(wrapper).text()).not.toContain('company.example')
+  })
+
   it('shows what it is doing while it finds the provider, and can be cancelled', async () => {
     const wrapper = await mountView()
     await dialog(wrapper).get('input[type="email"]').setValue('kim@company.example')
@@ -273,6 +302,24 @@ describe('connecting a mail account', () => {
       expect(dialog(wrapper).get('h1').text()).toBe('Connect Microsoft 365')
     })
 
+    it('says the sign-in page could not be opened, with the server\'s reason or what to do', async () => {
+      failing = [{ method: 'POST', path: '/api/v1/provider-authorizations', answer: new Response(JSON.stringify({ detail: 'Sign-in with Microsoft is turned off on this server.' }), { status: 503, headers: { 'Content-Type': 'application/json' } }) }]
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@company.example')
+      await button(wrapper, 'Continue in browser').trigger('click')
+      await settle()
+
+      expect(dialog(wrapper).get('.cf-danger-row').text()).toBe('Tresso could not open the sign-in page. Sign-in with Microsoft is turned off on this server.')
+
+      failing = [{ method: 'POST', path: '/api/v1/provider-authorizations', answer: new TypeError('Failed to fetch') }]
+      await button(wrapper, 'Continue in browser').trigger('click')
+      await settle()
+
+      expect(dialog(wrapper).get('.cf-danger-row').text()).toBe('Tresso could not open the sign-in page. Check your connection and try again.')
+      expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+      expect(opened).not.toHaveBeenCalled()
+    })
+
     it('asks for mail alone when calendars are switched off', async () => {
       const wrapper = await mountView()
       await enterAddress(wrapper, 'kim@gmail.com')
@@ -315,6 +362,20 @@ describe('connecting a mail account', () => {
 
       expect(requests.find((r) => r.method === 'PATCH')).toMatchObject({ path: '/api/v1/mail-accounts/acc-g', body: { displayName: 'Kim V.' } })
       expect(wrapper.router.currentRoute.value.name).toBe('account')
+    })
+
+    it('says the name could not be saved, without the request line', async () => {
+      const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1')
+      failing = [{ method: 'PATCH', path: '/api/v1/mail-accounts/', answer: new Response(null, { status: 500 }) }]
+
+      await dialog(wrapper).get('input:not([type])').setValue('Kim V.')
+      await button(wrapper, 'Done').trigger('click')
+      await settle()
+
+      expect(dialog(wrapper).get('h1').text()).toBe("You're connected")
+      expect(dialog(wrapper).text()).toContain('Tresso could not save the name. Check your connection and try again.')
+      expect(dialog(wrapper).text()).not.toContain('Request to')
+      expect(wrapper.router.currentRoute.value.name).toBe('settings-accounts-new')
     })
 
     it('shows the calendars that arrived, and offers them when they were not allowed', async () => {
@@ -506,17 +567,54 @@ describe('connecting a mail account', () => {
       await enterAddress(wrapper, 'kim@icloud.com')
       await failToConnect(wrapper)
 
-      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: null })
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Check your connection and try again.', detail: null })
       expect(dialog(wrapper).text()).not.toContain('Request to')
     })
 
-    it("puts the server's own reason for a failed request under the sentence", async () => {
+    it("puts our server's own reason for a failed request in the sentence", async () => {
       checkAnswer = new Response(JSON.stringify({ detail: 'Mail accounts are limited to 10.' }), { status: 403, headers: { 'Content-Type': 'application/json' } })
       const wrapper = await mountView()
       await enterAddress(wrapper, 'kim@icloud.com')
       await failToConnect(wrapper)
 
-      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: 'Mail accounts are limited to 10.' })
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Mail accounts are limited to 10.', detail: null })
+    })
+
+    it('says why when there were too many checks', async () => {
+      checkAnswer = new Response(JSON.stringify({ detail: 'Too many connection checks. Wait a few minutes, then try again.' }), { status: 429, headers: { 'Content-Type': 'application/json' } })
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Too many connection checks. Wait a few minutes, then try again.', detail: null })
+      expect(dialog(wrapper).text()).not.toContain('Try again in a moment')
+    })
+
+    it('moves focus to the failure row when there is no field to fix', async () => {
+      checkResult = { emailAddress: 'kim@icloud.com', imap: 'unreachable', smtp: 'not_checked', folders: null, detail: 'Connection timed out' }
+      const wrapper = await mountView('/settings/accounts/new', { attach: true })
+      // jsdom has no modal dialogs: open it as showModal would, so what is inside can take focus.
+      dialog(wrapper).element.setAttribute('open', '')
+      await enterAddress(wrapper, 'kim@icloud.com')
+      await failToConnect(wrapper)
+
+      const row = dialog(wrapper).get('.cf-danger-row')
+      expect(row.attributes('tabindex')).toBe('-1')
+      expect(document.activeElement).toBe(row.element)
+      wrapper.unmount()
+    })
+
+    it('says in the row that an address from the first step is connected by now', async () => {
+      const wrapper = await mountView()
+      await enterAddress(wrapper, 'kim@icloud.com')
+      // Connected meanwhile, in another tab say.
+      useAccountsStore().accounts.push({ ...created, emailAddress: 'kim@icloud.com' })
+      await dialog(wrapper).get('input[type="password"]').setValue('abcd-efgh-ijkl-mnop')
+      await dialog(wrapper).get('form').trigger('submit')
+      await settle()
+
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. This address is already connected. You find it under Settings, Accounts.', detail: null })
+      expect(requests.some((r) => r.path === '/api/v1/mail-account-checks')).toBe(false)
     })
 
     it('says a network failure in a plain sentence, without the browser\'s words', async () => {
@@ -525,7 +623,7 @@ describe('connecting a mail account', () => {
       await enterAddress(wrapper, 'kim@icloud.com')
       await failToConnect(wrapper)
 
-      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: null })
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Check your connection and try again.', detail: null })
       expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
     })
 
@@ -538,7 +636,7 @@ describe('connecting a mail account', () => {
       await enterAddress(wrapper, 'kim@icloud.com')
       await failToConnect(wrapper)
 
-      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. Try again in a moment.', detail: 'This address cannot be used.' })
+      expect(failureRow(wrapper)).toEqual({ sentence: 'Tresso could not connect this account. This address cannot be used.', detail: null })
       expect(dialog(wrapper).text().split('This address cannot be used.')).toHaveLength(2)
     })
 
@@ -715,6 +813,37 @@ describe('connecting a mail account', () => {
       expect(requests.some((r) => r.method === 'POST' && r.path === '/api/v1/mail-accounts')).toBe(true)
       expect(requests.find((r) => r.method === 'DELETE')?.path).toBe('/api/v1/mail-accounts/acc-1')
     })
+
+    for (const [kind, answer, sentence] of [
+      ['a server error', () => new Response(null, { status: 500 }), 'The account was created before the cancel arrived and could not be removed. Remove it under Settings, Accounts.'],
+      ['a network failure', () => new TypeError('Failed to fetch'), 'The account was created before the cancel arrived and could not be removed. Remove it under Settings, Accounts.'],
+      [
+        'a reason from the server',
+        () => new Response(JSON.stringify({ detail: 'The account is still being set up.' }), { status: 409, headers: { 'Content-Type': 'application/json' } }),
+        'The account was created before the cancel arrived and could not be removed. The account is still being set up. Remove it under Settings, Accounts.',
+      ],
+    ] as const) {
+      it(`says plainly when an account whose creation was cancelled could not be removed (${kind})`, async () => {
+        let release: () => void = () => {}
+        holdCreate = new Promise((resolve) => (release = resolve))
+        failing = [{ method: 'DELETE', path: '/api/v1/mail-accounts/', answer: answer() }]
+        const wrapper = await mountView()
+        await enterAddress(wrapper, 'kim@fastmail.com')
+        await dialog(wrapper).get('input[type="password"]').setValue('secret')
+        await dialog(wrapper).get('form').trigger('submit')
+        await settle()
+
+        await button(wrapper, 'Cancel').trigger('click')
+        release()
+        await settle()
+
+        expect(requests.find((r) => r.method === 'DELETE')?.path).toBe('/api/v1/mail-accounts/acc-1')
+        expect(dialog(wrapper).get('h1').text()).toBe('Set up manually')
+        expect(dialog(wrapper).get('.cf-danger-row .banner-text').text()).toBe(sentence)
+        expect(dialog(wrapper).text()).not.toContain('Request to')
+        expect(dialog(wrapper).text()).not.toContain('Failed to fetch')
+      })
+    }
 
     it('waits quietly for a check of the same user that is still running on the server', async () => {
       busyChecks = 2

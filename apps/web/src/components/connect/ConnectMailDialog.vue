@@ -21,7 +21,7 @@ import {
   type ServerSettings,
   type SuggestedServerSettings,
 } from '@tresso/core'
-import { ApiError, errorMessage, serverSaid } from '@/api/errors'
+import { ApiError, serverSaid } from '@/api/errors'
 import { displayNameSchema, emailSchema, EMAIL_MESSAGE, fieldErrors, manualSchema } from '@/forms/accounts'
 import { isDesktop, openInBrowser } from '@/platform/desktop'
 import { useAccountsStore } from '@/stores/accounts'
@@ -78,6 +78,8 @@ const EYEBROWS: Record<Step, string> = {
 /** Where Back goes when the way here is not known (a sign-in that came back to a fresh page). */
 const BACK_FALLBACK: Partial<Record<Step, Step>> = { oauth: 'email', picker: 'email', manual: 'picker', 'app-password': 'email', checking: 'manual' }
 const ALREADY_CONNECTED = 'This address is already connected. You find it under Settings, Accounts.'
+/** What follows a failure sentence when the server gave no reason: the request most likely did not reach it. */
+const NO_REASON = 'Check your connection and try again.'
 const EXCHANGE_LEAD = 'Exchange servers often have IMAP turned off. Ask your IT team for the IMAP and SMTP settings and enter them below.'
 /** How long the detecting and checking rows take at least, so each one can be read. */
 const ROW_MS = 300
@@ -209,7 +211,7 @@ async function detect(): Promise<void> {
   } catch (e) {
     if (id !== run) return
     step.value = 'email'
-    emailError.value = e instanceof ApiError && e.violations.emailAddress ? EMAIL_MESSAGE : errorMessage(e)
+    emailError.value = e instanceof ApiError && e.violations.emailAddress ? EMAIL_MESSAGE : failure('Tresso could not look up how to connect this address.', e)
     return
   }
   if (id !== run) return
@@ -389,7 +391,7 @@ async function openSignIn(fresh = false): Promise<void> {
   try {
     started = await prepareSignIn()
   } catch (e) {
-    oauthError.value = errorMessage(e)
+    oauthError.value = failure('Tresso could not open the sign-in page.', e)
     busy.value = false
     return
   }
@@ -451,7 +453,7 @@ async function applySignIn(result: ProviderConnection): Promise<void> {
       addressGiven.value = true
       await showConnected(account, { existing: outcome.existing, refused: outcome.calendars === 'refused' })
     } catch (e) {
-      oauthError.value = errorMessage(e)
+      oauthError.value = failure('Tresso could not load the account you signed in with.', e)
       step.value = 'oauth'
     }
     return
@@ -499,7 +501,7 @@ async function finishFromRoute(): Promise<void> {
   try {
     result = await accounts.finishProviderSignIn(query)
   } catch (e) {
-    oauthError.value = errorMessage(e)
+    oauthError.value = failure('Tresso could not finish the sign-in.', e)
     choice.value = query.provider === 'google' ? 'google' : 'm365'
     history.value = ['email']
     step.value = 'oauth'
@@ -546,6 +548,8 @@ function connectAppPassword(): void {
   }
   if (alreadyConnected(address.value)) {
     emailError.value = ALREADY_CONNECTED
+    // The address came from the first step: this step has no field to show it under, so the row says it.
+    if (addressGiven.value) showFormError(`Tresso could not connect this account. ${ALREADY_CONNECTED}`, null)
     return
   }
   const secret = normalizeAppPassword(appPassword.value)
@@ -567,7 +571,7 @@ const password = ref('')
 const manualErrors = ref<Record<string, string>>({})
 const check = ref<MailAccountCheck | null>(null)
 const formError = ref<string | null>(null)
-/** The server's own words about the failure in `formError`, when it gave some; shown under the sentence in small type. */
+/** The mail server's own words from a failed check, when it gave some; shown under the sentence in small type. */
 const formDetail = ref<string | null>(null)
 
 /** A failure of the whole form step: one plain sentence, and the server's own words under it when it gave some. */
@@ -701,7 +705,8 @@ async function removeCancelled(account: MailAccount): Promise<void> {
   try {
     await accounts.remove(account.id)
   } catch (e) {
-    showFormError('The account was created before the cancel arrived and could not be removed. Remove it under Settings, Accounts.', serverSaid(e))
+    const said = serverSaid(e)
+    showFormError(`The account was created before the cancel arrived and could not be removed.${said ? ` ${said}` : ''} Remove it under Settings, Accounts.`, null)
   }
 }
 
@@ -714,8 +719,16 @@ function checkFailure(result: MailAccountCheck): string {
   return `Tresso could not reach ${description.value.company}'s ${side} mail server. Try again in a moment.`
 }
 
-/** A request of a form step that failed without field problems: our sentence, never the request line. */
-const REQUEST_FAILED = 'Tresso could not connect this account. Try again in a moment.'
+/**
+ * A failed request in one plain sentence of the dialog's own that says what failed, then the server's reason when it
+ * gave one (our API's reasons are sentences for people), else what to do. Never the request line or the browser's own
+ * words for a network failure.
+ */
+function failure(lead: string, e: unknown): string {
+  return `${lead} ${serverSaid(e) ?? NO_REASON}`
+}
+
+const CONNECT_FAILED = 'Tresso could not connect this account.'
 
 function failedRequest(e: unknown, from: FormStep): void {
   if (e instanceof ApiError && Object.keys(e.violations).length > 0) {
@@ -733,15 +746,15 @@ function failedRequest(e: unknown, from: FormStep): void {
       return
     }
     // The app password step has a field only for the address, and only when it asks for it there; whatever has no
-    // field of its own goes under the sentence, so no message shows twice.
+    // field of its own goes in the row's sentence, so no message shows twice.
     const shownAtField = !addressGiven.value
     const unshown = Object.entries(e.violations)
       .filter(([path]) => !(path === 'emailAddress' && shownAtField))
       .map(([, message]) => message)
-    if (unshown.length > 0) showFormError(REQUEST_FAILED, unshown.join(' '))
+    if (unshown.length > 0) showFormError(`${CONNECT_FAILED} ${unshown.join(' ')}`, null)
     return
   }
-  showFormError(REQUEST_FAILED, serverSaid(e))
+  showFormError(failure(CONNECT_FAILED, e), null)
 }
 
 /** The name on sent mail to start from: the user's own name, else the address before the @. */
@@ -812,7 +825,7 @@ async function saveName(): Promise<boolean> {
     connected.value = await accounts.update(account.id, { displayName: parsed.data })
     return true
   } catch (e) {
-    nameError.value = e instanceof ApiError && e.violations.displayName ? e.violations.displayName : errorMessage(e)
+    nameError.value = e instanceof ApiError && e.violations.displayName ? e.violations.displayName : failure('Tresso could not save the name.', e)
     return false
   }
 }
@@ -830,7 +843,7 @@ async function allowCalendars(): Promise<void> {
       calendarsInBrowser.value = true
     }
   } catch (e) {
-    successError.value = errorMessage(e)
+    successError.value = failure('Tresso could not open the calendar sign-in.', e)
   } finally {
     busy.value = false
   }

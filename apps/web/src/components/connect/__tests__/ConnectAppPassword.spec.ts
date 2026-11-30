@@ -167,6 +167,24 @@ describe('ConnectAppPassword', () => {
     expect(document.activeElement).toBe(wrapper.get('input[type="password"]').element)
   })
 
+  it('hands focus on to the failure row when there is no field to fix', async () => {
+    const wrapper = mountStep({ formError: "Tresso could not reach Apple's incoming mail server. Try again in a moment." }, { attach: true })
+    ;(wrapper.get('h1').element as HTMLElement).focus()
+    await flushPromises()
+
+    const row = wrapper.get('.cf-danger-row')
+    expect(row.attributes('tabindex')).toBe('-1')
+    expect(document.activeElement).toBe(row.element)
+  })
+
+  it('prefers the field to fix over the failure row', async () => {
+    const wrapper = mountStep({ formError: 'Tresso could not connect this account. Check your connection and try again.', passwordError: 'refused' }, { attach: true })
+    ;(wrapper.get('h1').element as HTMLElement).focus()
+    await flushPromises()
+
+    expect(document.activeElement).toBe(wrapper.get('input[type="password"]').element)
+  })
+
   it('leaves focus at the heading when nothing needs fixing', async () => {
     const wrapper = mountStep({}, { attach: true })
     ;(wrapper.get('h1').element as HTMLElement).focus()

@@ -22,7 +22,7 @@ const props = defineProps<{
   errors: Record<string, string>
   check: MailAccountCheck | null
   formError: string | null
-  /** The server's own words about the failure in `formError`, when it gave some. */
+  /** The mail server's own words from a failed check, when it gave some: shown under the sentence, in small type. */
   formDetail: string | null
   allowUnencrypted: boolean
   busy: boolean
@@ -96,9 +96,13 @@ const detail = computed(() => (banner.value !== null && props.check?.detail ? pr
 const failedSide = computed(() => (failure.value !== null && !(failure.value.side === 'imap' && failure.value.status === 'auth_failed') ? failure.value.side : null))
 const passwordError = computed(() => props.errors.password ?? (failure.value?.side === 'imap' && failure.value.status === 'auth_failed' ? 'The mail server did not accept this username or password.' : null))
 
-/** After a check or a validation that failed, the first field to fix takes focus, so typing goes straight there. */
+/**
+ * After a check or a validation that failed, the first field to fix takes focus, so typing goes straight there. With
+ * no field to fix (the server was not reached, the request failed), the banner does, so it is read in full.
+ */
 function focusFirstWrong(): void {
-  form.value?.querySelector<HTMLElement>('input[aria-invalid="true"], select[aria-invalid="true"]')?.focus()
+  const target = form.value?.querySelector<HTMLElement>('input[aria-invalid="true"], select[aria-invalid="true"]') ?? form.value?.querySelector<HTMLElement>('.cf-danger-row')
+  target?.focus()
 }
 
 // The dialog focuses the heading of every step it shows (one tick after the step changed); a step that comes back with
@@ -117,7 +121,7 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
       <p class="cf-lead">{{ lead }}</p>
     </div>
     <p v-if="note" class="cf-info">{{ note }}</p>
-    <div v-if="banner || addressError || formError" class="cf-danger-row top" role="alert">
+    <div v-if="banner || addressError || formError" class="cf-danger-row top" role="alert" tabindex="-1">
       <AppIcon class="banner-icon" name="error" :size="16" />
       <span class="banner-lines">
         <template v-if="banner">

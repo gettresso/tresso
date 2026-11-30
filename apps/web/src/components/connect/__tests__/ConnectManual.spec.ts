@@ -324,12 +324,26 @@ describe('ConnectManual', () => {
     expect(wrapper.find('.cf-technical').exists()).toBe(false)
   })
 
-  it("puts the server's own words about a failed request under its sentence", async () => {
-    const wrapper = await mountStep({ formError: 'Tresso could not connect this account. Try again in a moment.', formDetail: 'Mail accounts are limited to 10.' })
+  it("puts the mail server's own words under the sentence", async () => {
+    const wrapper = await mountStep({ formError: 'Tresso could not reach the server. Try again in a moment.', formDetail: 'Connection timed out' })
 
     expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
-    expect(wrapper.get('.cf-danger-row .banner-text').text()).toBe('Tresso could not connect this account. Try again in a moment.')
-    expect(wrapper.get('.cf-danger-row .cf-technical').text()).toBe('Mail accounts are limited to 10.')
+    expect(wrapper.get('.cf-danger-row .banner-text').text()).toBe('Tresso could not reach the server. Try again in a moment.')
+    expect(wrapper.get('.cf-danger-row .cf-technical').text()).toBe('Connection timed out')
+  })
+
+  it('moves focus to the banner when a failure has no field to fix', async () => {
+    const wrapper = await mountStep({ formError: 'Tresso could not connect this account. Check your connection and try again.' })
+    const row = wrapper.get('.cf-danger-row')
+
+    expect(row.attributes('tabindex')).toBe('-1')
+    expect(document.activeElement).toBe(row.element)
+  })
+
+  it('moves focus to the field to fix rather than the banner when there is one', async () => {
+    const wrapper = await mountStep({ check: check({ imap: 'auth_failed', smtp: 'not_checked' }), formError: 'Tresso could not connect this account. Check your connection and try again.' })
+
+    expect(document.activeElement).toBe(wrapper.get('input[type="password"]').element)
   })
 
   it('keeps the password from being filled or saved by password managers', async () => {
