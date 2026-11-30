@@ -104,6 +104,8 @@ describe('SettingsSmartInboxEditView', () => {
         { path: '/settings/smart-inboxes', name: 'settings-smart-inboxes', component: ListStub },
         { path: '/settings/smart-inboxes/:smartInboxId', name: 'settings-smart-inbox', component: SettingsSmartInboxEditView },
         { path: '/settings/batches', name: 'settings-batches', component: { template: '<p>batches</p>' } },
+        // A lazy page whose chunk cannot be loaded (offline, or removed by a deploy): its navigation throws.
+        { path: '/settings/broken', name: 'settings-broken', component: () => Promise.reject(new Error('Failed to fetch dynamically imported module')) },
       ],
     })
   })
@@ -999,6 +1001,74 @@ describe('SettingsSmartInboxEditView', () => {
       expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(true)
       expect(discardQuestion(page).exists()).toBe(false)
       expect(active()).toBe(remove.element)
+    })
+
+    it('returns to the list when the leave a delete let go could not load its page', async () => {
+      const page = await mountFor('invoices')
+      await startHeldDelete(page)
+
+      const left = router.push({ name: 'settings-broken' }).catch(() => 'failed')
+      await settle()
+      release!()
+      expect(await left).toBe('failed')
+      await settle()
+
+      expect(requests).toEqual([{ method: 'DELETE', path: '/api/v1/smart-inboxes/invoices', body: undefined }])
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+      expect(page.find('.confirm[role="alertdialog"]').exists()).toBe(false)
+    })
+
+    it('treats another smart inbox opened by a leave the delete held as a page of its own', async () => {
+      const page = await mountFor('invoices')
+      await startHeldDelete(page)
+
+      const left = router.push({ name: 'settings-smart-inbox', params: { smartInboxId: 'newsletters' } })
+      await settle()
+      release!()
+      expect(await left).toBeUndefined()
+      await settle()
+      expect(router.currentRoute.value.params.smartInboxId).toBe('newsletters')
+      expect((page.get('#smart-inbox-name').element as HTMLInputElement).value).toBe('Newsletters')
+
+      // Deleted on another device: this page closes, as it does for any smart inbox gone elsewhere.
+      const mail = useMailStore()
+      mail.smartInboxes = mail.smartInboxes.filter((smartInbox) => smartInbox.id !== 'invoices' && smartInbox.id !== 'newsletters')
+      await settle()
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    })
+  })
+
+  describe('when a navigation cannot load its page', () => {
+    it('forgets it, so the next save still returns to the list', async () => {
+      const page = await mountFor('invoices')
+
+      expect(await router.push({ name: 'settings-broken' }).catch(() => 'failed')).toBe('failed')
+      await settle()
+      expect(router.currentRoute.value.name).toBe('settings-smart-inbox')
+
+      await page.get('#smart-inbox-name').setValue('Bills')
+      await submit(page)
+
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+    })
+
+    it('returns to the list after a save when the leave it let go could not load its page', async () => {
+      answer = 'held'
+      const page = await mountFor('invoices')
+      await page.get('#smart-inbox-name').setValue('Bills')
+      await page.get('form').trigger('submit')
+      await settle()
+
+      const left = router.push({ name: 'settings-broken' }).catch(() => 'failed')
+      await settle()
+      release!()
+      expect(await left).toBe('failed')
+      await settle()
+
+      expect(requests).toEqual([{ method: 'PATCH', path: '/api/v1/smart-inboxes/invoices', body: { name: 'Bills' } }])
+      expect(router.currentRoute.value.name).toBe('settings-smart-inboxes')
+      expect(active()?.textContent).toBe('Edit Invoices')
     })
   })
 })

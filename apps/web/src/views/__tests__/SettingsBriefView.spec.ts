@@ -194,7 +194,11 @@ describe('SettingsBriefView', () => {
     await phone.trigger('click')
     expect(phone.attributes('aria-checked')).toBe('false')
     expect(view.get('#brief-time').attributes('disabled')).toBeDefined()
-    expect(view.get('#brief-time').element.closest('.dim')).not.toBeNull()
+    // Only the time field dims (disabled, 0.4); its row's label and line stay at full strength.
+    for (let parent = view.get('#brief-time').element.parentElement; parent !== null; parent = parent.parentElement) {
+      expect(parent.classList.contains('dim')).toBe(false)
+      expect(parent.style.opacity).toBe('')
+    }
     // The channel rows are not dimmed as a whole: only the locked switches are, by themselves (0.4), so the rows' text
     // stays at full strength. No ancestor of a switch carries a dim or an opacity of its own.
     expect(view.get('section').classes()).not.toContain('dim')
@@ -490,10 +494,11 @@ describe('SettingsBriefView', () => {
     const css = source.slice(source.indexOf('<style'))
 
     expect(css).toMatch(/\.save\[aria-disabled='true'\] \{\s*opacity: 0\.4;/)
-    expect(css).toMatch(/\.time\[readonly\]:not\(:disabled\) \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).toMatch(/\.time:disabled,\s*\.time\[readonly\] \{\s*opacity: 0\.4;\s*cursor: default;/)
+    expect(css).not.toMatch(/opacity: 0\.5/)
   })
 
-  it('does not dim the time a second time when a save runs while the brief is off (its row is dimmed already)', async () => {
+  it('dims only the time field when a save runs while the brief is off, once, never its row', async () => {
     const view = await mountView()
     await view.get('#brief-enabled').trigger('click')
     holdPut = () => undefined
@@ -503,9 +508,11 @@ describe('SettingsBriefView', () => {
     const time = view.get('#brief-time')
     expect(time.attributes('readonly')).toBeDefined()
     expect(time.attributes('disabled')).toBeDefined()
-    expect(time.element.closest('.dim')).not.toBeNull()
-    // The read-only dim is for a time that can be edited otherwise; this one is unavailable and dimmed by its row.
-    expect(time.element.matches('.time[readonly]:not(:disabled)')).toBe(false)
+    // Disabled and read only at once fall under the one rule of the field: dimmed once, no ancestor dims on top.
+    expect(time.element.matches('.time:disabled, .time[readonly]')).toBe(true)
+    for (let parent = time.element.parentElement; parent !== null; parent = parent.parentElement) {
+      expect(parent.classList.contains('dim')).toBe(false)
+    }
 
     holdPut(new Response(JSON.stringify({ ...stored, enabled: false })))
     await settle()

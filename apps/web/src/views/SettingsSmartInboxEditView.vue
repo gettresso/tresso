@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter, type RouteLocationNormalized, type RouteLocationRaw } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { toTypedSchema } from '@vee-validate/zod'
@@ -104,9 +104,20 @@ function describedWhileSaving(...ids: (string | null | undefined)[]): string | u
  * The user's own navigation away from this page that has not ended yet (a link, the settings menu, Back or Forward in
  * the browser), held by the question about the changes, by a save or by a delete. When a save or a delete that it
  * waited for succeeds, that navigation goes ahead with its own kind (push, replace, Back) and the page does not go
- * back to the list by itself. It is forgotten once it ends, whether it arrived, was stopped or was replaced.
+ * back to the list by itself. It is forgotten once it ends, whether it arrived, was stopped, was replaced or failed
+ * (a page that could not be loaded); `ended` settles then, so the page can still leave when it did not go.
  */
-let heldLeave: RouteLocationNormalized | null = null
+interface HeldLeave {
+  to: RouteLocationNormalized
+  ended: Promise<void>
+  end: () => void
+}
+let heldLeave: HeldLeave | null = null
+/** The page is gone (it left, or the app signed out): nothing waits on it any more. */
+let unmounted = false
+onBeforeUnmount(() => {
+  unmounted = true
+})
 /** Navigations this page starts itself (back to the list after a save or a delete): they are not the user's. */
 let leavingOnPurpose = 0
 /** While a delete runs: its outcome, which a leave asked for meanwhile waits for (true once it deleted). */
@@ -116,20 +127,37 @@ function holdLeave(to: RouteLocationNormalized): true | Promise<boolean> {
   if (leavingOnPurpose > 0) {
     return true
   }
-  heldLeave = to
+  let end!: () => void
+  const ended = new Promise<void>((resolve) => {
+    end = resolve
+  })
+  heldLeave = { to, ended, end }
   // A delete on its way: the leave goes once the smart inbox is deleted, and is dropped when the delete failed.
   return deleteOutcome ?? true
 }
 // Registered before the guard, so they see a navigation before the guard holds it, and a delete holds it first.
 onBeforeRouteLeave((to) => holdLeave(to))
 onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : holdLeave(to)))
-onScopeDispose(
-  router.afterEach((to) => {
-    if (to === heldLeave) {
-      heldLeave = null
-    }
-  }),
-)
+function leaveEnded(to: RouteLocationNormalized): void {
+  if (heldLeave !== null && heldLeave.to === to) {
+    heldLeave.end()
+    heldLeave = null
+  }
+}
+// A navigation ends in afterEach, or in onError when it threw (vue-router skips afterEach then).
+onScopeDispose(router.afterEach((to) => leaveEnded(to)))
+onScopeDispose(router.onError((_error, to) => leaveEnded(to)))
+
+/**
+ * Once the user's navigation that a save or a delete let go has ended: when it did not take the page away from where
+ * it was (it failed, or another guard stopped it), the page leaves this form for the list as it would have.
+ */
+async function leaveUnlessGone(held: HeldLeave, from: string, focusOn: string | null): Promise<void> {
+  await held.ended
+  if (!unmounted && router.currentRoute.value.fullPath === from) {
+    await leave(focusOn)
+  }
+}
 
 /**
  * Changes are never thrown away silently: leaving the page (Cancel, Back, the settings menu, any in-app navigation)
@@ -205,6 +233,10 @@ watch(
     }
     const switched = previous === undefined || previous[0] !== id.value || previous[1] === null
     if (switched) {
+      // Another smart inbox opened here (a leave a delete held): this page is no longer deleting the one it had.
+      if (previous !== undefined && previous[0] !== id.value) {
+        removing = false
+      }
       reset()
       return
     }
@@ -329,8 +361,10 @@ const submit = handleSubmit(
   async (current) => {
     saving.value = true
     failure.value = null
+    const from = router.currentRoute.value.fullPath
+    let target = id.value
+    let waitFor: HeldLeave | null = null
     try {
-      let target = id.value
       if (isNew.value) {
         target = (await store.create(current)).id
       } else {
@@ -343,10 +377,10 @@ const submit = handleSubmit(
       resetForm({ values: current })
       // A navigation of the user's waits for this save (asked during it, or held by the question when Save was pressed):
       // the guard lets it go now that the form is saved, with its own kind, and the page does not go to the list.
-      if (heldLeave !== null) {
-        return
+      waitFor = heldLeave
+      if (waitFor === null) {
+        await leave(target)
       }
-      await leave(target)
     } catch (e) {
       // What the server refused shows on its field; anything else is the one red row.
       const violations = e instanceof ApiError ? e.violations : {}
@@ -358,6 +392,9 @@ const submit = handleSubmit(
     } finally {
       // After a failure a leave that waited is answered by the question about the changes that are left.
       saving.value = false
+    }
+    if (waitFor !== null) {
+      await leaveUnlessGone(waitFor, from, target)
     }
   },
   () => void focusFirstInvalid(),
@@ -414,16 +451,19 @@ async function remove(): Promise<void> {
   deleteOutcome = new Promise<boolean>((resolve) => {
     decide = resolve
   })
+  const from = router.currentRoute.value.fullPath
+  let waitFor: HeldLeave | null = null
   try {
     await store.remove(id.value)
-    if (heldLeave !== null) {
+    waitFor = heldLeave
+    if (waitFor !== null) {
       // The user asked to go elsewhere meanwhile: that navigation goes now, with nothing left to ask about.
       resetForm()
-      decide(true)
-      return
     }
     decide(true)
-    await leave(null)
+    if (waitFor === null) {
+      await leave(null)
+    }
   } catch (e) {
     removing = false
     // A leave asked meanwhile is dropped. The question stays, with focus on its Delete button, so it can be tried
@@ -433,6 +473,9 @@ async function remove(): Promise<void> {
   } finally {
     deleteOutcome = null
     deleting.value = false
+  }
+  if (waitFor !== null) {
+    await leaveUnlessGone(waitFor, from, null)
   }
 }
 

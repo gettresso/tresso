@@ -909,6 +909,42 @@ describe('SettingsSignaturesView', () => {
       })
     })
 
+    for (const how of ['another signature', 'New signature'] as const) {
+      it(`keeps "Saved." when ${how} waited on the question and Save was pressed instead`, async () => {
+        const w = await mountView()
+        await w.get('textarea').setValue('<p>Support desk</p>')
+        afterSync = () => {
+          mail.signatures = [signature('sig-support', 'Support', '<p>Support desk</p>'), mail.signatures[1]!]
+        }
+        await (how === 'New signature' ? w.get('button.new') : option(w, 1)).trigger('click')
+        await settle()
+        expect(question(w).exists()).toBe(true)
+
+        await w.get('form').trigger('submit')
+        await settle()
+
+        expect(question(w).exists()).toBe(false)
+        expect(requests.filter((r) => r.method !== 'GET')).toEqual([{ method: 'PATCH', path: '/api/v1/signatures/sig-support', body: { html: '<p>Support desk</p>' } }])
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe(how === 'New signature' ? 'New signatureNot saved yet' : 'WorkDefault for 1 account')
+        expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+      })
+    }
+
+    it('clears an earlier result on a plain switch without a save', async () => {
+      const w = await mountView()
+      await w.get('textarea').setValue('<p>Support desk</p>')
+      afterSync = () => {
+        mail.signatures = [signature('sig-support', 'Support', '<p>Support desk</p>'), mail.signatures[1]!]
+      }
+      await w.get('form').trigger('submit')
+      await settle()
+      expect(status(w)).toBe('Saved. Scripts and external styles were removed.')
+
+      await option(w, 1).trigger('click')
+      await settle()
+      expect(status(w)).toBe('')
+    })
+
     it('keeps the Delete question and the focus when a sync brings a new copy, and follows the new copy', async () => {
       const w = await mountView()
       await chooseDelete(w)
@@ -966,6 +1002,38 @@ describe('SettingsSignaturesView', () => {
         await settle()
         expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
         expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
+      })
+
+      it('holds a leave until the delete is done, then lets it go', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+
+        const left = router.push('/inbox')
+        await settle()
+        expect(router.currentRoute.value.path).toBe('/settings/signatures')
+
+        release()
+        expect(await left).toBeUndefined()
+        await settle()
+        expect(router.currentRoute.value.path).toBe('/inbox')
+        expect(requests.filter((r) => r.method !== 'GET')).toEqual([{ method: 'DELETE', path: '/api/v1/signatures/sig-support', body: undefined }])
+      })
+
+      it('drops a leave asked for during a delete that failed, and shows the failure', async () => {
+        const w = await mountView()
+        const release = await startHeldDelete(w)
+
+        const left = router.push('/inbox')
+        await settle()
+        offline = true
+        release()
+        expect(await left).toBeDefined()
+        await settle()
+
+        expect(router.currentRoute.value.path).toBe('/settings/signatures')
+        expect(w.get('.attention').text()).toBe('The signature was not deleted. Check your connection and try again.')
+        expect(w.find('.confirm[role="alertdialog"]').exists()).toBe(true)
+        expect(w.get('[role="option"][aria-selected="true"]').text()).toBe('SupportDefault for 1 account')
       })
 
       it('opens the signature picked meanwhile once the delete is done, instead of the next one', async () => {
