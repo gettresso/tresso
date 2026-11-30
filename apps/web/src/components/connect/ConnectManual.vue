@@ -45,38 +45,53 @@ const failure = computed<{ side: 'imap' | 'smtp'; status: Failure } | null>(() =
   return null
 })
 
-/** A refused incoming sign-in shows at the password; every other failure of the check gets the banner. */
+/**
+ * A refused incoming sign-in shows at the password; every other failure of the check gets the banner. Each title names
+ * the side, so it is clear which server failed even when both have the same name.
+ */
 const banner = computed<{ title: string; text: string } | null>(() => {
   const found = failure.value
   if (found === null || (found.side === 'imap' && found.status === 'auth_failed')) return null
   const server = found.side === 'imap' ? imap.value : smtp.value
+  const named = `the ${found.side === 'imap' ? 'incoming' : 'outgoing'} mail server ${server.host}`
   const notChecked = found.side === 'imap' ? ' Outgoing mail was not checked yet.' : ''
   switch (found.status) {
     case 'unreachable':
-      return { title: `We could not reach ${server.host}`, text: `The server did not answer on port ${server.port}, so check the server name and the port.${notChecked}` }
+      return { title: `We could not reach ${named}`, text: `The server did not answer on port ${server.port}, so check the server name and the port.${notChecked}` }
     case 'certificate':
       return {
-        title: `The security certificate of ${server.host} could not be verified`,
+        title: `The security certificate of ${named} could not be verified`,
         text: `Tresso only connects when the certificate is valid for the server name, so check the name.${notChecked}`,
       }
     case 'blocked':
       return {
-        title: `Tresso may not connect to ${server.host}`,
+        title: `Tresso may not connect to ${named}`,
         text: `This server is on a private network or the connection is not encrypted, so use its public name with SSL/TLS or STARTTLS.${notChecked}`,
       }
     case 'failed':
-      return { title: `${server.host} did not answer like a mail server`, text: `Check the server name, the port and the security setting.${notChecked}` }
+      return { title: `The ${found.side === 'imap' ? 'incoming' : 'outgoing'} mail server ${server.host} did not answer like a mail server`, text: `Check the server name, the port and the security setting.${notChecked}` }
     case 'auth_failed':
-      return { title: 'The outgoing mail server did not accept this username or password', text: `Incoming mail works with them, but ${server.host} refused them.` }
+      // One username and password serve both servers and incoming accepted them: what is left to change is the outgoing
+      // server and its port.
+      return {
+        title: 'The outgoing mail server did not accept this username or password',
+        text: `Incoming mail works with them, but ${server.host} refused them, so check the outgoing server and port.`,
+      }
   }
   return null
 })
 
+/** An address problem when the address was typed on the first step: there is no field here to show it under. */
+const addressError = computed(() => (props.askAddress ? null : (props.errors.emailAddress ?? null)))
+
 /** The server's own words, only when the check brought some and the banner explains them. */
 const detail = computed(() => (banner.value !== null && props.check?.detail ? props.check.detail : null))
 
-/** The side whose server and port turn red: a refused sign-in is about the credentials, not the server. */
-const failedSide = computed(() => (failure.value !== null && failure.value.status !== 'auth_failed' ? failure.value.side : null))
+/**
+ * The side whose server and port turn red. A refused incoming sign-in is about the credentials (the password is marked);
+ * a refused outgoing one, with credentials incoming accepted, points at the outgoing server.
+ */
+const failedSide = computed(() => (failure.value !== null && !(failure.value.side === 'imap' && failure.value.status === 'auth_failed') ? failure.value.side : null))
 const passwordError = computed(() => props.errors.password ?? (failure.value?.side === 'imap' && failure.value.status === 'auth_failed' ? 'The mail server did not accept this username or password.' : null))
 
 /** After a check or a validation that failed, the first field to fix takes focus, so typing goes straight there. */
@@ -100,14 +115,15 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
       <p class="cf-lead">{{ lead }}</p>
     </div>
     <p v-if="note" class="cf-info">{{ note }}</p>
-    <div v-if="banner || formError" class="cf-danger-row lines" role="alert">
-      <AppIcon name="error" :size="16" />
-      <span>
+    <div v-if="banner || addressError || formError" class="cf-danger-row top" role="alert">
+      <AppIcon class="banner-icon" name="error" :size="16" />
+      <span class="banner-lines">
         <template v-if="banner">
           <span class="banner-title">{{ banner.title }}</span>
           <span class="banner-text">{{ banner.text }}</span>
           <span v-if="detail" class="cf-technical">{{ detail }}</span>
         </template>
+        <span v-if="addressError" class="banner-text">{{ addressError }}</span>
         <span v-if="formError" class="banner-text">{{ formError }}</span>
       </span>
     </div>
@@ -123,11 +139,11 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
         :aria-invalid="errors.emailAddress ? 'true' : undefined"
         :aria-describedby="errors.emailAddress ? `${id}-email-error` : undefined"
       />
-      <span v-if="errors.emailAddress" :id="`${id}-email-error`" class="cf-error" role="alert">{{ errors.emailAddress }}</span>
+      <span v-if="errors.emailAddress" :id="`${id}-email-error`" class="cf-error">{{ errors.emailAddress }}</span>
     </div>
     <div class="servers">
-      <ServerFields v-model="imap" protocol="imap" title="Incoming mail" :errors="serverErrors(errors, 'imap')" :allow-unencrypted="allowUnencrypted" :failed="failedSide === 'imap'" />
-      <ServerFields v-model="smtp" protocol="smtp" title="Outgoing mail" :errors="serverErrors(errors, 'smtp')" :allow-unencrypted="allowUnencrypted" :failed="failedSide === 'smtp'" />
+      <ServerFields v-model="imap" protocol="imap" title="Incoming mail" :errors="serverErrors(errors, 'imap')" :allow-unencrypted="allowUnencrypted" :failed="failedSide === 'imap'" compact />
+      <ServerFields v-model="smtp" protocol="smtp" title="Outgoing mail" :errors="serverErrors(errors, 'smtp')" :allow-unencrypted="allowUnencrypted" :failed="failedSide === 'smtp'" compact />
     </div>
     <fieldset class="sign-in">
       <legend>Sign in</legend>
@@ -157,8 +173,8 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
           />
         </label>
       </div>
-      <span v-if="errors.username" :id="`${id}-username-error`" class="cf-error" role="alert">{{ errors.username }}</span>
-      <span v-if="passwordError" :id="`${id}-password-error`" class="cf-error" role="alert">{{ passwordError }}</span>
+      <span v-if="errors.username" :id="`${id}-username-error`" class="cf-error">{{ errors.username }}</span>
+      <span v-if="passwordError" :id="`${id}-password-error`" class="cf-error">{{ passwordError }}</span>
     </fieldset>
     <div class="cf-footer">
       <button type="submit" class="button button-primary" :disabled="busy">Connect</button>
@@ -167,15 +183,12 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
 </template>
 
 <style scoped>
-/* The banner holds a title, a sentence and maybe the server's words: the icon stays at the first line. */
-.lines {
-  align-items: flex-start;
-  padding-block: 12px;
-}
-.lines > svg {
+/* The banner's text: a title, a sentence and maybe the server's words, one under the other. */
+/* Centred on the 20px first line of the banner. */
+.banner-icon {
   margin-top: 2px;
 }
-.lines > span {
+.banner-lines {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -195,64 +208,11 @@ watch([() => props.errors, () => props.check], () => focusFirstWrong(), { flush:
   flex-direction: column;
   gap: 20px;
 }
-.servers :deep(legend),
 .sign-in legend {
   padding: 0 0 6px;
   font-size: 14px;
   font-weight: 600;
   line-height: 20px;
-}
-/* A message under a server field is the board's field error. */
-.servers :deep(.field .error) {
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 19px;
-}
-/*
- * In the 520px dialog the board draws server, port and security as 1fr, 84px and 128px, each label over its input and
- * any message under the whole row, so a message never squeezes into the narrow port column. The labels step aside
- * (display: contents) so their parts sit in the row's grid; they still label their inputs. Narrow windows keep the
- * server fields' own stacked layout.
- */
-@media (min-width: 601px) {
-  .servers :deep(.row) {
-    grid-template-columns: minmax(0, 1fr) 84px 128px;
-    column-gap: 8px;
-    row-gap: 0;
-  }
-  .servers :deep(.row > .field) {
-    display: contents;
-  }
-  .servers :deep(.row .field-label) {
-    grid-row: 1;
-    margin-bottom: 4px;
-  }
-  .servers :deep(.row input),
-  .servers :deep(.row select) {
-    grid-row: 2;
-  }
-  .servers :deep(.host > *) {
-    grid-column: 1;
-  }
-  .servers :deep(.port > *) {
-    grid-column: 2;
-  }
-  .servers :deep(.security > *) {
-    grid-column: 3;
-  }
-  .servers :deep(.row .error) {
-    grid-column: 1 / -1;
-    margin-top: 6px;
-  }
-  .servers :deep(.host .error) {
-    grid-row: 3;
-  }
-  .servers :deep(.port .error) {
-    grid-row: 4;
-  }
-  .servers :deep(.security .error) {
-    grid-row: 5;
-  }
 }
 .sign-in {
   display: flex;

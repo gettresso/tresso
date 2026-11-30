@@ -1362,6 +1362,12 @@ onBeforeUnmount(() => {
   font-weight: 500;
   line-height: 19px;
 }
+/* A banner of several lines (a title, a sentence, the server's words): the icon stays with the first line. */
+.connect-dialog .cf-danger-row.top {
+  align-items: flex-start;
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
 .connect-dialog .cf-danger-row > svg {
   flex-shrink: 0;
   color: var(--danger);

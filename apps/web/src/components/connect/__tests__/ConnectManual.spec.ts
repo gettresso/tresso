@@ -48,11 +48,23 @@ function side(wrapper: VueWrapper, protocol: 'imap' | 'smtp') {
   return { host: fields.get('.host input'), port: fields.get('.port input'), security: fields.get('select') }
 }
 
+/** A field's name as its label gives it, without the hidden "(required)" a schema may add. */
+function nameOf(field: Element): string {
+  const label = (field as HTMLInputElement).labels?.[0]
+  if (!label) return ''
+  const copy = label.cloneNode(true) as HTMLElement
+  for (const part of copy.querySelectorAll('input, select, .error, .cf-error, .required, .visually-hidden')) part.remove()
+  return copy.textContent?.trim() ?? ''
+}
+
+/** The text of the elements a field's aria-describedby points at. */
+function descriptionOf(field: Element): string {
+  const ids = field.getAttribute('aria-describedby')?.split(' ') ?? []
+  return ids.map((id) => document.getElementById(id)?.textContent?.trim() ?? '').join(' ')
+}
+
 function invalid(wrapper: VueWrapper): string[] {
-  return wrapper.findAll('[aria-invalid="true"]').map((field) => {
-    const label = field.element.closest('label')
-    return label?.querySelector('.field-label, span')?.textContent?.trim() ?? field.attributes('id') ?? ''
-  })
+  return wrapper.findAll('[aria-invalid="true"]').map((field) => nameOf(field.element))
 }
 
 afterEach(() => {
@@ -100,12 +112,31 @@ describe('ConnectManual', () => {
     expect(wrapper.html()).not.toContain('secret')
   })
 
+  it('gives server, port and security of both sides a name through their labels', async () => {
+    const wrapper = await mountStep()
+
+    for (const protocol of ['imap', 'smtp'] as const) {
+      const fields = side(wrapper, protocol)
+      expect([fields.host, fields.port, fields.security].map((field) => nameOf(field.element))).toEqual(['Server', 'Port', 'Security'])
+    }
+    expect(wrapper.findAll('.sign-in input').map((field) => nameOf(field.element))).toEqual(['Username', 'Password'])
+  })
+
   it('manual-note: the provider that needs an app password says so above the form', async () => {
     const note = 'Google normally signs you in through its own page, which this server does not offer. Make an app password in your Google account settings and use it as the password below.'
     const wrapper = await mountStep({ note })
 
     expect(wrapper.get('.cf-info').text()).toBe(note)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('describes a message under the security setting and the server name', async () => {
+    const wrapper = await mountStep({ errors: { 'imap.host': 'Enter the server name, for example imap.studio-noord.example.', 'smtp.security': 'Choose SSL/TLS or STARTTLS.' } })
+
+    expect(descriptionOf(side(wrapper, 'imap').host.element)).toBe('Enter the server name, for example imap.studio-noord.example.')
+    expect(side(wrapper, 'smtp').security.attributes('aria-invalid')).toBe('true')
+    expect(descriptionOf(side(wrapper, 'smtp').security.element)).toBe('Choose SSL/TLS or STARTTLS.')
+    expect(document.activeElement).toBe(side(wrapper, 'imap').host.element)
   })
 
   it('manual-invalid: marks every field to fix, says why under it, and focuses the first', async () => {
@@ -118,12 +149,12 @@ describe('ConnectManual', () => {
     expect(invalid(wrapper)).toEqual(['Port', 'Username', 'Password'])
     expect(side(wrapper, 'smtp').port.attributes('aria-invalid')).toBe('true')
     expect(side(wrapper, 'imap').port.attributes('aria-invalid')).toBeUndefined()
-    expect(wrapper.text()).toContain('Use a number from 1 to 65535.')
-    const errors = wrapper.findAll('.sign-in .cf-error')
-    expect(errors.map((error) => error.text())).toEqual(['Enter the username, usually your email address.', 'Enter the password for this mail account.'])
+    expect(descriptionOf(side(wrapper, 'smtp').port.element)).toBe('Use a number from 1 to 65535.')
     const [user, secret] = wrapper.findAll('.sign-in input')
-    expect(user!.attributes('aria-describedby')).toBe(errors[0]!.attributes('id'))
-    expect(secret!.attributes('aria-describedby')).toBe(errors[1]!.attributes('id'))
+    expect(descriptionOf(user!.element)).toBe('Enter the username, usually your email address.')
+    expect(descriptionOf(secret!.element)).toBe('Enter the password for this mail account.')
+    // The messages are read through the field that takes focus, not as alerts of their own.
+    expect(wrapper.findAll('.sign-in .cf-error').map((error) => error.attributes('role'))).toEqual([undefined, undefined])
     expect(wrapper.find('.cf-danger-row').exists()).toBe(false)
     expect(document.activeElement).toBe(side(wrapper, 'smtp').port.element)
   })
@@ -131,13 +162,22 @@ describe('ConnectManual', () => {
   it('manual-invalid: asks for the address on the form when none was typed first, tied to its message', async () => {
     const wrapper = await mountStep({ address: null, askAddress: true, email: 'kim', errors: { emailAddress: 'Enter a valid email address.' } })
     const input = wrapper.get('input[type="email"]')
-    const error = wrapper.get('.cf-field .cf-error')
 
-    expect(wrapper.get('.cf-field .cf-label').text()).toBe('Email address')
+    expect(nameOf(input.element)).toBe('Email address')
     expect(input.attributes('aria-invalid')).toBe('true')
-    expect(input.attributes('aria-describedby')).toBe(error.attributes('id'))
-    expect(error.text()).toBe('Enter a valid email address.')
+    expect(descriptionOf(input.element)).toBe('Enter a valid email address.')
+    expect(wrapper.get('.cf-field .cf-error').attributes('role')).toBeUndefined()
+    expect(wrapper.find('.cf-danger-row').exists()).toBe(false)
     expect(document.activeElement).toBe(input.element)
+  })
+
+  it('manual-invalid: an address typed on the first step that the dialog refuses shows in the banner, as there is no field for it here', async () => {
+    const wrapper = await mountStep({ errors: { emailAddress: 'This address is already connected. You find it under Settings, Accounts.' } })
+
+    expect(wrapper.find('input[type="email"]').exists()).toBe(false)
+    expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
+    expect(wrapper.get('.cf-danger-row').attributes('role')).toBe('alert')
+    expect(wrapper.get('.cf-danger-row').text()).toBe('This address is already connected. You find it under Settings, Accounts.')
   })
 
   it('moves focus to the first field to fix when the dialog reports errors on the open step', async () => {
@@ -148,7 +188,7 @@ describe('ConnectManual', () => {
     await flushPromises()
 
     expect(document.activeElement).toBe(side(wrapper, 'imap').host.element)
-    expect(side(wrapper, 'imap').host.attributes('aria-describedby')).toBeDefined()
+    expect(descriptionOf(side(wrapper, 'imap').host.element)).toBe('Enter the server name, for example imap.studio-noord.example.')
   })
 
   it('manual-error: an incoming server that did not answer marks that side and says the rest in one banner', async () => {
@@ -157,7 +197,8 @@ describe('ConnectManual', () => {
 
     expect(wrapper.findAll('.cf-danger-row')).toHaveLength(1)
     expect(banner.attributes('role')).toBe('alert')
-    expect(banner.get('.banner-title').text()).toBe('We could not reach imap.studio-noord.example')
+    expect(banner.classes()).toEqual(expect.arrayContaining(['cf-danger-row', 'top']))
+    expect(banner.get('.banner-title').text()).toBe('We could not reach the incoming mail server imap.studio-noord.example')
     expect(banner.get('.banner-text').text()).toBe('The server did not answer on port 993, so check the server name and the port. Outgoing mail was not checked yet.')
     expect(banner.get('.cf-technical').text()).toBe('Connection timed out after 10 seconds')
     expect(side(wrapper, 'imap').host.attributes('aria-invalid')).toBe('true')
@@ -171,7 +212,7 @@ describe('ConnectManual', () => {
     const wrapper = await mountStep({ check: check({ imap: 'certificate', smtp: 'not_checked', detail: 'certificate is valid for mail.hosting.example, not imap.studio-noord.example' }) })
     const banner = wrapper.get('.cf-danger-row')
 
-    expect(banner.get('.banner-title').text()).toBe('The security certificate of imap.studio-noord.example could not be verified')
+    expect(banner.get('.banner-title').text()).toBe('The security certificate of the incoming mail server imap.studio-noord.example could not be verified')
     expect(banner.get('.banner-text').text()).toBe('Tresso only connects when the certificate is valid for the server name, so check the name. Outgoing mail was not checked yet.')
     expect(banner.get('.cf-technical').text()).toBe('certificate is valid for mail.hosting.example, not imap.studio-noord.example')
     expect(side(wrapper, 'imap').host.attributes('aria-invalid')).toBe('true')
@@ -182,7 +223,7 @@ describe('ConnectManual', () => {
     const wrapper = await mountStep({ check: check({ imap: 'blocked', smtp: 'not_checked' }) })
     const banner = wrapper.get('.cf-danger-row')
 
-    expect(banner.get('.banner-title').text()).toBe('Tresso may not connect to imap.studio-noord.example')
+    expect(banner.get('.banner-title').text()).toBe('Tresso may not connect to the incoming mail server imap.studio-noord.example')
     expect(banner.get('.banner-text').text()).toBe(
       'This server is on a private network or the connection is not encrypted, so use its public name with SSL/TLS or STARTTLS. Outgoing mail was not checked yet.',
     )
@@ -203,7 +244,7 @@ describe('ConnectManual', () => {
     const wrapper = await mountStep({ check: check({ imap: 'ok', smtp: 'failed', detail: 'Unexpected greeting: HTTP/1.1 400 Bad Request' }) })
     const banner = wrapper.get('.cf-danger-row')
 
-    expect(banner.get('.banner-title').text()).toBe('smtp.studio-noord.example did not answer like a mail server')
+    expect(banner.get('.banner-title').text()).toBe('The outgoing mail server smtp.studio-noord.example did not answer like a mail server')
     expect(banner.get('.banner-text').text()).toBe('Check the server name, the port and the security setting.')
     expect(banner.get('.cf-technical').text()).toBe('Unexpected greeting: HTTP/1.1 400 Bad Request')
     expect(side(wrapper, 'imap').host.attributes('aria-invalid')).toBeUndefined()
@@ -215,23 +256,23 @@ describe('ConnectManual', () => {
   it('manual-failed: an incoming server that is not a mail server adds that outgoing mail was not checked', async () => {
     const wrapper = await mountStep({ check: check({ imap: 'failed', smtp: 'not_checked' }) })
 
-    expect(wrapper.get('.banner-title').text()).toBe('imap.studio-noord.example did not answer like a mail server')
+    expect(wrapper.get('.banner-title').text()).toBe('The incoming mail server imap.studio-noord.example did not answer like a mail server')
     expect(wrapper.get('.banner-text').text()).toBe('Check the server name, the port and the security setting. Outgoing mail was not checked yet.')
   })
 
   it('names an outgoing server that did not answer, its certificate or its refusal on the outgoing side', async () => {
     const unreachable = await mountStep({ check: check({ smtp: 'unreachable' }) })
-    expect(unreachable.get('.banner-title').text()).toBe('We could not reach smtp.studio-noord.example')
+    expect(unreachable.get('.banner-title').text()).toBe('We could not reach the outgoing mail server smtp.studio-noord.example')
     expect(unreachable.get('.banner-text').text()).toBe('The server did not answer on port 465, so check the server name and the port.')
     expect(side(unreachable, 'smtp').port.attributes('aria-invalid')).toBe('true')
     unreachable.unmount()
 
     const certificate = await mountStep({ check: check({ smtp: 'certificate' }) })
-    expect(certificate.get('.banner-title').text()).toBe('The security certificate of smtp.studio-noord.example could not be verified')
+    expect(certificate.get('.banner-title').text()).toBe('The security certificate of the outgoing mail server smtp.studio-noord.example could not be verified')
     certificate.unmount()
 
     const blocked = await mountStep({ check: check({ smtp: 'blocked' }) })
-    expect(blocked.get('.banner-title').text()).toBe('Tresso may not connect to smtp.studio-noord.example')
+    expect(blocked.get('.banner-title').text()).toBe('Tresso may not connect to the outgoing mail server smtp.studio-noord.example')
     expect(side(blocked, 'smtp').host.attributes('aria-invalid')).toBe('true')
     expect(side(blocked, 'imap').host.attributes('aria-invalid')).toBeUndefined()
   })
@@ -245,19 +286,33 @@ describe('ConnectManual', () => {
     expect(error.text()).toBe('The mail server did not accept this username or password.')
     expect(secret.attributes('aria-invalid')).toBe('true')
     expect(secret.attributes('aria-describedby')).toBe(error.attributes('id'))
+    expect(error.attributes('role')).toBeUndefined()
     expect(invalid(wrapper)).toEqual(['Password'])
     expect(document.activeElement).toBe(secret.element)
   })
 
-  it('manual-smtp-auth: a refused outgoing sign-in is one banner, with the server words, and marks no server', async () => {
+  it('manual-smtp-auth: a refused outgoing sign-in is one banner that says what to check, and marks the outgoing server', async () => {
     const wrapper = await mountStep({ check: check({ imap: 'ok', smtp: 'auth_failed', detail: '535 5.7.8 Authentication credentials invalid' }) })
     const banner = wrapper.get('.cf-danger-row')
 
     expect(banner.get('.banner-title').text()).toBe('The outgoing mail server did not accept this username or password')
-    expect(banner.get('.banner-text').text()).toBe('Incoming mail works with them, but smtp.studio-noord.example refused them.')
+    expect(banner.get('.banner-text').text()).toBe('Incoming mail works with them, but smtp.studio-noord.example refused them, so check the outgoing server and port.')
     expect(banner.get('.cf-technical').text()).toBe('535 5.7.8 Authentication credentials invalid')
-    expect(invalid(wrapper)).toEqual([])
+    // One username and password serve both servers, and incoming accepted them: the outgoing server is what to change.
+    expect(invalid(wrapper)).toEqual(['Server', 'Port'])
+    expect(side(wrapper, 'smtp').host.attributes('aria-invalid')).toBe('true')
+    expect(side(wrapper, 'smtp').port.attributes('aria-invalid')).toBe('true')
     expect(wrapper.find('.sign-in .cf-error').exists()).toBe(false)
+    expect(document.activeElement).toBe(side(wrapper, 'smtp').host.element)
+  })
+
+  it('keeps one alert, the banner, however many things are wrong', async () => {
+    const wrapper = await mountStep({
+      check: check({ imap: 'unreachable', smtp: 'not_checked' }),
+      errors: { username: 'Enter the username, usually your email address.' },
+    })
+
+    expect(wrapper.findAll('[role="alert"]').map((alert) => alert.classes())).toEqual([expect.arrayContaining(['cf-danger-row', 'top'])])
   })
 
   it('shows a request that failed in the same banner, as one sentence', async () => {
