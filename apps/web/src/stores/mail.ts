@@ -32,6 +32,7 @@ import {
   type SyncedMailAccount,
   type SyncedMailNotification,
   type SyncedMessage,
+  type SyncedNotification,
   type SyncedOutgoingMessage,
   type SyncedSignature,
   type SyncedCalendar,
@@ -52,6 +53,7 @@ import { copiesOnDevice, deleteMailStore, mailCopyName, openMailStore } from '@/
 import { forgetCopy, keptCopies, listFoundCopies, markForRemoval, rememberCopy } from '@/mail/copies'
 import type { ClosedElsewhere } from '@/mail/db'
 import { forTheDesktop, mailNotifications, overdueNotifications } from '@/mail/mailNotifications'
+import { calendarForTheDesktop, calendarNotificationKey, calendarNotifications } from '@/mail/calendarNotifications'
 import { notifier } from '@/platform/notifier'
 import { useAuthStore } from '@/stores/auth'
 
@@ -207,7 +209,8 @@ export const useMailStore = defineStore('mail', () => {
   })
   /**
    * When notifications were switched on: after the first complete pull, so the mail that was already there (or that
-   * arrived while the app was closed) does not pop up all at once. null until then.
+   * arrived while the app was closed) does not pop up all at once. On the server's clock, as the delivery times it is
+   * compared with are. null until then.
    */
   let notifyingSince: number | null = null
   /** Mail notifications the server delivered, from the pages applied since they were last shown. */
@@ -218,6 +221,10 @@ export const useMailStore = defineStore('mail', () => {
   let deliveredHandOvers: SyncedHandOver[] = []
   /** The overdue notices shown in this session (see noticeKey). */
   const shownNotices = new Set<string>()
+  /** Calendar notifications from the pages applied since they were last looked at. */
+  let deliveredCalendar: SyncedNotification[] = []
+  /** The calendar notifications shown in this session, each round once (see calendarNotificationKey). */
+  const shownCalendar = new Set<string>()
   /**
    * Raised by every start and stop. A start overtaken while it waited (by a stop, or by another start) gives up, so it
    * never overwrites a newer session's state; the copy it opened is closed again.
@@ -387,9 +394,11 @@ export const useMailStore = defineStore('mail', () => {
         }
         delivered.push(...page.mailNotifications)
         deliveredHandOvers.push(...page.handOvers)
+        deliveredCalendar.push(...page.notifications)
         void refresh()
         void notifyMail()
         void notifyOverdue()
+        void notifyCalendar()
       },
     })
     engine = current
@@ -484,7 +493,8 @@ export const useMailStore = defineStore('mail', () => {
       if (notifyingSince === null) {
         delivered = []
         deliveredHandOvers = []
-        notifyingSince = Date.now()
+        deliveredCalendar = []
+        notifyingSince = auth.serverNow()
       }
     } catch (error) {
       if (mine !== generation) {
@@ -567,6 +577,29 @@ export const useMailStore = defineStore('mail', () => {
     }
   }
 
+  /**
+   * Shows the calendar notifications the server delivered to the desktop (reminders, leave now, briefs, follow-ups) as
+   * it wrote them. It decided when and how (the reminder's or the kind's channels, quiet and working hours, focus
+   * blocks); the phone and browsers got the same ones by push. Unlike mail they come also while the user is looking at
+   * Tresso, which shows them nowhere else, as a reminder does on the phone. Each round of one is shown once.
+   */
+  async function notifyCalendar(): Promise<void> {
+    if (notifyingSince === null) {
+      return
+    }
+    const due = calendarForTheDesktop(deliveredCalendar, notifyingSince, auth.serverNow(), shownCalendar)
+    deliveredCalendar = []
+    if (due.length === 0 || notifier === null) {
+      return
+    }
+    due.forEach((notification) => shownCalendar.add(calendarNotificationKey(notification)))
+    try {
+      await notifier.show(calendarNotifications(due))
+    } catch (error) {
+      console.error('Showing a notification failed', error)
+    }
+  }
+
   /** The hand-overs that became overdue since the last call, for the app to tell the user about. */
   function takeOverdue(): SyncedHandOver[] {
     const taken = overdue.value
@@ -622,6 +655,8 @@ export const useMailStore = defineStore('mail', () => {
     shown.clear()
     deliveredHandOvers = []
     shownNotices.clear()
+    deliveredCalendar = []
+    shownCalendar.clear()
     db.value = null
     userId = null
     live.value = false
