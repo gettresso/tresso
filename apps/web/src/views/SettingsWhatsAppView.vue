@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { useWhatsAppRelayStore } from '@/stores/whatsappRelay'
+import { useWhatsAppRelayStore, type RelayConsent } from '@/stores/whatsappRelay'
 import { useChatsStore } from '@/stores/chats'
 import { chatName } from '@/components/chat/chatTexts'
 import { shortDue } from '@/mail/format'
@@ -216,6 +216,14 @@ const placeLocked = computed(() => wa.busy === 'mode' || (wa.busy === null && wa
 const placeDescribedBy = computed(() => (placeLocked.value ? `wa-place-note ${wa.busy === 'mode' ? SAVING_ID : 'wa-switching'}` : 'wa-place-note'))
 const groupsLocked = computed(() => wa.busy === 'groups')
 const notifyLocked = computed(() => wa.busy === 'notify')
+/**
+ * What a control of Messages is saving, while the store saves it: the control shows it meanwhile (a re-render would
+ * otherwise put the saved value back while the focus is on it), and the saved value once the store is done, also after
+ * a failure, which the page says.
+ */
+const placeWanted = ref<'local' | 'all' | null>(null)
+const groupsWanted = ref<'all' | 'direct' | null>(null)
+const notifyWanted = ref<boolean | null>(null)
 
 /** In the confirmation of the switch to "All my devices": the replies not sent here, which are not carried over. */
 const notCarriedLine = ref<string | null>(null)
@@ -229,17 +237,28 @@ async function askMode(value: 'local' | 'all'): Promise<void> {
 function onMode(event: Event): void {
   const select = event.target as HTMLSelectElement
   const value = select.value === 'all' ? 'all' : 'local'
-  // The switch is asked first; the select shows the saved place until then, and takes no pick while it is locked.
-  select.value = modeValue.value
+  // The switch is asked first: the select shows the saved place until then (while it saves, the place being saved), and
+  // takes no pick while it is locked.
+  select.value = placeWanted.value ?? modeValue.value
   if (value !== modeValue.value && !placeLocked.value) {
     void askMode(value)
+  }
+}
+
+/** Switches the place, shown in the select while it saves. True when it switched. */
+async function savePlace(to: 'local' | 'all', consent: RelayConsent): Promise<boolean> {
+  placeWanted.value = to
+  try {
+    return await wa.switchMode(to, consent)
+  } finally {
+    placeWanted.value = null
   }
 }
 
 /** The answer Copy or Remove: the yes to copying is passed on, the store refuses "All my devices" without it. */
 async function switchMode(): Promise<void> {
   const to = confirmingMode.value
-  if (to !== null && (await wa.switchMode(to, { copy: to === 'all', keepGroups: keepGroups.value }))) {
+  if (to !== null && (await savePlace(to, { copy: to === 'all', keepGroups: keepGroups.value }))) {
     confirmingMode.value = null
   }
 }
@@ -270,7 +289,7 @@ async function relayAnyway(): Promise<void> {
   if (task === 'take-over') {
     await wa.useThisMac({ number: true, keepGroups: keepGroups.value })
   } else if (task === 'mode') {
-    if (await wa.switchMode('all', { copy: true, number: true, keepGroups: keepGroups.value })) {
+    if (await savePlace('all', { copy: true, number: true, keepGroups: keepGroups.value })) {
       confirmingMode.value = null
     }
   }
@@ -284,8 +303,8 @@ const groupsValue = computed(() => (includeGroupsShown.value ? 'all' : 'direct')
 function onGroups(event: Event): void {
   const select = event.target as HTMLSelectElement
   if (groupsLocked.value) {
-    // Locked while its own change is saved: the pick is put back.
-    select.value = groupsValue.value
+    // Locked while its own change is saved: the pick is put back to what is being saved.
+    select.value = groupsWanted.value ?? groupsValue.value
     return
   }
   if (select.value === 'direct') {
@@ -293,12 +312,22 @@ function onGroups(event: Event): void {
     select.value = groupsValue.value
     confirmingGroups.value = true
   } else {
-    void wa.setIncludeGroups(true)
+    void saveGroups('all')
+  }
+}
+
+/** Saves which chats come in, shown in the select while it saves. True when it was saved. */
+async function saveGroups(value: 'all' | 'direct'): Promise<boolean> {
+  groupsWanted.value = value
+  try {
+    return await wa.setIncludeGroups(value === 'all')
+  } finally {
+    groupsWanted.value = null
   }
 }
 
 async function removeGroups(): Promise<void> {
-  if (await wa.setIncludeGroups(false)) {
+  if (await saveGroups('direct')) {
     confirmingGroups.value = false
   }
 }
@@ -337,16 +366,14 @@ const leftOutRows = computed(() =>
       }),
 )
 
-/**
- * Notify me as just switched, while the store saves it: the switch moves at once, as the checkbox it replaced did, and
- * shows the saved setting again once the store is done (also after a failure, which the page says).
- */
-const notifyWanted = ref<boolean | null>(null)
-
+/** Notify me, shown as just switched while it saves: the switch moves at once, as the checkbox it replaced did. */
 async function setNotify(on: boolean): Promise<void> {
   notifyWanted.value = on
-  await wa.setNotify(on)
-  notifyWanted.value = null
+  try {
+    await wa.setNotify(on)
+  } finally {
+    notifyWanted.value = null
+  }
 }
 
 onMounted(() => {
@@ -477,7 +504,7 @@ onBeforeUnmount(() => {
             ref="modeSelect"
             :aria-describedby="placeDescribedBy"
             :aria-disabled="placeLocked ? 'true' : undefined"
-            :value="modeValue"
+            :value="placeWanted ?? modeValue"
             :disabled="wa.busy !== null && wa.busy !== 'mode'"
             @change="onMode"
           >
@@ -512,7 +539,7 @@ onBeforeUnmount(() => {
             ref="groupsSelect"
             :aria-describedby="groupsLocked ? `wa-groups-note ${SAVING_ID}` : 'wa-groups-note'"
             :aria-disabled="groupsLocked ? 'true' : undefined"
-            :value="groupsValue"
+            :value="groupsWanted ?? groupsValue"
             :disabled="(wa.busy !== null && wa.busy !== 'groups') || !readsHere"
             @change="onGroups"
           >

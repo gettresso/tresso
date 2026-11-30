@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useWhatsAppRelayStore } from '@/stores/whatsappRelay'
+import { useWhatsAppRelayStore, type RelayConsent } from '@/stores/whatsappRelay'
 import AppIcon from '@/components/AppIcon.vue'
 import ProviderMark from '@/components/ProviderMark.vue'
 import WhatsAppLink from '@/components/chat/WhatsAppLink.vue'
@@ -59,8 +59,10 @@ const PLACES = [
   { id: 'local', title: 'Only this Mac', note: PLACE_LOCAL_NOTE },
   { id: 'all', title: 'All my devices', note: PLACE_ALL_NOTE },
 ] as const
+/** The place a yes is saving (the question closed while the switch runs): it shows as picked until the store is done. */
+const savingPlace = ref<'local' | 'all' | null>(null)
 /** While a question is open, the place it asks about shows as picked (the board's "All my devices asks first"). */
-const shownPlace = computed(() => (asking.value === 'copy' ? 'all' : asking.value === 'remove' ? 'local' : place.value))
+const shownPlace = computed(() => (asking.value === 'copy' ? 'all' : asking.value === 'remove' ? 'local' : (savingPlace.value ?? place.value)))
 const placeButtons = ref<HTMLButtonElement[]>([])
 let opener: HTMLElement | null = null
 /** The control the question was opened from, for the focus to go back to. */
@@ -212,14 +214,24 @@ function pick(next: 'local' | 'all'): void {
   void ask(next === 'all' ? 'copy' : 'remove')
 }
 
+/** Switches the place, shown as picked while it saves, and the saved place again after a failure. */
+async function savePlace(to: 'local' | 'all', consent: RelayConsent): Promise<void> {
+  savingPlace.value = to
+  try {
+    if (await wa.switchMode(to, consent)) {
+      place.value = to
+    }
+  } finally {
+    savingPlace.value = null
+  }
+}
+
 async function answer(yes: boolean): Promise<void> {
   const kind = asking.value
   asking.value = null
   if (yes && kind !== null) {
     const to = kind === 'copy' ? 'all' : 'local'
-    if (await wa.switchMode(to, { copy: to === 'all' })) {
-      place.value = to
-    }
+    await savePlace(to, { copy: to === 'all' })
   }
   await nextTick()
   // Back where the question came from; the picked place when that went.
@@ -231,8 +243,8 @@ async function answer(yes: boolean): Promise<void> {
 async function relayAnyway(): Promise<void> {
   if (wa.askNumber === 'connect') {
     await connect(true)
-  } else if (wa.askNumber === 'mode' && (await wa.switchMode('all', { copy: true, number: true }))) {
-    place.value = 'all'
+  } else if (wa.askNumber === 'mode') {
+    await savePlace('all', { copy: true, number: true })
   }
 }
 
