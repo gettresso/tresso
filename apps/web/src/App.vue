@@ -296,7 +296,12 @@ watch(
     Tresso could not start, it tries again by itself: {{ error }}
     <button type="button" class="reload" @click="retryNow">Retry</button>
   </p>
-  <p v-else-if="!auth.paymentRequired && syncProblem !== null && syncProblem !== hiddenSyncError" class="problem" :class="problemPlace" role="alert">
+  <!--
+    Only while signed in. A session that ends (a sign-in that expired) takes its sync problem along: the sign-in goes at
+    once, but its copy stops only after the sign-in is removed from the device and the draft on screen is kept, and the
+    sign-in screen says by itself that the sign-in ended.
+  -->
+  <p v-else-if="auth.isAuthenticated && !auth.paymentRequired && syncProblem !== null && syncProblem !== hiddenSyncError" class="problem" :class="problemPlace" role="alert">
     {{ syncProblem }}
     <button type="button" class="reload" @click="retrySync">Try again</button>
     <button type="button" class="hide" aria-label="Hide this message" @click="hiddenSyncError = syncProblem">×</button>

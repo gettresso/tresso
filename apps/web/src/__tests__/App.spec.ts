@@ -1,12 +1,14 @@
 import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent } from 'vue'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import App from '../App.vue'
 import { useMailStore } from '../stores/mail'
 import { useAuthStore } from '../stores/auth'
 import { useComposeStore } from '../stores/compose'
 import AppShell from '../views/AppShell.vue'
+import SignInView from '../views/SignInView.vue'
 import { describeSync, SyncStatusMachine, type PullProgress, type SyncFacts } from '@tresso/core'
 
 /** An open, synced copy, live. */
@@ -15,6 +17,50 @@ const openFacts: SyncFacts = { copy: 'open', confirmed: true, afterUpdate: false
 /** The status machine's word that a pull failed (and, with `pull`, that its retry runs), as the mail store sets it. */
 function failed(mail: ReturnType<typeof useMailStore>, error: string, pull: PullProgress | null = null): void {
   mail.syncStatus = describeSync({ ...openFacts, error, pull, origin: pull === null ? null : pull.from })
+}
+
+/** The browser's local storage, kept in memory (the test environment's own may be missing). */
+function memoryStorage(): Storage {
+  const items = new Map<string, string>()
+  return {
+    get length() {
+      return items.size
+    },
+    clear: () => items.clear(),
+    getItem: (key) => items.get(key) ?? null,
+    key: (index) => [...items.keys()][index] ?? null,
+    removeItem: (key) => void items.delete(key),
+    setItem: (key, value) => void items.set(key, String(value)),
+  }
+}
+
+/** Signs the tab in; its start ends at once: the server says who is signed in, and no mail copy opens (a test sets its status). */
+function signIn(): void {
+  vi.stubGlobal('localStorage', memoryStorage())
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/me')) {
+        return Response.json({ id: 'user-1', email: 'ada@example.com', displayName: 'Ada', createdAt: '2026-01-01T00:00:00+00:00' })
+      }
+      if (url.endsWith('/api/v1/billing')) {
+        return Response.json({ enabled: false, entitled: true, plans: [], organizations: [] })
+      }
+      return new Response(null, { status: 204 })
+    }),
+  )
+  vi.spyOn(useMailStore(), 'start').mockResolvedValue()
+  useAuthStore().tokens = { accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3_600_000 }
+}
+
+/** A router whose one page shows the sign-in screen while signed out, as the app shell does, and an empty page else. */
+async function pageRouter() {
+  const page = defineComponent({ components: { SignInView }, setup: () => ({ auth: useAuthStore() }), template: '<div v-if="auth.isAuthenticated" /><SignInView v-else />' })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', name: 'unified', component: page }] })
+  await router.push('/')
+  await router.isReady()
+  return router
 }
 
 describe('App', () => {
@@ -107,9 +153,8 @@ describe('App', () => {
   })
 
   it('offers to try again when sync stopped', async () => {
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: AppShell, children: [{ path: '', name: 'unified', component: { template: '<div />' } }] }] })
-    await router.push('/')
-    await router.isReady()
+    const router = await pageRouter()
+    signIn()
 
     const wrapper = mount(App, { global: { plugins: [router] } })
     const mail = useMailStore()
@@ -127,9 +172,8 @@ describe('App', () => {
   })
 
   it('hides a sync error on request, and shows a different one again', async () => {
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: AppShell, children: [{ path: '', name: 'unified', component: { template: '<div />' } }] }] })
-    await router.push('/')
-    await router.isReady()
+    const router = await pageRouter()
+    signIn()
 
     const wrapper = mount(App, { global: { plugins: [router] } })
     const mail = useMailStore()
@@ -145,9 +189,8 @@ describe('App', () => {
   })
 
   it('keeps a dismissed sync error hidden while retries store nothing, clears it once one stores a page, and shows a new failure', async () => {
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: AppShell, children: [{ path: '', name: 'unified', component: { template: '<div />' } }] }] })
-    await router.push('/')
-    await router.isReady()
+    const router = await pageRouter()
+    signIn()
 
     const wrapper = mount(App, { global: { plugins: [router] } })
     const mail = useMailStore()
@@ -183,9 +226,8 @@ describe('App', () => {
   })
 
   it('shows a hidden sync error again on a later outage, once a pull worked in between', async () => {
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: AppShell, children: [{ path: '', name: 'unified', component: { template: '<div />' } }] }] })
-    await router.push('/')
-    await router.isReady()
+    const router = await pageRouter()
+    signIn()
 
     const wrapper = mount(App, { global: { plugins: [router] } })
     const mail = useMailStore()
@@ -206,6 +248,45 @@ describe('App', () => {
     failed(mail, 'Failed to fetch')
     await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('Sync stopped: Failed to fetch')
+  })
+
+  it('says a sync error only while signed in: none over the sign-in screen once the sign-in expired during a pull', async () => {
+    const router = await pageRouter()
+    signIn()
+    const wrapper = mount(App, { global: { plugins: [router] } })
+    const auth = useAuthStore()
+    const mail = useMailStore()
+    await flushPromises()
+    failed(mail, 'The server could not be reached')
+    await flushPromises()
+    expect(wrapper.get('.problem[role="alert"]').text()).toContain('Sync stopped: The server could not be reached')
+
+    // The sign-in expired and cannot be renewed (no refresh token is kept): a pull's next request ends the session and
+    // fails. The sign-in goes at once; the mail copy stops only once the draft on screen is kept (here when the test says
+    // so), and until then the pull's failure stands in its status.
+    let kept!: () => void
+    const letGo = vi.fn<() => void>()
+    mail.beforeKeptCopyCloses(() => new Promise<void>((resolve) => (kept = resolve)), letGo)
+    const expired = { accessToken: 'access-1', refreshToken: null, expiresAt: Date.now() - 1, userId: 'user-1' }
+    localStorage.setItem('auth.tokens', JSON.stringify(expired))
+    auth.tokens = expired
+    const refused = await auth.api('/api/v1/sync/changes?since=0&limit=500').then(
+      () => null,
+      (error: unknown) => error,
+    )
+    failed(mail, (refused as Error).message)
+    await flushPromises()
+
+    expect(auth.isAuthenticated).toBe(false)
+    expect(mail.syncStatus.problem).toBe('Sync stopped: Your session has expired. Sign in again.')
+    expect(wrapper.text()).toContain('Your sign-in ended. Sign in again; your mail on this device is kept.')
+    expect(wrapper.text()).not.toContain('Sync stopped')
+    expect(wrapper.find('.problem').exists()).toBe(false)
+
+    // The copy stops after all, and nothing shows either.
+    kept()
+    await vi.waitFor(() => expect(letGo).toHaveBeenCalled())
+    expect(wrapper.find('.problem').exists()).toBe(false)
   })
 
   it('lets no shortcut act behind the payment screen', async () => {
