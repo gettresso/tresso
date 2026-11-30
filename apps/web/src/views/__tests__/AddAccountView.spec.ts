@@ -300,11 +300,11 @@ describe('connecting a mail account', () => {
       expect(dialog(wrapper).text()).toContain('Step 3 of 3')
       expect(dialog(wrapper).get('h1').text()).toBe("You're connected")
       expect(dialog(wrapper).text()).toContain('kim@gmail.com, Google')
-      expect(dialog(wrapper).text()).toContain('Newest mail first.')
+      expect(dialog(wrapper).text()).toContain('Newest mail first, so you can start reading right away.')
       expect(dialog(wrapper).text()).toContain('Looking for your calendars...')
 
       await dialog(wrapper).get('input:not([type])').setValue('Kim V.')
-      expect(dialog(wrapper).text()).toContain('People see this when you write from this account: Kim V. <kim@gmail.com>')
+      expect(dialog(wrapper).text()).toContain('People see: Kim V. <kim@gmail.com>')
       await button(wrapper, 'Done').trigger('click')
       await settle()
 
@@ -347,7 +347,7 @@ describe('connecting a mail account', () => {
       const wrapper = await mountView('/settings/accounts/new?provider=google&state=state-1&code=code-1')
 
       expect(dialog(wrapper).get('h1').text()).toBe('Already connected')
-      expect(dialog(wrapper).text()).toContain('kim@gmail.com was already connected. We signed it in again.')
+      expect(dialog(wrapper).text()).toContain('kim@gmail.com was already connected, so we signed it in again.')
     })
 
     it('says the sign-in was cancelled, and offers mail alone when calendars were asked for', async () => {
