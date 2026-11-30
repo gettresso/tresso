@@ -17,6 +17,9 @@
 //!   message data there).
 //! - Only a line of stdout that is a JSON object with `"v":1`, a known `event` and only the fields that event has is
 //!   taken; anything else, and any line longer than `MAX_EVENT_BYTES`, is dropped unread.
+//! - How a run ended (and whether it starts again) is decided only once every line the bridge wrote before it exited
+//!   was read: its last event (a fatal code, a log out, a code nobody scanned) wins over the plain exit, however slow
+//!   the reader is. A process the bridge started that keeps the pipe open is not waited for.
 //! - The token is 32 random bytes from the OS, new for every process, and goes only into that process's environment
 //!   and the requests to it: never to the web view, a file, an event or the log. The port is one the OS hands out for
 //!   each start, and it is used only after it answered as this bridge (refused without the token, taken with it).
@@ -57,8 +60,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -113,8 +120,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a bridge has to answer as itself after it said it listens.
 const LISTEN_WAIT: Duration = Duration::from_secs(5);
-/// How long the end of a run waits for the rest of its events.
+/// How long the end of a run waits for the rest of its events where its reader cannot be told of the exit.
 const READ_TO_END: Duration = Duration::from_secs(1);
+/// The most the reader takes from the bridge's stdout once the bridge exited. All the bridge wrote is in the pipe by
+/// then, and a pipe holds less than this (64 KiB by default, at most 1 MiB on Linux unless an administrator raised
+/// it): only a process the bridge started that keeps writing gets this far.
+#[cfg(unix)]
+const MAX_OUTPUT_AFTER_EXIT: usize = 1024 * 1024;
 /// The light modules around a QR code on every side, as the standard asks.
 const QUIET_ZONE: usize = 4;
 const UNSUPPORTED: &str = "unsupported";
@@ -354,6 +366,9 @@ struct Settings {
   logout_timeout: Duration,
   /// How often a busy session store is read before Disconnect (or a resumed start) goes on without knowing.
   session_tries: u32,
+  /// A pause before each line of the bridge's stdout is taken: a reader that falls behind the exit, on purpose.
+  #[cfg(test)]
+  read_delay: Duration,
 }
 
 impl Default for Settings {
@@ -367,6 +382,8 @@ impl Default for Settings {
       unlink_wait: Duration::from_secs(15),
       logout_timeout: Duration::from_secs(25),
       session_tries: 3,
+      #[cfg(test)]
+      read_delay: Duration::ZERO,
     }
   }
 }
@@ -731,6 +748,10 @@ impl Shared {
       log::error!("No port for the WhatsApp bridge: {error}");
       Failure::Exited
     })?;
+    let exit = Exit::new().map_err(|error| {
+      log::error!("No way to tell the WhatsApp bridge's reader of its exit: {error}");
+      Failure::Exited
+    })?;
     let token = new_token();
     let mut command = Command::new(&binary);
     command.current_dir(&store).env_clear();
@@ -779,8 +800,11 @@ impl Shared {
     let reading = stdout.is_some();
     if let Some(stdout) = stdout {
       let shared = Arc::clone(shared);
+      let output = exit.output(stdout);
       thread::spawn(move || {
-        read_lines(stdout, MAX_EVENT_BYTES, |line| {
+        read_lines(output, MAX_EVENT_BYTES, |line| {
+          #[cfg(test)]
+          thread::sleep(shared.settings.read_delay);
           if let Some(event) = parse_event(line) {
             Shared::on_event(&shared, generation, event);
           }
@@ -790,7 +814,7 @@ impl Shared {
     }
     let shared = Arc::clone(shared);
     thread::spawn(move || {
-      // The exit decides, not the end of the output: a process the bridge started can keep its stdout open.
+      // The exit decides, not the end of the pipe: a process the bridge started can keep its stdout open.
       loop {
         // Not held while sleeping: a stop takes the same lock to signal the child.
         let status = lock(&child).try_wait();
@@ -799,9 +823,10 @@ impl Shared {
         }
         thread::sleep(shared.settings.poll);
       }
-      // The last events (a fatal code, a log out) say why it ended: a moment for the reader to get to them.
+      // The last events (a fatal code, a log out, a code nobody scanned) say why it ended, so the end waits for the
+      // reader to take all the bridge wrote.
       if reading {
-        let _ = read_to_end.recv_timeout(READ_TO_END);
+        exit.wait(&read_to_end);
       }
       Shared::ended(&shared, generation);
     });
@@ -960,6 +985,120 @@ impl Shared {
       inner.snapshot = Snapshot::stopped(Some(failure));
     }
     shared.publish(inner);
+  }
+}
+
+/// How the watcher of a run tells the reader of the bridge's stdout that the bridge exited, and waits for it to finish.
+#[cfg(unix)]
+struct Exit {
+  /// Set before `wake` is written to.
+  exited: Arc<AtomicBool>,
+  /// The reader's end, readable once a byte was written to `wake`. Kept here too, so the write never meets a closed
+  /// socket.
+  watch: Arc<UnixStream>,
+  wake: UnixStream,
+}
+
+#[cfg(unix)]
+impl Exit {
+  fn new() -> io::Result<Exit> {
+    let (watch, wake) = UnixStream::pair()?;
+    Ok(Exit { exited: Arc::new(AtomicBool::new(false)), watch: Arc::new(watch), wake })
+  }
+
+  fn output(&self, stdout: ChildStdout) -> Output {
+    Output { stdout, exited: Arc::clone(&self.exited), watch: Arc::clone(&self.watch), left: MAX_OUTPUT_AFTER_EXIT }
+  }
+
+  /// The bridge exited (it was reaped, so all it wrote is in the pipe), and the reader took all of it. The reader gets
+  /// there by itself: once it sees the flag it reads only what the pipe holds, at most `MAX_OUTPUT_AFTER_EXIT` bytes.
+  fn wait(&self, finished: &std::sync::mpsc::Receiver<()>) {
+    self.exited.store(true, Ordering::SeqCst);
+    match (&self.wake).write_all(&[1]) {
+      Ok(()) => {
+        let _ = finished.recv();
+      }
+      // A reader waiting for output would not look at the flag before the pipe ends, which a process the bridge
+      // started can put off: a moment for its last events instead.
+      Err(error) => {
+        log::error!("Could not wake the WhatsApp bridge's reader: {error}");
+        let _ = finished.recv_timeout(READ_TO_END);
+      }
+    }
+  }
+}
+
+/// The bridge's stdout, read to the end of the pipe or, once the bridge exited, to the last byte the bridge wrote: a
+/// process it started may keep the pipe open, and is not waited for.
+#[cfg(unix)]
+struct Output<S = ChildStdout> {
+  stdout: S,
+  exited: Arc<AtomicBool>,
+  watch: Arc<UnixStream>,
+  /// How much more is read once the bridge exited.
+  left: usize,
+}
+
+#[cfg(unix)]
+impl<S: Read + std::os::fd::AsRawFd> Read for Output<S> {
+  fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    loop {
+      // Looked at before the pipe: once the flag is set, the bridge's last byte is in the pipe already, so a pipe with
+      // nothing to read holds nothing more of it.
+      let exited = self.exited.load(Ordering::SeqCst);
+      if exited && self.left == 0 {
+        return Ok(0);
+      }
+      let mut fds = [
+        libc::pollfd { fd: self.stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: self.watch.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+      ];
+      // Without waiting once the bridge exited; until then until there is output, or the exit.
+      let timeout = if exited { 0 } else { -1 };
+      // SAFETY: poll reads and writes only the two entries of this array, and both name open descriptors this owns.
+      let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+      if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+          continue;
+        }
+        return Err(error);
+      }
+      // Output, the end of the pipe, or an error: the read says which, and does not block (this is its only reader).
+      if fds[0].revents != 0 {
+        if !exited {
+          return self.stdout.read(buffer);
+        }
+        let limit = buffer.len().min(self.left);
+        let read = self.stdout.read(&mut buffer[..limit])?;
+        self.left -= read;
+        return Ok(read);
+      }
+      if exited {
+        return Ok(0);
+      }
+      // Woken by the exit: the next round sees the flag.
+    }
+  }
+}
+
+/// Where the reader cannot be woken, the end of a run waits a moment for the last events.
+#[cfg(not(unix))]
+struct Exit;
+
+#[cfg(not(unix))]
+impl Exit {
+  fn new() -> io::Result<Exit> {
+    Ok(Exit)
+  }
+
+  fn output(&self, stdout: ChildStdout) -> ChildStdout {
+    stdout
+  }
+
+  fn wait(&self, finished: &std::sync::mpsc::Receiver<()>) {
+    let _ = finished.recv_timeout(READ_TO_END);
   }
 }
 
@@ -2514,7 +2653,7 @@ fn chosen_file(file: &Path) -> Result<ChosenFile, String> {
 mod tests {
   use super::*;
   use std::net::TcpListener;
-  use std::sync::atomic::{AtomicU32, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
   /// A folder of its own per test, removed when the test ends.
   struct Temp(PathBuf);
@@ -2928,13 +3067,15 @@ mod tests {
       ("panic", Failure::Exited, 3),
     ] {
       let data = temp();
-      let (bridge, _) = watched(quick(), &data);
+      let (bridge, seen) = watched(quick(), &data);
       let fake = fake_bridge(&data, &format!("{STARTED}\nsay '{{\"v\":1,\"event\":\"fatal\",\"code\":\"{code}\"}}'\nexit 1"));
-      bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
+      bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
       bridge.start("u1");
       assert_eq!(bridge.wait_until(|snapshot| snapshot.error.is_some()), Snapshot::stopped(Some(failure)), "{code}");
-      thread::sleep(Duration::from_millis(300));
-      assert_eq!(starts(&data, "u1"), starts_expected, "{code}");
+      ended_for_good(&bridge, &data, starts_expected, code);
+      if starts_expected == 1 {
+        never_restarting(&seen, code);
+      }
     }
   }
 
@@ -2949,22 +3090,101 @@ mod tests {
     let ended = bridge.wait_until(|snapshot| snapshot.process == Process::Stopped && snapshot.error.is_some());
     assert_eq!(ended, Snapshot { link: Link::Unlinked, ..Snapshot::stopped(Some(Failure::LoggedOut)) });
     assert!(lock(&seen).iter().any(|snapshot| snapshot.process == Process::Owned && snapshot.link == Link::Unlinked));
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(starts(&data, "u1"), 1);
+    ended_for_good(&bridge, &data, 1, "logged_out");
+    never_restarting(&seen, "logged_out");
   }
 
   #[cfg(unix)]
   #[test]
   fn a_code_nobody_scans_waits_for_the_user() {
     let data = temp();
-    let (bridge, _) = watched(quick(), &data);
+    let (bridge, seen) = watched(quick(), &data);
     let fake = fake_bridge(&data, &format!("{STARTED}\nqr 2@code\nsay '{{\"v\":1,\"event\":\"qr_timeout\"}}'\nexit 1"));
-    bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
+    bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
     bridge.start("u1");
     let ended = bridge.wait_until(|snapshot| snapshot.process == Process::Stopped && snapshot.link == Link::Unlinked);
     assert_eq!(ended, Snapshot { link: Link::Unlinked, ..Snapshot::stopped(None) });
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(starts(&data, "u1"), 1);
+    ended_for_good(&bridge, &data, 1, "qr_timeout");
+    never_restarting(&seen, "qr_timeout");
+  }
+
+  /// The bridge says why it stops and exits at once, so its exit is seen while the reader is still behind: the event
+  /// decides all the same, even with a reader slower than any wait for it would have been.
+  #[cfg(unix)]
+  #[test]
+  fn the_last_event_decides_however_far_behind_the_reader_is() {
+    for (event, ended) in [
+      ("{\"v\":1,\"event\":\"fatal\",\"code\":\"bad_store\"}", Snapshot::stopped(Some(Failure::Store))),
+      ("{\"v\":1,\"event\":\"logged_out\"}", Snapshot { link: Link::Unlinked, ..Snapshot::stopped(Some(Failure::LoggedOut)) }),
+      ("{\"v\":1,\"event\":\"qr_timeout\"}", Snapshot { link: Link::Unlinked, ..Snapshot::stopped(None) }),
+    ] {
+      let data = temp();
+      let (bridge, seen) = watched(Settings { read_delay: READ_TO_END + Duration::from_millis(500), ..quick() }, &data);
+      let fake = fake_bridge(&data, &format!("{STARTED}\nsay '{event}'\nexit 1"));
+      bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
+      bridge.start("u1");
+      assert_eq!(bridge.wait_until(|snapshot| snapshot.process == Process::Stopped && *snapshot != Snapshot::stopped(None)), ended, "{event}");
+      ended_for_good(&bridge, &data, 1, event);
+      never_restarting(&seen, event);
+    }
+  }
+
+  /// The same, many times over without a pause: never a restart, never the plain exit.
+  #[cfg(unix)]
+  #[test]
+  fn a_fatal_code_right_before_the_exit_is_never_lost() {
+    let data = temp();
+    let (bridge, seen) = watched(quick(), &data);
+    let fake = fake_bridge(&data, &format!("{STARTED}\nsay '{{\"v\":1,\"event\":\"fatal\",\"code\":\"bad_store\"}}'\nexit 1"));
+    bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
+    for round in 1..=200 {
+      assert_eq!(bridge.start("u1").process, Process::Owned, "round {round}");
+      assert_eq!(bridge.wait_until(|snapshot| snapshot.process == Process::Stopped), Snapshot::stopped(Some(Failure::Store)), "round {round}");
+      ended_for_good(&bridge, &data, round, &format!("round {round}"));
+    }
+    never_restarting(&seen, "200 rounds");
+  }
+
+  /// A process the bridge started that keeps its stdout open does not hold up the end, nor what it says.
+  #[cfg(unix)]
+  #[test]
+  fn a_child_of_the_bridge_holding_its_output_does_not_hold_up_the_end() {
+    let data = temp();
+    let (bridge, seen) = watched(quick(), &data);
+    // The child ends by itself, also when this test fails.
+    let fake = fake_bridge(&data, &format!("{STARTED}\n( sleep 3 ) &\nsay '{{\"v\":1,\"event\":\"fatal\",\"code\":\"bad_store\"}}'\nexit 1"));
+    bridge.connect(data.to_path_buf(), Some(fake), recorder(&seen));
+    bridge.start("u1");
+    assert_eq!(bridge.wait_until(|snapshot| snapshot.process == Process::Stopped), Snapshot::stopped(Some(Failure::Store)));
+    ended_for_good(&bridge, &data, 1, "held output");
+    never_restarting(&seen, "held output");
+  }
+
+  /// Once the bridge exited, the reader takes at most `MAX_OUTPUT_AFTER_EXIT` more bytes, also from a pipe that never
+  /// runs dry (/dev/zero stands in for a child of the bridge that keeps writing); before the exit it reads on.
+  #[cfg(unix)]
+  #[test]
+  fn reads_at_most_the_limit_once_the_bridge_exited() {
+    let exited = Arc::new(AtomicBool::new(false));
+    let (watch, _wake) = UnixStream::pair().unwrap();
+    let mut output = Output { stdout: File::open("/dev/zero").unwrap(), exited: Arc::clone(&exited), watch: Arc::new(watch), left: MAX_OUTPUT_AFTER_EXIT };
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut before = 0;
+    while before < 4 * MAX_OUTPUT_AFTER_EXIT {
+      let read = output.read(&mut buffer).unwrap();
+      assert!(read > 0);
+      before += read;
+    }
+    exited.store(true, Ordering::SeqCst);
+    let mut after = 0;
+    loop {
+      match output.read(&mut buffer).unwrap() {
+        0 => break,
+        read => after += read,
+      }
+    }
+    assert_eq!(after, MAX_OUTPUT_AFTER_EXIT);
+    assert_eq!(output.read(&mut buffer).unwrap(), 0);
   }
 
   // ---- the process
@@ -2979,7 +3199,22 @@ mod tests {
       unlink_wait: Duration::from_secs(2),
       logout_timeout: Duration::from_secs(2),
       session_tries: 1,
+      read_delay: Duration::ZERO,
     }
+  }
+
+  /// A run that ended for good: nothing runs, no restart is planned or can come (a restart needs `launch`), and the
+  /// bridge was started `expected` times.
+  fn ended_for_good(bridge: &Bridge, data: &Path, expected: usize, what: &str) {
+    {
+      let inner = lock(&bridge.0.inner);
+      assert!(inner.run.is_none() && inner.launch.is_none(), "{what}: {:?}", inner.snapshot);
+    }
+    assert_eq!(starts(data, "u1"), expected, "{what}");
+  }
+
+  fn never_restarting(seen: &Arc<Mutex<Vec<Snapshot>>>, what: &str) {
+    assert!(lock(seen).iter().all(|snapshot| !snapshot.restarting), "{what}: {:?}", lock(seen));
   }
 
   fn recorder(seen: &Arc<Mutex<Vec<Snapshot>>>) -> Emit {
@@ -3003,20 +3238,54 @@ mod tests {
     let binary = dir.join(BINARY);
     let script = format!(
       "#!/bin/sh\nsay() {{ printf '%s\\n' \"$1\"; }}\nqr() {{ say \"{{\\\"v\\\":1,\\\"event\\\":\\\"qr\\\",\\\"qr\\\":\\\"$1\\\"}}\"; }}\n\
-       wait_for() {{ while [ ! -e \"$1\" ]; do sleep 0.02; done; }}\n{body}\n"
+       parent=$PPID\nalive() {{ kill -0 \"$parent\" 2>/dev/null; }}\n\
+       wait_for() {{ n=0; while [ ! -e \"$1\" ]; do alive && [ $n -lt 1500 ] || exit 1; n=$((n + 1)); sleep 0.02; done; }}\n\
+       idle() {{ n=0; while alive && [ $n -lt 1500 ]; do n=$((n + 1)); sleep 0.02; done; }}\n{body}\n"
     );
-    fs::write(&binary, script).unwrap();
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Written by a shell of its own, never through a descriptor of this process: a test on another thread that starts
+    // a process while this one writes would hand that descriptor to its child until the child's exec, and Linux refuses
+    // to run a file that is open for writing (ETXTBSY), which `spawn` reads as a bridge that cannot start.
+    let mut writer = Command::new("/bin/sh")
+      .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+      .arg(&binary)
+      .stdin(Stdio::piped())
+      .spawn()
+      .unwrap();
+    writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    assert!(writer.wait().unwrap().success());
     binary
   }
 
+  /// Making the fake bridge on many threads at once while others start theirs never leaves one that cannot start.
+  #[cfg(unix)]
+  #[test]
+  fn a_fake_bridge_can_start_while_other_threads_start_processes() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let starters: Vec<_> = (0..4)
+      .map(|_| {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+          while !stop.load(Ordering::SeqCst) {
+            let _ = Command::new("/bin/sh").args(["-c", "exit 0"]).status();
+          }
+        })
+      })
+      .collect();
+    for _ in 0..100 {
+      let data = temp();
+      let fake = fake_bridge(&data, "exit 0");
+      let status = Command::new(&fake).stdin(Stdio::null()).stdout(Stdio::null()).status();
+      assert!(status.as_ref().is_ok_and(|status| status.success()), "{status:?}");
+    }
+    stop.store(true, Ordering::SeqCst);
+    for starter in starters {
+      starter.join().unwrap();
+    }
+  }
+
   /// Notes the start (the script runs in the store) with what it got: arguments, folder, environment, port and token.
-  const STARTED: &str = "echo \"$#\" > args\npwd -P > cwd\nenv | cut -d= -f1 | sort > env\nprintf %s \"$WHATSAPP_BRIDGE_PORT\" > port\n\
-                         printf %s \"$WHATSAPP_BRIDGE_TOKEN\" > token\nprintf %s \"$WHATSAPP_BRIDGE_STORE\" > store\necho x >> starts";
+  const STARTED: &str = "echo \"$#\" > args\npwd -P > cwd\nenv | cut -d= -f1 | sort > env\nprintf %s \"$WHATSAPP_BRIDGE_PORT\" > port.new && mv port.new port\n\
+                         printf %s \"$WHATSAPP_BRIDGE_TOKEN\" > token.new && mv token.new token\nprintf %s \"$WHATSAPP_BRIDGE_STORE\" > store\necho x >> starts";
   /// Waits for the test's server on the bridge's port (`serve_as_bridge` writes `serving`), then says it listens.
   const SERVE: &str = "wait_for serving\nsay \"{\\\"v\\\":1,\\\"event\\\":\\\"listening\\\",\\\"port\\\":$WHATSAPP_BRIDGE_PORT}\"";
   /// Runs until stdin ends, as the bridge does, and notes that it did.
@@ -3107,7 +3376,7 @@ mod tests {
   #[cfg(unix)]
   #[test]
   fn terminates_then_kills_a_bridge_that_does_not_stop() {
-    for (script, least) in [("trap 'echo term > got-term; exit 0' TERM\nwhile :; do sleep 0.05; done", 500), ("trap '' TERM\nwhile :; do sleep 0.05; done", 1000)] {
+    for (script, least) in [("trap 'echo term > got-term; exit 0' TERM\nidle", 500), ("trap '' TERM\nidle", 1000)] {
       let data = temp();
       let (bridge, _) = watched(quick(), &data);
       let fake = fake_bridge(&data, &format!("{STARTED}\nexec < /dev/null\n{script}"));
@@ -3135,8 +3404,7 @@ mod tests {
     assert_eq!(bridge.wait_until(|snapshot| snapshot.error.is_some()), Snapshot::stopped(Some(Failure::Exited)));
     // Between the exits a restart was planned, and the state said so: not a failure yet.
     assert!(lock(&seen).iter().any(|snapshot| *snapshot == Snapshot { restarting: true, ..Snapshot::stopped(None) }));
-    thread::sleep(Duration::from_millis(400));
-    assert_eq!(starts(&data, "u1"), 3);
+    ended_for_good(&bridge, &data, 3, "three crashes");
     // Every process got a token of its own.
     let runs: Vec<String> = fs::read_to_string(store_of(&data, "u1").join("runs")).unwrap().lines().map(str::to_string).collect();
     let tokens: HashSet<&str> = runs.iter().map(|run| run.split(' ').next().unwrap()).collect();
@@ -3149,7 +3417,7 @@ mod tests {
   fn stops_a_bridge_that_does_not_check_the_token() {
     let data = temp();
     let (bridge, _) = watched(quick(), &data);
-    let fake = fake_bridge(&data, &format!("{STARTED}\n{SERVE}\ntrap 'echo term >> got-term; exit 0' TERM\nwhile :; do sleep 0.05; done"));
+    let fake = fake_bridge(&data, &format!("{STARTED}\n{SERVE}\ntrap 'echo term >> got-term; exit 0' TERM\nidle"));
     bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
     let store = store_of(&data, "u1");
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -3504,7 +3772,7 @@ mod tests {
     let data = temp();
     let (bridge, _) = watched(quick(), &data);
     // Ignores the end of stdin for a moment, so a stop holds the control lock a while.
-    let fake = fake_bridge(&data, &format!("{STARTED}\ntrap 'sleep 0.2; exit 0' TERM\nwhile :; do sleep 0.05; done"));
+    let fake = fake_bridge(&data, &format!("{STARTED}\ntrap 'sleep 0.2; exit 0' TERM\nidle"));
     bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
     bridge.start("u1");
     while starts(&data, "u1") == 0 {
@@ -3544,7 +3812,7 @@ mod tests {
   fn a_hanging_stop_reads_nothing_from_the_leaving_users_store() {
     let data = temp();
     let (bridge, _) = watched(quick(), &data);
-    let fake = fake_bridge(&data, &format!("{STARTED}\nexec < /dev/null\ntrap 'sleep 0.3; exit 0' TERM\nwhile :; do sleep 0.05; done"));
+    let fake = fake_bridge(&data, &format!("{STARTED}\nexec < /dev/null\ntrap 'sleep 0.3; exit 0' TERM\nidle"));
     bridge.connect(data.to_path_buf(), Some(fake), Arc::new(|_: &Snapshot| {}));
     for stop in [true, false] {
       bridge.start("u1");
@@ -3887,10 +4155,12 @@ mod tests {
     Some(format!("HTTP/1.1 {status} Status\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))
   }
 
-  /// A port nothing listens on.
-  fn closed_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
-  }
+  /// A port on 127.0.0.1 nothing listens on, and that no test can take while another runs: every server in these tests
+  /// binds a port the OS hands out (port 0, or one `free_port` got that way), and the OS hands out only ports from its
+  /// ephemeral range, far above this one. Below 1024 too, where Linux lets no ordinary process listen. (A socket that
+  /// is bound and never listens would hold a port as well, but macOS lets a connection to it time out instead of
+  /// refusing it.)
+  const CLOSED_PORT: u16 = 1;
 
   /// A bridge without a token check.
   fn unprotected_answer(request: &Request) -> Option<String> {
@@ -3914,7 +4184,7 @@ mod tests {
       // Only a refusal for want of a token earns the token.
       assert!(lock(&other.requests).iter().all(|request| request.token.is_none()));
     }
-    assert_eq!(probe(closed_port(), Some(TOKEN)), Probe::Nothing);
+    assert_eq!(probe(CLOSED_PORT, Some(TOKEN)), Probe::Nothing);
     // The first request goes without the token, so a bridge that ignores it never sees it.
     let open = server(unprotected_answer);
     assert_eq!(probe(open.port, Some(TOKEN)), Probe::Unprotected);
@@ -3940,7 +4210,7 @@ mod tests {
     assert_eq!(send(refused.port, TOKEN, "31612345678", "Hi", None, REQUEST_TIMEOUT), sent(false, "refused"));
     let plain = server(|_| http(400, "Message or media path is required\n"));
     assert_eq!(send(plain.port, TOKEN, "31612345678", "Hi", None, REQUEST_TIMEOUT), sent(false, "refused"));
-    assert_eq!(send(closed_port(), TOKEN, "31612345678", "Hi", None, REQUEST_TIMEOUT), sent(false, "bridge_stopped"));
+    assert_eq!(send(CLOSED_PORT, TOKEN, "31612345678", "Hi", None, REQUEST_TIMEOUT), sent(false, "bridge_stopped"));
     // Taken, never answered: it may have gone out, so it is not called refused.
     let silent = server(|_| None);
     assert_eq!(send(silent.port, TOKEN, "31612345678", "Hi", None, Duration::from_millis(300)), sent(false, "unconfirmed"));
@@ -4093,7 +4363,7 @@ mod tests {
 
     assert_eq!(download(bridge.port, TOKEN, &store, &media_dir, "A9", "120363000000000001@g.us", REQUEST_TIMEOUT), Err("not_found".to_string()));
     assert_eq!(download(bridge.port, TOKEN, &store, &media_dir, "A1", "31612345678@s.whatsapp.net", REQUEST_TIMEOUT), Err("not_media".to_string()));
-    assert_eq!(download(closed_port(), TOKEN, &store, &media_dir, "A3", "120363000000000001@g.us", REQUEST_TIMEOUT), Err("bridge_stopped".to_string()));
+    assert_eq!(download(CLOSED_PORT, TOKEN, &store, &media_dir, "A3", "120363000000000001@g.us", REQUEST_TIMEOUT), Err("bridge_stopped".to_string()));
     let failing = server(|_| http(500, r#"{"success":false,"message":"Failed to download media: incomplete media information for download"}"#));
     assert_eq!(download(failing.port, TOKEN, &store, &media_dir, "A3", "120363000000000001@g.us", REQUEST_TIMEOUT), Err("failed".to_string()));
   }
