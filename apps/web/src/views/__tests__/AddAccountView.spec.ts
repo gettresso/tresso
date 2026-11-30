@@ -561,7 +561,7 @@ describe('connecting a mail account', () => {
 
       expect(dialog(wrapper).get('h1').text()).toBe('Set up manually')
       const banner = dialog(wrapper).get('.cf-danger-row')
-      expect(banner.text()).toContain('We could not reach imap.fastmail.com')
+      expect(banner.text()).toContain('We could not reach the incoming mail server imap.fastmail.com')
       expect(banner.text()).toContain('The server did not answer on port 993, so check the server name and the port. Outgoing mail was not checked yet.')
       expect(banner.get('.cf-technical').text()).toBe('No answer after 15 seconds (imap.fastmail.com:993).')
       expect(dialog(wrapper).findAll('legend .status')).toHaveLength(0)
