@@ -235,7 +235,7 @@ jobs:
           test -d "${version}" || { echo "Sparkle.framework has no Versions/B: check the signing paths below." >&2; exit 1; }
           sign() { codesign --force --timestamp --options runtime --sign "${identity}" "$@"; }
           sign "${version}/XPCServices/Installer.xpc"
-          # The downloader keeps the entitlements Sparkle gave it (the bundler signs both services once more).
+          # Sparkle's own entitlements stay on the downloader here; the bundler signs both services once more.
           sign --preserve-metadata=entitlements "${version}/XPCServices/Downloader.xpc"
           sign "${version}/Autoupdate"
           sign "${version}/Updater.app"
@@ -255,9 +255,9 @@ jobs:
           # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it.
           APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity || '-' }}
           NOTARIZE: ${{ steps.signing.outputs.notarize }}
-          NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
-          NOTARY_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          NOTARY_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
+          NOTARY_APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
+          NOTARY_APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
           # Tauri skips the Finder layout of the DMG (background, icon positions) on CI unless told otherwise.
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
