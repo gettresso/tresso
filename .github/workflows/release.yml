@@ -157,9 +157,10 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           set -euo pipefail
           adhoc() {
@@ -172,10 +173,10 @@ jobs:
             adhoc
           fi
           missing=()
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8; do
             [ -n "${!name}" ] || missing+=("${name}")
           done
-          if [ "${#missing[@]}" -eq 5 ]; then
+          if [ "${#missing[@]}" -eq 6 ]; then
             echo "No Developer ID here: an ad-hoc signature, so Apple Silicon runs the app once the quarantine is lifted."
             adhoc
           fi
@@ -203,7 +204,14 @@ jobs:
           intermediate="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
           curl --fail --silent --show-error --location --retry 3 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "${intermediate}"
           echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  ${intermediate}" | shasum -a 256 --check --quiet
-          security import "${intermediate}" -k "${keychain}"
+          # A runner that already trusts this intermediate refuses a second copy; the identity check below is what
+          # decides whether the chain is complete.
+          if ! imported="$(security import "${intermediate}" -k "${keychain}" 2>&1)"; then
+            case "${imported}" in
+              *"already exists"*) echo "The runner already has Apple's intermediate." ;;
+              *) echo "${imported}" >&2; exit 1 ;;
+            esac
+          fi
           rm -f "${intermediate}"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
           # In front of the keychains that are already searched, so codesign finds the identity by its name.
@@ -242,6 +250,13 @@ jobs:
           sign "${framework}"
           codesign --verify --deep --strict "${framework}"
 
+          # The team's API key Apple notarizes with, as the file notarytool and Tauri read; the last macOS step removes
+          # it. Asked for the history first, so a wrong key fails here and not after the bundling.
+          key="${RUNNER_TEMP}/notarization-key.p8"
+          ( umask 077; printf '%s\n' "${APPLE_API_KEY_P8}" > "${key}" )
+          xcrun notarytool history --key "${key}" --key-id "${APPLE_API_KEY}" --issuer "${APPLE_API_ISSUER}" > /dev/null \
+            || { echo "Apple does not accept the notarization key (APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_P8)." >&2; exit 1; }
+
           echo "identity=${identity}" >> "${GITHUB_OUTPUT}"
           echo "notarize=true" >> "${GITHUB_OUTPUT}"
 
@@ -255,9 +270,9 @@ jobs:
           # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it.
           APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity || '-' }}
           NOTARIZE: ${{ steps.signing.outputs.notarize }}
-          NOTARY_APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
-          NOTARY_APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
-          NOTARY_APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          NOTARY_API_KEY: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_API_KEY || '' }}
+          NOTARY_API_ISSUER: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_API_ISSUER || '' }}
+          NOTARY_API_KEY_PATH: ${{ runner.temp }}/notarization-key.p8
           # Tauri skips the Finder layout of the DMG (background, icon positions) on CI unless told otherwise.
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
@@ -267,9 +282,10 @@ jobs:
             BUNDLES="${BUNDLES//,msi/}"
           fi
           # Tauri has Apple notarize the app, and staples the ticket to it, as soon as these three exist, also when
-          # they are empty: so they exist only for a build signed with the Developer ID.
+          # they are empty, and an ad-hoc signed app cannot be notarized: so they exist only for a build signed with
+          # the Developer ID.
           if [ "${NOTARIZE}" = "true" ]; then
-            export APPLE_ID="${NOTARY_APPLE_ID}" APPLE_PASSWORD="${NOTARY_APPLE_PASSWORD}" APPLE_TEAM_ID="${NOTARY_APPLE_TEAM_ID}"
+            export APPLE_API_KEY="${NOTARY_API_KEY}" APPLE_API_ISSUER="${NOTARY_API_ISSUER}" APPLE_API_KEY_PATH="${NOTARY_API_KEY_PATH}"
           fi
           npx tauri bundle --target "${TARGET}" --bundles "${BUNDLES}" --config "${TAURI_CONFIG_OVERRIDE}"
 
@@ -401,9 +417,9 @@ jobs:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.version.outputs.version }}
           IDENTITY: ${{ steps.signing.outputs.identity }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
           app="apps/desktop/src-tauri/target/${TARGET}/release/bundle/macos/Tresso.app"
@@ -419,15 +435,16 @@ jobs:
           spctl --assess --type execute --verbose=2 "${app}"
 
           codesign --force --timestamp --sign "${IDENTITY}" "${image}"
+          notary=(--key "${RUNNER_TEMP}/notarization-key.p8" --key-id "${APPLE_API_KEY}" --issuer "${APPLE_API_ISSUER}")
           result="${RUNNER_TEMP}/notarization.json"
-          xcrun notarytool submit "${image}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait --timeout 30m --output-format json | tee "${result}"
+          xcrun notarytool submit "${image}" "${notary[@]}" --wait --timeout 30m --output-format json | tee "${result}"
           status="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).status ?? "")' "${result}")"
           id="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).id ?? "")' "${result}")"
           rm -f "${result}"
           if [ "${status}" != "Accepted" ]; then
             echo "Apple did not accept the disk image (${status})." >&2
             if [ -n "${id}" ]; then
-              xcrun notarytool log "${id}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" >&2 || true
+              xcrun notarytool log "${id}" "${notary[@]}" >&2 || true
             fi
             exit 1
           fi
@@ -435,11 +452,12 @@ jobs:
           xcrun stapler validate "${image}"
           spctl --assess --type open --context context:primary-signature --verbose=2 "${image}"
 
-      - name: Remove the signing keychain (macOS)
+      - name: Remove the signing keychain and key (macOS)
         if: always() && runner.os == 'macOS'
         shell: bash
         run: |
-          # Also after a signing step that failed halfway; an ad-hoc build made no keychain.
+          # Also after a signing step that failed halfway; an ad-hoc build made no keychain and no key file.
+          rm -f "${RUNNER_TEMP}/notarization-key.p8"
           keychain="${RUNNER_TEMP}/signing.keychain-db"
           if [ -e "${keychain}" ]; then security delete-keychain "${keychain}"; fi
 
@@ -697,7 +715,7 @@ jobs:
           TAG: ${{ github.ref_name }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           VERSION: ${{ needs.version.outputs.version }}
-          # A release has all five signing secrets or none (Prepare signing), so one of them tells which it was.
+          # A release has all six signing secrets or none (Prepare signing), so one of them tells which it was.
           NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' }}
         run: |
           set -euo pipefail
