@@ -191,6 +191,7 @@ jobs:
           keychain="${RUNNER_TEMP}/signing.keychain-db"
           keychain_password="$(openssl rand -hex 24)"
           certificate="${RUNNER_TEMP}/certificate.p12"
+          trap 'rm -f "${certificate}"' EXIT
           security create-keychain -p "${keychain_password}" "${keychain}"
           security set-keychain-settings -lut 21600 "${keychain}"
           security unlock-keychain -p "${keychain_password}" "${keychain}"
@@ -234,7 +235,7 @@ jobs:
           test -d "${version}" || { echo "Sparkle.framework has no Versions/B: check the signing paths below." >&2; exit 1; }
           sign() { codesign --force --timestamp --options runtime --sign "${identity}" "$@"; }
           sign "${version}/XPCServices/Installer.xpc"
-          # The downloader keeps the entitlements Sparkle gave it.
+          # The downloader keeps the entitlements Sparkle gave it (the bundler signs both services once more).
           sign --preserve-metadata=entitlements "${version}/XPCServices/Downloader.xpc"
           sign "${version}/Autoupdate"
           sign "${version}/Updater.app"
@@ -251,12 +252,12 @@ jobs:
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           TARGET: ${{ matrix.target }}
           BUNDLES: ${{ matrix.bundles }}
-          # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it and,
-          # given the three values below, has Apple notarize the app and staples the ticket to it.
+          # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it.
           APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity || '-' }}
-          APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          NOTARIZE: ${{ steps.signing.outputs.notarize }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
+          NOTARY_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          NOTARY_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           # Tauri skips the Finder layout of the DMG (background, icon positions) on CI unless told otherwise.
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
@@ -264,6 +265,11 @@ jobs:
           # Windows Installer only takes numeric versions, so a prerelease ships the setup.exe alone.
           if [ "${PRERELEASE}" = "true" ]; then
             BUNDLES="${BUNDLES//,msi/}"
+          fi
+          # Tauri has Apple notarize the app, and staples the ticket to it, as soon as these three exist, also when
+          # they are empty: so they exist only for a build signed with the Developer ID.
+          if [ "${NOTARIZE}" = "true" ]; then
+            export APPLE_ID="${NOTARY_APPLE_ID}" APPLE_PASSWORD="${NOTARY_APPLE_PASSWORD}" APPLE_TEAM_ID="${NOTARY_APPLE_TEAM_ID}"
           fi
           npx tauri bundle --target "${TARGET}" --bundles "${BUNDLES}" --config "${TAURI_CONFIG_OVERRIDE}"
 
@@ -414,18 +420,28 @@ jobs:
 
           codesign --force --timestamp --sign "${IDENTITY}" "${image}"
           result="${RUNNER_TEMP}/notarization.json"
-          xcrun notarytool submit "${image}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait --output-format json | tee "${result}"
+          xcrun notarytool submit "${image}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait --timeout 30m --output-format json | tee "${result}"
           status="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).status ?? "")' "${result}")"
+          id="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).id ?? "")' "${result}")"
           rm -f "${result}"
-          [ "${status}" = "Accepted" ] || { echo "Apple did not accept the disk image (${status})." >&2; exit 1; }
+          if [ "${status}" != "Accepted" ]; then
+            echo "Apple did not accept the disk image (${status})." >&2
+            if [ -n "${id}" ]; then
+              xcrun notarytool log "${id}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" >&2 || true
+            fi
+            exit 1
+          fi
           xcrun stapler staple "${image}"
           xcrun stapler validate "${image}"
           spctl --assess --type open --context context:primary-signature --verbose=2 "${image}"
 
       - name: Remove the signing keychain (macOS)
-        if: always() && runner.os == 'macOS' && steps.signing.outputs.notarize == 'true'
+        if: always() && runner.os == 'macOS'
         shell: bash
-        run: security delete-keychain "${RUNNER_TEMP}/signing.keychain-db"
+        run: |
+          # Also after a signing step that failed halfway; an ad-hoc build made no keychain.
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          if [ -e "${keychain}" ]; then security delete-keychain "${keychain}"; fi
 
       # Tauri's updater (Windows, Linux) installs only files signed with this key; the app trusts its public half in
       # tauri.conf.json. Signed in a step of its own, so no bundling tool ever sees the key. A pull request from a fork
