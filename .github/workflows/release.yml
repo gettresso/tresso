@@ -144,6 +144,106 @@ jobs:
           echo "TAURI_CONFIG_OVERRIDE=${config}" >> "${GITHUB_ENV}"
           npx tauri build --no-bundle --target "${TARGET}" --config "${config}"
 
+      # A release is signed with the Developer ID in the secrets and notarized by Apple; without them (a fork, a
+      # repository that never got them) and on every pull request the app keeps its ad-hoc signature. The certificate
+      # lives in a keychain of this job only, which the last macOS step removes again. Runs after the build, so
+      # nothing that compiles ever sees the keys.
+      - name: Prepare signing (macOS)
+        id: signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_type == 'tag' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          adhoc() {
+            echo "identity=-" >> "${GITHUB_OUTPUT}"
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          }
+          if [ "${EVENT}" = "pull_request" ]; then
+            echo "A pull request is not signed with the Developer ID: an ad-hoc signature."
+            adhoc
+          fi
+          missing=()
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || missing+=("${name}")
+          done
+          if [ "${#missing[@]}" -eq 5 ]; then
+            echo "No Developer ID here: an ad-hoc signature, so Apple Silicon runs the app once the quarantine is lifted."
+            adhoc
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            if [ "${TAG}" = "true" ]; then
+              echo "A release is signed with a Developer ID or not at all. Missing: ${missing[*]}." >&2
+              exit 1
+            fi
+            echo "::warning::Ad-hoc signature: these secrets are missing: ${missing[*]}."
+            adhoc
+          fi
+
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          certificate="${RUNNER_TEMP}/certificate.p12"
+          security create-keychain -p "${keychain_password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${keychain_password}" "${keychain}"
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${certificate}"
+          security import "${certificate}" -f pkcs12 -k "${keychain}" -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${certificate}"
+          # Apple's intermediate that issued the certificate: a runner without it finds no valid identity. Pinned, so
+          # nothing else can be put into the chain.
+          intermediate="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+          curl --fail --silent --show-error --location --retry 3 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "${intermediate}"
+          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  ${intermediate}" | shasum -a 256 --check --quiet
+          security import "${intermediate}" -k "${keychain}"
+          rm -f "${intermediate}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain}" > /dev/null
+          # In front of the keychains that are already searched, so codesign finds the identity by its name.
+          existing=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"; line="${line%\"}"
+            if [ -n "${line}" ]; then existing+=("${line}"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${keychain}" ${existing[@]+"${existing[@]}"}
+
+          # Only an identity whose chain to Apple checks out is listed as valid, so this also catches a certificate
+          # that expired or was revoked.
+          identity="$(security find-identity -v -p codesigning "${keychain}" | sed -nE 's/.*"(Developer ID Application: [^"]+)".*/\1/p' | head -n 1)"
+          if [ -z "${identity}" ]; then
+            echo "APPLE_CERTIFICATE holds no valid Developer ID Application identity:" >&2
+            security find-identity -p codesigning "${keychain}" >&2
+            exit 1
+          fi
+          case "${identity}" in
+            *"(${APPLE_TEAM_ID})") ;;
+            *) echo "The certificate is not of team APPLE_TEAM_ID." >&2; exit 1 ;;
+          esac
+
+          # Sparkle comes ad-hoc signed, and Apple notarizes only code of the app's own team: signed again from the
+          # inside out, before the bundler copies the framework into the app. The build fetched it (fetch-sparkle.mjs).
+          framework="apps/desktop/.sparkle/Sparkle.framework"
+          version="${framework}/Versions/B"
+          test -d "${version}" || { echo "Sparkle.framework has no Versions/B: check the signing paths below." >&2; exit 1; }
+          sign() { codesign --force --timestamp --options runtime --sign "${identity}" "$@"; }
+          sign "${version}/XPCServices/Installer.xpc"
+          # The downloader keeps the entitlements Sparkle gave it.
+          sign --preserve-metadata=entitlements "${version}/XPCServices/Downloader.xpc"
+          sign "${version}/Autoupdate"
+          sign "${version}/Updater.app"
+          sign "${framework}"
+          codesign --verify --deep --strict "${framework}"
+
+          echo "identity=${identity}" >> "${GITHUB_OUTPUT}"
+          echo "notarize=true" >> "${GITHUB_OUTPUT}"
+
       - name: Bundle
         shell: bash
         working-directory: apps/desktop
@@ -151,8 +251,12 @@ jobs:
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           TARGET: ${{ matrix.target }}
           BUNDLES: ${{ matrix.bundles }}
-          # No Apple Developer ID yet: an ad-hoc signature, so Apple Silicon runs the app once the quarantine is lifted.
-          APPLE_SIGNING_IDENTITY: '-'
+          # The Developer ID's name, or "-" for an ad-hoc signature (Prepare signing). Tauri signs the app with it and,
+          # given the three values below, has Apple notarize the app and staples the ticket to it.
+          APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.identity || '-' }}
+          APPLE_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ steps.signing.outputs.notarize == 'true' && secrets.APPLE_TEAM_ID || '' }}
           # Tauri skips the Finder layout of the DMG (background, icon positions) on CI unless told otherwise.
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
@@ -220,9 +324,9 @@ jobs:
                 echo "Tresso.app has no Sparkle.framework" >&2
                 exit 1
               fi
-              # The app runs with the hardened runtime, and loads the ad-hoc signed Sparkle.framework only because
-              # library validation is off (src-tauri/Entitlements.plist). Without either, it would not start or not
-              # update.
+              # The app runs with the hardened runtime. An ad-hoc signed build loads Sparkle.framework only because
+              # library validation is off (src-tauri/Entitlements.plist); the entitlement stays until a release signed
+              # with the Developer ID has been seen to update itself without it.
               codesign --verify --deep --strict "${app}"
               flags="$(codesign --display --verbose "${app}" 2>&1 | sed -n 's/^CodeDirectory.*flags=\(0x[0-9a-f]*\)(\([^)]*\)).*/\2/p')"
               case ",${flags}," in
@@ -281,6 +385,47 @@ jobs:
               ;;
           esac
           ls -la dist
+
+      # Tauri had Apple notarize the app; the disk image around it is what people download, so it gets a ticket of its
+      # own and opens without a warning, also offline. First everything is checked the way Gatekeeper will check it.
+      - name: Notarize the disk image (macOS)
+        if: runner.os == 'macOS' && steps.signing.outputs.notarize == 'true'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          app="apps/desktop/src-tauri/target/${TARGET}/release/bundle/macos/Tresso.app"
+          image="dist/Tresso-${VERSION}.dmg"
+
+          # Every piece of code in the app is of this team, and the app carries Apple's ticket.
+          codesign --verify --deep --strict --verbose=2 "${app}"
+          while IFS= read -r -d '' code; do
+            details="$(codesign --display --verbose=2 "${code}" 2>&1)"
+            grep -q "^TeamIdentifier=${APPLE_TEAM_ID}$" <<< "${details}" || { echo "Not signed by the team: ${code}" >&2; exit 1; }
+          done < <(find "${app}" \( -name '*.app' -o -name '*.xpc' -o -name '*.framework' -o -name Autoupdate -o -path '*/Contents/MacOS/*' \) -not -type l -print0)
+          xcrun stapler validate "${app}"
+          spctl --assess --type execute --verbose=2 "${app}"
+
+          codesign --force --timestamp --sign "${IDENTITY}" "${image}"
+          result="${RUNNER_TEMP}/notarization.json"
+          xcrun notarytool submit "${image}" --apple-id "${APPLE_ID}" --password "${APPLE_PASSWORD}" --team-id "${APPLE_TEAM_ID}" --wait --output-format json | tee "${result}"
+          status="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).status ?? "")' "${result}")"
+          rm -f "${result}"
+          [ "${status}" = "Accepted" ] || { echo "Apple did not accept the disk image (${status})." >&2; exit 1; }
+          xcrun stapler staple "${image}"
+          xcrun stapler validate "${image}"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "${image}"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && steps.signing.outputs.notarize == 'true'
+        shell: bash
+        run: security delete-keychain "${RUNNER_TEMP}/signing.keychain-db"
 
       # Tauri's updater (Windows, Linux) installs only files signed with this key; the app trusts its public half in
       # tauri.conf.json. Signed in a step of its own, so no bundling tool ever sees the key. A pull request from a fork
@@ -536,6 +681,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
           VERSION: ${{ needs.version.outputs.version }}
+          # A release has all five signing secrets or none (Prepare signing), so one of them tells which it was.
+          NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' }}
         run: |
           set -euo pipefail
           # What's new since the previous release, from the commit subjects. A prerelease counts from the previous tag
@@ -565,8 +712,10 @@ jobs:
 
           Or download an installer below. Every file is listed in `SHA256SUMS`.
           EOF
-          printf '%s\n' "The macOS app is not notarized yet: after opening \`Tresso-${VERSION}.dmg\`, use" \
-            '**System Settings > Privacy & Security > Open Anyway** once.' >> notes.md
+          if [ "${NOTARIZED}" != "true" ]; then
+            printf '%s\n' "The macOS app is not notarized yet: after opening \`Tresso-${VERSION}.dmg\`, use" \
+              '**System Settings > Privacy & Security > Open Anyway** once.' >> notes.md
+          fi
           cat notes.md
           # Exactly SHA256SUMS, the files it lists, their updater signatures and the install scripts. The Sparkle
           # signature only feeds the appcast; anything else here is a mistake.
