@@ -392,70 +392,106 @@ onBeforeUnmount(() => {
         />
         <UnsubscribeAction class="unsubscribe" :offer="unsubscribe" />
       </div>
-      <div class="classification">
-        <ClassificationMenu
-          :thread-id="thread.id"
-          :subject="thread.subject"
-          :smart-inbox-id="thread.smartInboxId ?? null"
-          :verdict="thread.verdict ?? null"
-          show-smart-inbox
-        />
-        <span v-if="classificationReasonText(thread.classificationReason ?? null)" class="reason">{{ classificationReasonText(thread.classificationReason ?? null) }}</span>
+      <!-- The actions stay put; only what is under them scrolls, and an open message keeps its sender line in view. -->
+      <div class="scroll">
+        <div class="column">
+          <div class="classification">
+            <ClassificationMenu
+              :thread-id="thread.id"
+              :subject="thread.subject"
+              :smart-inbox-id="thread.smartInboxId ?? null"
+              :verdict="thread.verdict ?? null"
+              show-smart-inbox
+            />
+            <span v-if="classificationReasonText(thread.classificationReason ?? null)" class="reason">{{ classificationReasonText(thread.classificationReason ?? null) }}</span>
+          </div>
+          <h2 class="subject">{{ thread.subject || '(no subject)' }}</h2>
+          <ul v-if="todos.length > 0" class="todos" aria-label="Todos from this conversation">
+            <li v-for="todo in todos" :key="todo.id">
+              <RouterLink :to="{ name: 'todo', params: { todoId: todo.id } }" class="todo" :class="{ done: todo.completedAt !== null }">
+                <AppIcon name="todo" :size="15" />
+                <span class="todo-title">{{ todo.title }}</span>
+                <span class="todo-state">{{ dueLabel(todo, new Date()) ?? 'Open' }}</span>
+              </RouterLink>
+            </li>
+          </ul>
+          <p v-for="item in waitingOn" :key="item.id" class="handed" :class="{ late: handOverStatus(item) === 'overdue' }">
+            <AppIcon name="delegate" />
+            <span class="handed-text">
+              Handed over to <strong>{{ senderName(item.delegate) }}</strong>, {{ handOverStatus(item) === 'overdue' ? 'was due' : 'due' }} {{ shortDue(item.dueAt) }}
+            </span>
+            <RouterLink :to="{ name: 'waiting', query: { nudge: item.id } }" class="handed-action">Nudge</RouterLink>
+            <button type="button" class="handed-action" @click="handOvers.markDone(item)">Mark done</button>
+          </p>
+          <MessageCard
+            v-for="message in messages"
+            :key="message.id"
+            :message="message"
+            :expanded="expanded.has(message.id)"
+            @toggle="toggle(message.id)"
+          />
+        </div>
       </div>
-      <h2 class="subject">{{ thread.subject || '(no subject)' }}</h2>
-      <ul v-if="todos.length > 0" class="todos" aria-label="Todos from this conversation">
-        <li v-for="todo in todos" :key="todo.id">
-          <RouterLink :to="{ name: 'todo', params: { todoId: todo.id } }" class="todo" :class="{ done: todo.completedAt !== null }">
-            <AppIcon name="todo" :size="15" />
-            <span class="todo-title">{{ todo.title }}</span>
-            <span class="todo-state">{{ dueLabel(todo, new Date()) ?? 'Open' }}</span>
-          </RouterLink>
-        </li>
-      </ul>
-      <p v-for="item in waitingOn" :key="item.id" class="handed" :class="{ late: handOverStatus(item) === 'overdue' }">
-        <AppIcon name="delegate" />
-        <span class="handed-text">
-          Handed over to <strong>{{ senderName(item.delegate) }}</strong>, {{ handOverStatus(item) === 'overdue' ? 'was due' : 'due' }} {{ shortDue(item.dueAt) }}
-        </span>
-        <RouterLink :to="{ name: 'waiting', query: { nudge: item.id } }" class="handed-action">Nudge</RouterLink>
-        <button type="button" class="handed-action" @click="handOvers.markDone(item)">Mark done</button>
-      </p>
-      <MessageCard
-        v-for="message in messages"
-        :key="message.id"
-        :message="message"
-        :expanded="expanded.has(message.id)"
-        @toggle="toggle(message.id)"
-      />
     </div>
   </article>
 </template>
 
 <style scoped>
+/*
+ * Solid paper, not glass: mail is written for a white page, so on tinted glass every message stood out as a white
+ * box. On paper the mail and the pane are one sheet.
+ */
 .pane {
+  display: flex;
+  flex-direction: column;
   min-height: 0;
-  overflow-y: auto;
-  background: var(--surface);
-  -webkit-backdrop-filter: var(--glass-material);
-  backdrop-filter: var(--glass-material);
+  overflow: hidden;
+  background: var(--paper);
   box-shadow: var(--glass-edge);
 }
 .inner {
-  /* The board's reading column: 760 px of text at most, so a line of mail stays readable on a wide window. */
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+/* The board's reading column: 760 px of text at most, so a line of mail stays readable on a wide window. */
+.actions,
+.column {
   max-width: 840px;
-  padding: 24px 40px 32px;
+  padding-inline: 40px;
+}
+.column {
+  padding-bottom: 32px;
 }
 @media (max-width: 760px) {
-  .inner {
-    padding: 16px;
+  .actions,
+  .column {
+    padding-inline: 16px;
+  }
+  .column {
+    padding-bottom: 16px;
   }
 }
 .actions {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  margin-bottom: 16px;
+  padding-block: 12px;
+}
+/* The sender line of an open message stays at the top of the scroller for as long as that message is in view. */
+.column :deep(.message:not(.collapsed) > .head) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--paper);
 }
 .tool {
   display: inline-flex;
