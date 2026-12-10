@@ -2046,8 +2046,9 @@ protocol, so every client syncs the same way:
   clears a failure nor notes the copy as synced; after a failure every notification pulls. From a server that sends no `latest` the status counts
   the items stored so far ("Syncing… 1,240 items so far"). While a sync is under way, or a copy that cannot sync has
   not synced for 30 minutes, the mail lists show a quiet notice that what they show may be out of date. The web and
-  desktop clients show the status at the foot of the sidebar, with a thin progress line when the fraction is known and
-  a polite live region that speaks per quarter; the phone shows it under the inbox's title. The phone has no network listener, so it never says "Offline"; a lost
+  desktop clients show the status at the foot of the sidebar as one line of text (no progress bar: the text says how
+  far it is) with a polite live region that speaks per quarter; the phone shows it under the inbox's title, with a thin
+  progress line when the fraction is known. The phone has no network listener, so it never says "Offline"; a lost
   connection shows there as "Reconnecting…". The engine notes every
   completed pull in the copy (`markSynced`), so "Last synced" holds after a restart.
 - `mailFrameDocument` wraps a sanitized body in the document for the sandboxed frame, with its Content-Security-Policy.
