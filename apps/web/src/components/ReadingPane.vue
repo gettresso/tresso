@@ -177,7 +177,7 @@ function toggle(messageId: string): void {
  */
 function keepInView(messageId: string): void {
   const view = scroller.value
-  const card = view?.querySelectorAll<HTMLElement>('.message')[messages.value.findIndex((message) => message.id === messageId)]
+  const card = view?.querySelectorAll<HTMLElement>(':scope > .column > .message')[messages.value.findIndex((message) => message.id === messageId)]
   if (!view || !card) {
     return
   }
@@ -414,7 +414,7 @@ onBeforeUnmount(() => {
         />
         <UnsubscribeAction class="unsubscribe" :offer="unsubscribe" />
       </div>
-      <!-- The actions stay put; only what is under them scrolls, and an open message keeps its sender line in view. -->
+      <!-- On a wide window the actions stay put: only what is under them scrolls, and an open message keeps its sender line in view. -->
       <div ref="scroller" class="scroll">
         <div class="column">
           <div class="classification">
