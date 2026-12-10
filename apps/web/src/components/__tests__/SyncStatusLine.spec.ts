@@ -21,7 +21,6 @@ function line(change: Partial<SyncFacts>) {
     wrapper,
     text: wrapper.find('.line').exists() ? wrapper.get('.line').text() : '',
     loader: wrapper.find('.logo-loader').exists(),
-    progress: wrapper.find('.progress').exists() ? wrapper.get('.fill').attributes('style') : null,
     announced: wrapper.get('[role="status"]').text(),
   }
 }
@@ -50,10 +49,10 @@ describe('SyncStatusLine', () => {
     }
   })
 
-  it('draws a thin progress line only when the fraction is known', () => {
-    expect(line({ pull: pull({ cursor: 620, latest: 1000, pages: 2, hasMore: true }), origin: 0, lastSyncedAt: null })).toMatchObject({ text: 'Getting your mail, 62%', progress: 'transform: scaleX(0.62);' })
-    expect(line({ pull: pull({ cursor: 600, items: 40, pages: 1, hasMore: true }), origin: 0 }).progress).toBeNull()
-    expect(line({}).progress).toBeNull()
+  it('says the progress in its text and draws no bar', () => {
+    const shown = line({ pull: pull({ cursor: 620, latest: 1000, pages: 2, hasMore: true }), origin: 0, lastSyncedAt: null })
+    expect(shown.text).toBe('Getting your mail, 62%')
+    expect(shown.wrapper.find('.progress').exists()).toBe(false)
   })
 
   it('announces politely, by the quarter, not every percent', () => {
