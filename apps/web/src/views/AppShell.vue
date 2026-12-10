@@ -466,9 +466,13 @@ html.vibrant .frame-shell.collapsed .frame-toggle {
   outline-offset: -2px;
   border-radius: var(--radius-control);
 }
-/* The window's material shows around the card only; the content keeps Tresso's canvas, to the window's edges. */
-html.vibrant .frame-shell .stage {
-  background: var(--canvas-light), var(--canvas);
+/*
+ * One ground for the whole window: the content sits on the same fill as the sidebar's column (the system material on
+ * macOS, the window grey elsewhere, Tresso's canvas in dark mode). With a canvas of its own the content met the column
+ * in a hard edge, grey against the canvas's blue light.
+ */
+.frame-shell .stage {
+  background: var(--frame-window-fill);
 }
 /* 52 high, no line under it: the title from 10 right of the content's edge, the capsules ending 8 from the window's. */
 .stage > .frame-strip {
