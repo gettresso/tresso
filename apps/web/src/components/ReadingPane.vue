@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { classificationReasonText, dueLabel, triagePlacement, unsubscribeOffer, todoSourceMessage, type MessageAction, type SyncedMessage, type SyncedThread, type Todo, handOverStatus, openHandOversOf } from '@tresso/core'
 import { errorMessage } from '@/api/errors'
@@ -157,12 +157,34 @@ watch(
   },
 )
 
+const scroller = ref<HTMLElement | null>(null)
+
 function toggle(messageId: string): void {
   const next = new Set(expanded.value)
-  if (!next.delete(messageId)) {
+  const folded = next.delete(messageId)
+  if (!folded) {
     next.add(messageId)
   }
   expanded.value = next
+  if (folded) {
+    void nextTick(() => keepInView(messageId))
+  }
+}
+
+/**
+ * A message folded from its sender line while that line was stuck to the top would leave the reader below it, in
+ * the middle of the next message: the folded line goes back to its own place, above the view. This brings it back.
+ */
+function keepInView(messageId: string): void {
+  const view = scroller.value
+  const card = view?.querySelectorAll<HTMLElement>('.message')[messages.value.findIndex((message) => message.id === messageId)]
+  if (!view || !card) {
+    return
+  }
+  const above = view.getBoundingClientRect().top - card.getBoundingClientRect().top
+  if (above > 0) {
+    view.scrollTop -= above
+  }
 }
 
 /** Archives, trashes or moves the whole conversation and goes back to the list. */
@@ -393,7 +415,7 @@ onBeforeUnmount(() => {
         <UnsubscribeAction class="unsubscribe" :offer="unsubscribe" />
       </div>
       <!-- The actions stay put; only what is under them scrolls, and an open message keeps its sender line in view. -->
-      <div class="scroll">
+      <div ref="scroller" class="scroll">
         <div class="column">
           <div class="classification">
             <ClassificationMenu
@@ -460,23 +482,17 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
 }
-/* The board's reading column: 760 px of text at most, so a line of mail stays readable on a wide window. */
+/*
+ * The board's reading column: 760 px of text at most, so a line of mail stays readable on a wide window. The actions
+ * keep to the same column, so they line up with the mail.
+ */
 .actions,
 .column {
   max-width: 840px;
   padding-inline: 40px;
 }
 .column {
-  padding-bottom: 32px;
-}
-@media (max-width: 760px) {
-  .actions,
-  .column {
-    padding-inline: 16px;
-  }
-  .column {
-    padding-bottom: 16px;
-  }
+  padding-block: 4px 32px;
 }
 .actions {
   display: flex;
@@ -492,6 +508,38 @@ onBeforeUnmount(() => {
   top: 0;
   z-index: 1;
   background: var(--paper);
+}
+/* At the top of the scroller a ring outside the line would be cut off. */
+.column :deep(.message:not(.collapsed) > .head:focus-visible) {
+  outline-offset: -2px;
+}
+/* A control reached with Tab is scrolled clear of the stuck sender line (64 px: a 36 px avatar and its padding). */
+.scroll {
+  scroll-padding-top: 72px;
+}
+/*
+ * On a phone the actions wrap to two or three rows of 44 px: pinned together with a sender line they would leave too
+ * little of the screen for the mail. There the whole pane scrolls as one and nothing sticks.
+ */
+@media (max-width: 760px) {
+  .actions,
+  .column {
+    padding-inline: 16px;
+  }
+  .column {
+    padding-bottom: 16px;
+  }
+  .inner {
+    display: block;
+    overflow-y: auto;
+  }
+  .scroll {
+    overflow: visible;
+    scroll-padding-top: 0;
+  }
+  .column :deep(.message:not(.collapsed) > .head) {
+    position: static;
+  }
 }
 .tool {
   display: inline-flex;

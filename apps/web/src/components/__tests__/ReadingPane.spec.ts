@@ -431,6 +431,19 @@ describe('ReadingPane actions', () => {
     expect(loading.get('a[aria-label="Back to the list"]').attributes('href')).toBe('/')
   })
 
+  it('keeps the actions above the scroller and lets an open message stick its sender line', async () => {
+    const wrapper = mountPane()
+    await opened(wrapper)
+
+    expect(wrapper.find('.scroll .actions').exists()).toBe(false)
+    expect(wrapper.find('.scroll .column .subject').exists()).toBe(true)
+    // The sticky rule in ReadingPane reaches into MessageCard: it holds only while the card keeps this shape.
+    const cards = wrapper.findAll('.scroll .column > .message')
+    expect(cards.length).toBeGreaterThan(0)
+    expect(wrapper.findAll('.column .message:not(.collapsed) > button.head')).toHaveLength(wrapper.findAll('.message:not(.collapsed)').length)
+    expect(wrapper.find('.column .message.collapsed').exists() || cards.length === 1).toBe(true)
+  })
+
   it('shows the three verdicts with their keys, as triage does', async () => {
     const wrapper = mountPane()
     await opened(wrapper)
