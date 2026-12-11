@@ -7,7 +7,8 @@
  *
  * Only the desktop app sets html.frame (platform/frame.ts), and only its signed-in shell html.frame-shell; the browser
  * build never renders any of it. Content (the mail list, the reading pane, the calendar), fonts, the ink primary button
- * and the brand colours stay Tresso's. Dark mode keeps Tresso's colours: only sizes, radii and positions apply there.
+ * and the brand colours stay Tresso's; the ground under the content is the window's fill (AppShell). Dark mode keeps
+ * Tresso's colours for the card and the controls: only sizes, radii and positions apply there.
  */
 :root {
   /* Sidebar: 190 to 300 wide, 220 by default (the column: inset, card, gap). */
