@@ -467,9 +467,10 @@ html.vibrant .frame-shell.collapsed .frame-toggle {
   border-radius: var(--radius-control);
 }
 /*
- * One ground for the whole window: the content sits on the same fill as the sidebar's column (the system material on
- * macOS, the window grey elsewhere, Tresso's canvas in dark mode). With a canvas of its own the content met the column
- * in a hard edge, grey against the canvas's blue light.
+ * One ground for the window: the content sits on the same fill as the sidebar's column. That is the system material on
+ * macOS (light and dark), the window grey on Windows and Linux in light mode and Tresso's canvas there in dark mode.
+ * With a canvas of its own the content met the column in a hard edge, grey against the canvas's blue light. Settings
+ * keeps its own solid ground (SettingsLayout).
  */
 .frame-shell .stage {
   background: var(--frame-window-fill);

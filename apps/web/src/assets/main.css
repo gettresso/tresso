@@ -90,7 +90,10 @@
   --glass-material: blur(28px) saturate(185%);
   /* What lies behind a dialog: blurred a little, so the dialog's glass stands out. */
   --scrim-blur: blur(6px);
-  /* The canvas: the verdict colours as soft light, so the glass above it has something to bend. */
+  /*
+   * The canvas: the verdict colours as soft light, so the glass above it has something to bend. The desktop app's
+   * signed-in shell does not show it: there the content sits on the window's fill (AppShell).
+   */
   --canvas-light:
     radial-gradient(60vmax 50vmax at 8% 0%, rgb(35 65 214 / 16%), transparent 70%),
     radial-gradient(50vmax 45vmax at 100% 10%, rgb(224 112 27 / 13%), transparent 70%),
