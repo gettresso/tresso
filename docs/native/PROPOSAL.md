@@ -13,6 +13,21 @@ The spike that goes with this proposal is in `native/` (section 8). It signs in 
 system's authentication browser, keeps the tokens in the keychain, reads the mail accounts and folders from the API and
 shows them in the system sidebar of a SwiftUI app for macOS 26.
 
+## Look and wording (the rule for every phase)
+
+- Follow the system. The sidebar is the system's own `NavigationSplitView` sidebar, edge to edge, with no background or
+  card of our own, the system's selection, section headers and fold button in its default place, SF Symbols in the
+  system's sidebar tint and plain counts. No tint of Tresso's own: the system accent colour.
+- Everything is in sentence case: menu items, buttons, sidebar rows, window titles, section headers and every other
+  label. Only names keep their capitals ("About Tresso", "Hide Tresso", "AutoFill"). This departs from the macOS
+  title case convention on purpose, menus included.
+- SwiftUI and AppKit title their standard menu items in title case. The app replaces those command groups with the same
+  actions in its own words, turns off the items AppKit adds by itself (dictation, emoji, tabs, the automatic full
+  screen item) and gives the few AppKit items no group replaces (such as Bring all to front) their sentence case
+  wording at launch and whenever a menu opens, with a list of words that are names. The spike does this
+  (`TressoMacApp.swift`).
+- Words shown to the user live in Swift and are localized there.
+
 Contents:
 
 1. What goes into the Rust core and what stays in Swift
@@ -124,7 +139,7 @@ app and the Expo app until they are replaced.
 | `whatsapp.rs` | 4905 | Mostly reused | Starting, watching and stopping the bridge, reading its store read only, its REST API on 127.0.0.1, downloads with a SHA-256 check, the pairing QR. Little of it is Tauri: the `Emit` plumbing and the commands fall away, the rest moves into a macOS-only crate (section 5.5). |
 | `mcp_install.rs` | 191 | Reused as it is | Checking an MCP endpoint and building Cursor's install link is plain Rust; it moves into the core. |
 | `updates.rs` | 459 | Falls away | Loads Sparkle at runtime through Objective-C for Tauri. A SwiftUI app uses Sparkle directly (section 5.6). The relaunch handshake (save the draft, wait for uploads, ask about unsaved settings) is kept, in Swift. |
-| `menu.rs` | 1207 | Falls away; its spec stays | The menu bar as data, with tests for order, ids and shortcuts. SwiftUI `Commands` build the same menus; the data and its tests are the reference for phase 2 and 3. |
+| `menu.rs` | 1207 | Falls away; its spec stays | The menu bar as data, with tests for order, ids and shortcuts. SwiftUI `Commands` build the same menus; the data and its tests are the reference for phase 2 and 3, for order, ids and shortcuts. The words change to sentence case (see "Look and wording"). |
 | `quit.rs` | 843 | Falls away | Works around Tauri not implementing `applicationShouldTerminate:`. AppKit gives the native app that directly. |
 | `glass.rs` | 604 | Falls away | Places `NSGlassEffectView`s under the web view. The system `NavigationSplitView` sidebar has Liquid Glass by itself. |
 | `context_menu.rs`, `accessibility.rs`, `lib.rs`, `main.rs` | | Fall away | WebKit context menu surgery, the reduced transparency setting for the web view, Tauri setup. |
@@ -401,7 +416,7 @@ phone does now.
 ### 5.6 Sparkle updates
 
 Native answer: Sparkle 2 as a Swift package (ChatKeep does exactly this), `SPUStandardUpdaterController` behind "Check
-for Updates…" in the app menu, the same EdDSA public key and an appcast. The relaunch handshake of `updates.rs` and
+for updates…" in the app menu, the same EdDSA public key and an appcast. The relaunch handshake of `updates.rs` and
 `quit.rs` becomes an `SPUUpdaterDelegate` that postpones the relaunch until the draft is saved, uploads and a send
 under way are done, and the user answered the unsaved settings question.
 
@@ -478,7 +493,7 @@ go-ahead.
 
 | Piece | Done means |
 |---|---|
-| 2.1 App shell | Bundle identifier settled (question 5), Developer ID signing and notarization in a manual workflow, menu bar skeleton after `menu.rs`, minimum macOS 26. |
+| 2.1 App shell | Bundle identifier settled (question 5), Developer ID signing and notarization in a manual workflow, menu bar skeleton after `menu.rs` in sentence case, minimum macOS 26. |
 | 2.2 Sign-in | Server field, metadata discovery, sign-in, signed-out and expired states, keychain carry-over from the Tauri app if question 5 allows. Screenshot. |
 | 2.3 Sidebar | Accounts, folders, smart inboxes and the fixed places, plain unread counts, system look as decided. Screenshot. |
 | 2.4 Mail list | Threads with sender, subject, snippet, time, unread and flags; keyboard navigation; fast with 10 000 threads. Screenshot. |
@@ -565,7 +580,7 @@ go-ahead.
 | FFI | `native/crates/tresso-ffi` | UniFFI: `TressoCore` (constructor, `restore`, `beginSignIn`, async `completeSignIn`, async `signOut`, async `loadSidebar`), the foreign traits `Keychain` and `SessionObserver`, records and errors. Checks the server address (https, or http on this computer only). |
 | Generator | `native/crates/uniffi-bindgen` | `uniffi-bindgen-swift` of the workspace's UniFFI version. |
 | Dev server | `native/crates/tresso-dev-server` | A stand-in API on 127.0.0.1 with made-up demo data: metadata, authorize (checks client, redirect URI and S256), token (checks the PKCE verifier, rotates refresh tokens), revoke, `/me`, mail accounts, a two page delta. `--auto-approve` sends the browser back at once for unattended runs. |
-| macOS app | `native/apple` | SwiftUI, macOS 26: sign-in with `ASWebAuthenticationSession`, `SystemKeychain`, a `NavigationSplitView` with the system sidebar (sections per account, SF Symbols, system selection and fold button, no own background or tint), Sign Out in the app menu. |
+| macOS app | `native/apple` | SwiftUI, macOS 26: sign-in with `ASWebAuthenticationSession`, `SystemKeychain`, a `NavigationSplitView` with the system sidebar (sections per account, SF Symbols, system selection and fold button, no own background or tint), every menu item in sentence case with "Sign out" in the app menu and "Hide sidebar" or "Show sidebar" in the View menu. |
 | Scripts | `native/scripts` | `build-xcframework.sh` (core, bindings, XCFramework), `build-mac-app.sh` (the app bundle, ad-hoc signed). |
 
 ### 8.2 Which OAuth client
@@ -611,17 +626,26 @@ Verified on 17 December 2026 on this Mac (macOS 27.2, Xcode 27.3, Swift 6.4.4, R
   `ASWebAuthenticationSession`, the PKCE exchange, `/me`, the mail accounts and both delta pages, in that order (the
   dev server's request log); the token set landed in the keychain.
 - A second launch of the same build restored the sign-in from the keychain and loaded the sidebar without signing in
-  again. The screenshot `native/screenshots/macos-sidebar-light.png` is of that window (light mode, window active).
+  again. The screenshot `native/screenshots/macos-sidebar-light.png` is of that window in light mode. In the build
+  that is committed the window is not active in the screenshot (grey window buttons): another app held the focus and
+  macOS did not hand it over to the spike (two tries). An earlier capture of the build before the menu wording
+  change did show the window active; the window itself did not change between the two builds.
+- The expired path, by accident: the dev server was restarted, forgot its tokens and refused the refresh with
+  `invalid_grant`; the app ended the sign-in, removed the token set from the keychain and showed "Your sign-in has
+  expired. Sign in again."
+- The menu wording: the app run with `-printMenuTitles YES` lists every menu item in sentence case except names and
+  one-word items.
 
 Not verified:
 
 - Against the real Symfony API: no Tresso Docker stack existed on this Mac, and building it was out of proportion for
   phase 0 (piece 1.11).
-- Signing out from the app's menu (the core's sign-out is covered by unit tests; the menu item was not clicked).
+- Signing out from the app's menu, and the menu items' actions (the core's sign-out is covered by unit tests; no
+  menu item was clicked).
 - The sign-in page's button in the authentication sheet: the screenshot run used `--auto-approve`, because nobody was
   at the computer to approve control of the app.
 - The core built for iOS (the iOS Rust targets are not installed here).
 - The `ephemeral` authentication session versus the shared one (section 5.7).
 - The keychain behaviour of a Developer ID signed build (section 5.3). The ad-hoc rebuilt app did trigger a keychain
-  question for an item an earlier build wrote; that run was stopped without answering it, and the screenshot run used
-  a separate keychain service (`-keychainService`).
+  question for an item an earlier build wrote, twice; both runs were stopped without answering it, and the screenshot
+  runs used a keychain service of their own (`-keychainService`).
