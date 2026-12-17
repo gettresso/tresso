@@ -6,14 +6,20 @@ struct ContentView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        switch model.phase {
-        case .starting:
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .signedOut, .signingIn:
-            SignInView()
-        case .signedIn:
-            MailView()
+        Group {
+            switch model.phase {
+            case .starting:
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .signedOut, .signingIn:
+                SignInView()
+            case .signedIn:
+                MailView()
+            }
+        }
+        // Here and not on one of the phases' views: the keychain alert of a sign-in comes as the phase changes.
+        .alert(model.alert ?? "", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+            Button("OK", role: .cancel) {}
         }
     }
 }
@@ -111,9 +117,6 @@ struct SignInView: View {
             if model.takeSignInOnLaunch() {
                 await model.signIn(with: webAuthenticationSession)
             }
-        }
-        .alert(model.alert ?? "", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
-            Button("OK", role: .cancel) {}
         }
     }
 }

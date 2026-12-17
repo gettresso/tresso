@@ -4,15 +4,20 @@
 #
 # The app declares no URL scheme. Sign-in runs in ASWebAuthenticationSession, which catches the
 # tresso://auth/callback answer itself, so the spike never competes with the Tauri app for tresso:// links.
+#
+#   CONFIGURATION=release  a release build of the Swift app (default: debug). The spike's test switches
+#                          (-signInOnLaunch, -keychainService, -printMenuTitles, the dev server as the default
+#                          address) exist in debug builds only, so the unattended run needs the default.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 scripts/build-xcframework.sh
 
+configuration="${CONFIGURATION:-debug}"
 cd apple
-swift build -c release --product TressoMac
-bin_path="$(swift build -c release --product TressoMac --show-bin-path)"
+swift build -c "$configuration" --product TressoMac
+bin_path="$(swift build -c "$configuration" --product TressoMac --show-bin-path)"
 
 app="build/Tresso Spike.app"
 rm -rf "$app"
@@ -27,4 +32,4 @@ cp Resources/Info.plist "$app/Contents/Info.plist"
 # The core is linked in statically, so signing the app signs it all.
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-echo "Built native/apple/$app ($(lipo -archs "$app/Contents/MacOS/TressoMac")), ad-hoc signed"
+echo "Built native/apple/$app ($(lipo -archs "$app/Contents/MacOS/TressoMac"), $configuration), ad-hoc signed"

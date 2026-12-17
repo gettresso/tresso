@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 use crate::error::CoreError;
-use crate::session::Session;
+use crate::session::{Session, SignInId};
 
 /// Change numbers per page, as the web client asks.
 const PAGE_LIMIT: u32 = 500;
@@ -120,18 +120,21 @@ struct ChangePage {
 /// # Errors
 ///
 /// Whatever the session's requests give: not signed in, an ended session, no answer, an unexpected answer.
+/// [`CoreError::NotSignedIn`] too when the sign-in changed while the pages came in: every page is read under the
+/// sign-in that was there at the start, so two users' accounts never end up in one sidebar.
 pub async fn load_sidebar(session: &Session) -> Result<Vec<AccountFolders>, CoreError> {
-    let accounts: Vec<MailAccount> = session.get_json("/api/v1/mail-accounts").await?;
-    let folders = pull_folders(session).await?;
+    let sign_in = session.current_sign_in()?;
+    let accounts: Vec<MailAccount> = session.get_json_for(sign_in, "/api/v1/mail-accounts").await?;
+    let folders = pull_folders(session, sign_in).await?;
     Ok(arrange(accounts, folders))
 }
 
-async fn pull_folders(session: &Session) -> Result<Vec<Folder>, CoreError> {
+async fn pull_folders(session: &Session, sign_in: SignInId) -> Result<Vec<Folder>, CoreError> {
     let mut folders: HashMap<String, Folder> = HashMap::new();
     let mut since = 0_u64;
     for _ in 0..MAX_PAGES {
         let page: ChangePage =
-            session.get_json(&format!("/api/v1/sync/changes?since={since}&limit={PAGE_LIMIT}")).await?;
+            session.get_json_for(sign_in, &format!("/api/v1/sync/changes?since={since}&limit={PAGE_LIMIT}")).await?;
         for folder in page.folders {
             folders.insert(folder.id.clone(), folder);
         }
@@ -149,11 +152,12 @@ async fn pull_folders(session: &Session) -> Result<Vec<Folder>, CoreError> {
             return Ok(folders.into_values().collect());
         }
         if page.cursor <= since {
-            return Err(CoreError::InvalidAnswer("the delta did not move on".into()));
+            // A cursor that does not move would ask for the same page for ever.
+            return Err(CoreError::InvalidAnswer);
         }
         since = page.cursor;
     }
-    Err(CoreError::InvalidAnswer("the delta did not end".into()))
+    Err(CoreError::InvalidAnswer)
 }
 
 fn arrange(accounts: Vec<MailAccount>, folders: Vec<Folder>) -> Vec<AccountFolders> {
@@ -195,7 +199,7 @@ mod tests {
 
     #[tokio::test]
     async fn pages_through_the_delta_and_orders_the_folders() {
-        let h = Harness::signed_in();
+        let h = Harness::signed_in().await;
         h.http.on("/api/v1/mail-accounts", json(200, ACCOUNTS));
         h.http.on(
             "/api/v1/sync/changes",
@@ -248,15 +252,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_delta_that_does_not_move_on_is_refused() {
-        let h = Harness::signed_in();
+        let h = Harness::signed_in().await;
         h.http.on("/api/v1/mail-accounts", json(200, "[]"));
         h.http.on("/api/v1/sync/changes", json(200, r#"{"cursor":0,"hasMore":true,"folders":[],"deleted":[]}"#));
-        assert!(matches!(load_sidebar(&h.session).await.unwrap_err(), CoreError::InvalidAnswer(_)));
+        assert!(matches!(load_sidebar(&h.session).await.unwrap_err(), CoreError::InvalidAnswer));
     }
 
     #[tokio::test]
     async fn a_deleted_account_takes_its_folders_along() {
-        let h = Harness::signed_in();
+        let h = Harness::signed_in().await;
         h.http.on("/api/v1/mail-accounts", json(200, "[]"));
         h.http.on(
             "/api/v1/sync/changes",
@@ -268,7 +272,8 @@ mod tests {
                 ),
             ),
         );
-        let folders = pull_folders(&h.session).await.unwrap();
+        let sign_in = h.session.current_sign_in().unwrap();
+        let folders = pull_folders(&h.session, sign_in).await.unwrap();
         assert!(folders.is_empty());
     }
 }

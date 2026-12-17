@@ -2,17 +2,20 @@
 //! native/scripts/build-xcframework.sh). It is a thin layer: every rule is in `tresso-core`; this crate only turns the
 //! core's types into records and enums UniFFI can carry, and the app's keychain and observer into the core's traits.
 //!
-//! - [`TressoCore`] is one sign-in to one server. Its async methods become Swift `async` methods; they run on a
-//!   tokio runtime UniFFI keeps, never on the caller's thread.
+//! - [`TressoCore`] is one sign-in to one server. Its async methods become Swift `async` methods. The Swift side
+//!   drives them: the generated code polls the Rust future from the calling Swift task, so the core's code (and the
+//!   keychain calls it makes) runs on whatever thread that task runs on. `async_runtime = "tokio"` only wraps each
+//!   future so reqwest and tokio's timer find a tokio runtime; it does not move the work onto tokio's threads.
+//!   TressoKit's generated methods are nonisolated, so from the app they run on Swift's cooperative pool, never on the
+//!   main thread.
 //! - [`Keychain`] and [`SessionObserver`] are implemented in Swift and called by the core (UniFFI foreign traits).
 
 use std::sync::Arc;
 
 use tresso_core::CoreError;
 use tresso_core::api::{self, FolderRole};
-use tresso_core::clock::SystemClock;
-use tresso_core::http::ReqwestClient;
 use tresso_core::oauth::OAuthConfig;
+use tresso_core::platform::Platform;
 use tresso_core::session::{Session, SessionListener, SessionState};
 use tresso_core::store::{SecureStore, StoreError};
 
@@ -80,7 +83,7 @@ impl From<CoreError> for TressoError {
             CoreError::OAuth { message, code } => TressoError::OAuth { message, code },
             CoreError::Transport(_) => TressoError::Transport { message },
             CoreError::Server { status } => TressoError::Server { status },
-            CoreError::InvalidAnswer(_) => TressoError::InvalidAnswer { message },
+            CoreError::InvalidAnswer => TressoError::InvalidAnswer { message },
             CoreError::Storage(_) => TressoError::Storage { message },
             CoreError::InvalidInput(_) => TressoError::InvalidInput { message },
         }
@@ -104,8 +107,9 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for KeychainError {
     }
 }
 
-/// The app's secure store: on Apple platforms the keychain, one generic password item per key. Called from the
-/// core's own threads, never the main thread.
+/// The app's secure store: on Apple platforms the keychain, one generic password item per key. Called synchronously
+/// from inside the core's futures, so on the thread of the Swift task that awaits the core: never the main thread as
+/// long as the app calls the core from nonisolated code (TressoKit's generated methods are).
 #[uniffi::export(foreign)]
 pub trait Keychain: Send + Sync {
     /// The value under `key`, or nil.
@@ -140,12 +144,14 @@ impl From<SessionState> for SignInState {
     }
 }
 
-/// Hears the core change the sign-in (an ended session in the middle of a request, say). Called on the core's
-/// threads: the app moves to the main actor itself.
+/// Hears the core change the sign-in (an ended session in the middle of a request, say). Called on whatever thread
+/// the change happened on: the app moves to the main actor itself.
 #[uniffi::export(foreign)]
 pub trait SessionObserver: Send + Sync {
     /// The sign-in changed.
     fn session_changed(&self, state: SignInState);
+    /// The keychain did not keep or remove the sign-in; `message` is the text to show.
+    fn storage_failed(&self, message: String);
 }
 
 /// Which server and OAuth client to sign in with.
@@ -232,18 +238,21 @@ pub struct SidebarAccount {
     pub folders: Vec<SidebarFolder>,
 }
 
+/// The keychain as the core's store. The keychain answers synchronously (and in a moment, unless the system asks the
+/// user to unlock it), so each call completes within one poll.
 struct KeychainStore(Arc<dyn Keychain>);
 
+#[async_trait::async_trait]
 impl SecureStore for KeychainStore {
-    fn load(&self, key: &str) -> Result<Option<String>, StoreError> {
+    async fn load(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.0.load(key.to_owned()).map_err(|error| StoreError(error.to_string()))
     }
 
-    fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
+    async fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.0.save(key.to_owned(), value.to_owned()).map_err(|error| StoreError(error.to_string()))
     }
 
-    fn remove(&self, key: &str) -> Result<(), StoreError> {
+    async fn remove(&self, key: &str) -> Result<(), StoreError> {
         self.0.remove(key.to_owned()).map_err(|error| StoreError(error.to_string()))
     }
 }
@@ -254,10 +263,14 @@ impl SessionListener for ObserverListener {
     fn session_changed(&self, state: SessionState) {
         self.0.session_changed(state.into());
     }
+
+    fn storage_failed(&self, message: String) {
+        self.0.storage_failed(message);
+    }
 }
 
 /// Checks the server address: https, or plain http only on this computer (as the API and the sign-in screens of the
-/// other apps allow), no user or password in it.
+/// other apps allow); no user or password, and nothing after the host and port (API paths are added to it).
 fn checked_api_url(raw: &str) -> Result<String, TressoError> {
     let invalid = |message: &str| TressoError::InvalidInput { message: message.to_owned() };
     let url = url::Url::parse(raw.trim())
@@ -270,6 +283,9 @@ fn checked_api_url(raw: &str) -> Result<String, TressoError> {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(invalid("The server's address cannot hold a user name or password."));
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid("Enter only the server's address, such as https://api.gettresso.com."));
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -291,25 +307,24 @@ impl TressoCore {
         observer: Arc<dyn SessionObserver>,
     ) -> Result<Arc<Self>, TressoError> {
         let api_url = checked_api_url(&config.api_url)?;
-        let http = ReqwestClient::new().map_err(|error| TressoError::Transport { message: error.to_string() })?;
+        let platform = Platform::native(Arc::new(KeychainStore(keychain)))
+            .map_err(|error| TressoError::Transport { message: error.to_string() })?;
         let session = Session::new(
             OAuthConfig::new(api_url, config.client_id, config.redirect_uri),
-            Arc::new(http),
-            Arc::new(KeychainStore(keychain)),
-            Arc::new(SystemClock),
+            platform,
             Some(Arc::new(ObserverListener(observer))),
         );
         Ok(Arc::new(Self { session }))
     }
 
-    /// Loads the sign-in the keychain holds.
-    pub fn restore(&self) -> Result<SignInState, TressoError> {
-        Ok(self.session.restore()?.into())
+    /// Loads the sign-in the keychain holds, and finishes a sign-out that was cut off.
+    pub async fn restore(&self) -> Result<SignInState, TressoError> {
+        Ok(self.session.restore().await?.into())
     }
 
     /// Starts a sign-in; returns the authorization page to open in `ASWebAuthenticationSession`.
-    pub fn begin_sign_in(&self) -> Result<String, TressoError> {
-        Ok(self.session.begin_sign_in()?)
+    pub async fn begin_sign_in(&self) -> Result<String, TressoError> {
+        Ok(self.session.begin_sign_in().await?)
     }
 
     /// Completes the sign-in with the address the authentication session came back with.
@@ -360,6 +375,12 @@ mod tests {
         assert!(checked_api_url("http://tresso.example.com").is_err());
         assert!(checked_api_url("https://user:pass@tresso.example.com").is_err());
         assert!(checked_api_url("not an address").is_err());
+        assert!(
+            checked_api_url("https://tresso.example.com/api").is_err(),
+            "a path would be put before every API path"
+        );
+        assert!(checked_api_url("https://tresso.example.com/?a=1").is_err());
+        assert!(checked_api_url("https://tresso.example.com/#top").is_err());
     }
 
     #[test]

@@ -1,11 +1,17 @@
 import Foundation
 import Security
 
-/// The core's secure store on Apple platforms: one generic password item per key, under one service. The items stay
-/// on this device (`ThisDeviceOnly`) and are readable after the first unlock, so a sync in the background works
-/// once the user has logged in.
+/// The core's secure store on Apple platforms: one generic password item per key, under one service.
 ///
-/// The core calls it from its own threads, never the main thread: the system may ask the user to unlock the keychain.
+/// On iOS the items live in the data protection keychain, stay on this device (`ThisDeviceOnly`) and are readable
+/// after the first unlock, so a sync in the background works. On macOS this spike sets no
+/// `kSecUseDataProtectionKeychain`, so the items go to the login keychain, where the accessibility attribute has no
+/// effect and access is decided per program (an ad-hoc signed rebuild is another program and gets asked). The data
+/// protection keychain on macOS needs a keychain access group entitlement, so it comes with a signed build in piece
+/// 2.1 of docs/native/PROPOSAL.md.
+///
+/// The core calls it from inside its futures, on the thread of the Swift task that awaits the core: TressoKit's
+/// methods are nonisolated, so that is never the main thread, which matters when the system asks to unlock.
 public final class SystemKeychain: Keychain {
     private let service: String
 

@@ -11,6 +11,12 @@ struct TressoMacApp: App {
             ContentView()
                 .environment(model)
                 .task { await model.start() }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
+                    model.isFullScreen = true
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
+                    model.isFullScreen = false
+                }
         }
         .defaultSize(width: 980, height: 620)
         .commands { SentenceCaseCommands(model: model) }
@@ -74,7 +80,7 @@ struct SentenceCaseCommands: Commands {
                 .keyboardShortcut("a")
         }
         CommandGroup(replacing: .toolbar) {
-            Button("Enter full screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
+            Button(model.isFullScreen ? "Exit full screen" : "Enter full screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
                 .keyboardShortcut("f", modifiers: [.command, .control])
         }
     }
@@ -99,26 +105,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // AppKit adds some items itself (Close all, Bring all to front, the sidebar item) that no command group
-        // replaces. They get our wording at launch and again whenever a menu opens, as SwiftUI may rebuild the bar.
+        // AppKit adds some items itself (Bring all to front, the Window menu's move and tile submenus) that no command
+        // group replaces. They get our wording at launch, whenever a menu opens and whenever AppKit adds an item, as
+        // SwiftUI may rebuild the bar and AppKit fills some submenus only when they open.
         MenuWording.apply()
-        NotificationCenter.default.addObserver(
-            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
-        ) { _ in
-            MainActor.assumeIsolated { MenuWording.apply() }
+        for name in [NSMenu.didBeginTrackingNotification, NSMenu.didAddItemNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { MenuWording.apply() }
+            }
         }
-        // `-printMenuTitles YES`: lists every menu item, to check the wording without clicking through the menus.
+        #if DEBUG
+        // `-printMenuTitles YES` (debug builds only): lists every menu item, submenus included, to check the wording
+        // without clicking through the menus.
         guard UserDefaults.standard.bool(forKey: "printMenuTitles"), let menu = NSApp.mainMenu else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             MenuWording.apply()
-            for top in menu.items {
-                print("[\(top.title)]")
-                for item in top.submenu?.items ?? [] where !item.isSeparatorItem {
-                    print("  \(item.title)")
-                }
-            }
+            MenuWording.print(menu, depth: 0)
             fflush(stdout)
         }
+        #endif
     }
 }
 
@@ -130,14 +135,40 @@ enum MenuWording {
     static func apply() {
         guard let menu = NSApp.mainMenu else { return }
         for top in menu.items {
-            for item in top.submenu?.items ?? [] where !item.isSeparatorItem {
+            if let submenu = top.submenu {
+                apply(to: submenu)
+            }
+        }
+    }
+
+    /// Every item of `menu` and of its submenus, except what holds other programs' or windows' names: the Services
+    /// menu lists services in their apps' own words, and the Window menu lists windows by their titles.
+    private static func apply(to menu: NSMenu) {
+        guard menu !== NSApp.servicesMenu else { return }
+        for item in menu.items where !item.isSeparatorItem {
+            if item.action != #selector(NSWindow.makeKeyAndOrderFront(_:)) {
                 let wording = sentenceCase(item.title)
                 if wording != item.title {
                     item.title = wording
                 }
             }
+            if let submenu = item.submenu {
+                apply(to: submenu)
+            }
         }
     }
+
+    #if DEBUG
+    static func print(_ menu: NSMenu, depth: Int) {
+        for item in menu.items where !item.isSeparatorItem {
+            let indent = String(repeating: "  ", count: depth)
+            Swift.print(depth == 0 ? "[\(item.title)]" : "\(indent)\(item.title)")
+            if let submenu = item.submenu, submenu !== NSApp.servicesMenu {
+                print(submenu, depth: depth + 1)
+            }
+        }
+    }
+    #endif
 
     static func sentenceCase(_ title: String) -> String {
         let words = title.split(separator: " ", omittingEmptySubsequences: false)

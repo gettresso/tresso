@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tokio::sync::Notify;
 
-use crate::clock::Clock;
+use crate::clock::{Clock, TokioTimer};
 use crate::http::{HttpClient, HttpRequest, HttpResponse, TransportError};
 use crate::oauth::OAuthConfig;
+use crate::platform::Platform;
 use crate::session::{Session, SessionListener, SessionState};
 use crate::store::{SecureStore, StoreError};
 
@@ -99,7 +100,14 @@ impl HttpClient for FakeHttp {
 #[derive(Default)]
 pub struct MemoryStore {
     values: Mutex<HashMap<String, String>>,
+    /// Refuse every call.
     pub refuse: AtomicBool,
+    /// Refuse saves only.
+    pub refuse_save: AtomicBool,
+    /// Refuse removals only.
+    pub refuse_remove: AtomicBool,
+    /// Opened before a save of the tokens goes through, when set: lets a test hold a save half way.
+    pub save_gate: Mutex<Option<Arc<Notify>>>,
 }
 
 impl MemoryStore {
@@ -112,24 +120,31 @@ impl MemoryStore {
     }
 }
 
+#[async_trait]
 impl SecureStore for MemoryStore {
-    fn load(&self, key: &str) -> Result<Option<String>, StoreError> {
+    async fn load(&self, key: &str) -> Result<Option<String>, StoreError> {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(StoreError("locked".into()));
         }
         Ok(self.get(key))
     }
 
-    fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        if self.refuse.load(Ordering::SeqCst) {
+    async fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let gate = self.save_gate.lock().unwrap().clone();
+        if let Some(gate) = gate
+            && key == crate::store::TOKENS_KEY
+        {
+            gate.notified().await;
+        }
+        if self.refuse.load(Ordering::SeqCst) || self.refuse_save.load(Ordering::SeqCst) {
             return Err(StoreError("locked".into()));
         }
         self.put(key, value);
         Ok(())
     }
 
-    fn remove(&self, key: &str) -> Result<(), StoreError> {
-        if self.refuse.load(Ordering::SeqCst) {
+    async fn remove(&self, key: &str) -> Result<(), StoreError> {
+        if self.refuse.load(Ordering::SeqCst) || self.refuse_remove.load(Ordering::SeqCst) {
             return Err(StoreError("locked".into()));
         }
         self.values.lock().unwrap().remove(key);
@@ -146,17 +161,28 @@ impl Clock for FixedClock {
 }
 
 #[derive(Default)]
-pub struct Recorder(pub Mutex<Vec<SessionState>>);
+pub struct Recorder {
+    states: Mutex<Vec<SessionState>>,
+    storage: Mutex<Vec<String>>,
+}
 
 impl Recorder {
     pub fn states(&self) -> Vec<SessionState> {
-        self.0.lock().unwrap().clone()
+        self.states.lock().unwrap().clone()
+    }
+
+    pub fn storage_failures(&self) -> Vec<String> {
+        self.storage.lock().unwrap().clone()
     }
 }
 
 impl SessionListener for Recorder {
     fn session_changed(&self, state: SessionState) {
-        self.0.lock().unwrap().push(state);
+        self.states.lock().unwrap().push(state);
+    }
+
+    fn storage_failed(&self, message: String) {
+        self.storage.lock().unwrap().push(message);
     }
 }
 
@@ -177,24 +203,29 @@ impl Harness {
         let store = Arc::new(MemoryStore::default());
         let clock = Arc::new(FixedClock(AtomicI64::new(NOW)));
         let recorder = Arc::new(Recorder::default());
+        let platform =
+            Platform { http: http.clone(), store: store.clone(), clock: clock.clone(), timer: Arc::new(TokioTimer) };
         let session = Arc::new(Session::new(
             OAuthConfig::new(API, "desktop", "tresso://auth/callback"),
-            http.clone(),
-            store.clone(),
-            clock.clone(),
+            platform,
             Some(recorder.clone()),
         ));
         Self { http, store, clock, recorder, session }
     }
 
+    /// Access token `a1` (valid for an hour) and refresh token `r1` of user `u1`, as stored for `api`.
+    pub fn stored_sign_in(api: &str) -> String {
+        format!(
+            r#"{{"accessToken":"a1","refreshToken":"r1","expiresAt":{},"userId":"u1","apiUrl":"{api}"}}"#,
+            NOW + 3_600_000
+        )
+    }
+
     /// A session that is signed in with access token `a1` (valid for an hour) and refresh token `r1`.
-    pub fn signed_in() -> Self {
+    pub async fn signed_in() -> Self {
         let harness = Self::new();
-        harness.store.put(
-            crate::store::TOKENS_KEY,
-            &format!(r#"{{"accessToken":"a1","refreshToken":"r1","expiresAt":{},"userId":"u1"}}"#, NOW + 3_600_000),
-        );
-        harness.session.restore().unwrap();
+        harness.store.put(crate::store::TOKENS_KEY, &Self::stored_sign_in(API));
+        harness.session.restore().await.unwrap();
         harness
     }
 

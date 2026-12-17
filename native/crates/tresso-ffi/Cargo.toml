@@ -13,8 +13,8 @@ name = "tresso_ffi"
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
+async-trait.workspace = true
 tresso-core = { path = "../tresso-core" }
 thiserror.workspace = true
-tokio.workspace = true
 uniffi = { workspace = true, features = ["tokio"] }
 url.workspace = true
