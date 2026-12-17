@@ -1,0 +1,14 @@
+[package]
+name = "tresso-dev-server"
+description = "A stand-in for the Tresso API with demo data, for running the native spike on this computer only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tresso-core = { path = "../tresso-core", default-features = false }
+serde_json.workspace = true
+tiny_http = "0.12"
+url.workspace = true

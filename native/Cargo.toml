@@ -1,0 +1,31 @@
+# The Rust core of Tresso's native apps (macOS and iOS in SwiftUI; later Android and the web through WebAssembly).
+# Apart from apps/desktop/src-tauri on purpose: the Tauri app keeps building as it is until the native app replaces it.
+# See docs/native/PROPOSAL.md.
+[workspace]
+resolver = "3"
+members = [
+    "crates/tresso-core",
+    "crates/tresso-ffi",
+    "crates/tresso-dev-server",
+    "crates/uniffi-bindgen",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.23"
+getrandom = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+uniffi = "0.33"
+url = "2"
