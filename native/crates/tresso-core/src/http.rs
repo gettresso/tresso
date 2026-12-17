@@ -5,9 +5,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-/// How long one request may take, the whole answer included, before it is given up (as `REQUEST_TIMEOUT_MS` in
-/// packages/core and the 20 seconds of docs/ARCHITECTURE.md, section 3.2).
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::clock::{self, Timer};
+use crate::platform::MaybeSendSync;
+
+/// How long a request to the API may take, the whole answer included (`REQUEST_TIMEOUT_MS` in packages/core): a page
+/// of 500 changes from a slow server still arrives.
+pub const API_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a request to the token endpoint may take (`TOKEN_TIMEOUT_MS` in the apps, the 20 seconds of
+/// docs/ARCHITECTURE.md, section 3.2): a refresh holds every other request up, so it gives up sooner.
+pub const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The HTTP method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,40 +79,40 @@ pub enum TransportError {
     /// The connection failed or broke off.
     #[error("The server could not be reached ({0}).")]
     Unreachable(String),
-    /// No whole answer within [`REQUEST_TIMEOUT`].
+    /// No whole answer within the time limit.
     #[error("The server took too long to answer.")]
     Timeout,
 }
 
 /// Carries a request to the server and brings the answer back. Redirects are not followed: the API never sends one to
 /// a client of ours, and a redirect to another host would drop the `Authorization` header.
-#[async_trait]
-pub trait HttpClient: Send + Sync {
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait HttpClient: MaybeSendSync {
     /// Sends the request and returns the answer, whatever its status.
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
-/// Sends with the time limit of [`REQUEST_TIMEOUT`] around the whole exchange.
-pub(crate) async fn send_with_timeout(
+/// Sends with a time limit around the whole exchange.
+pub(crate) async fn send_within(
     client: &dyn HttpClient,
+    timer: &dyn Timer,
     request: HttpRequest,
     limit: Duration,
 ) -> Result<HttpResponse, TransportError> {
-    match tokio::time::timeout(limit, client.send(request)).await {
-        Ok(result) => result,
-        Err(_) => Err(TransportError::Timeout),
-    }
+    clock::within(timer, limit, client.send(request)).await.unwrap_or(Err(TransportError::Timeout))
 }
 
-/// The HTTP client of the apps: reqwest with rustls and the system's certificate store.
-#[cfg(feature = "reqwest")]
+/// The HTTP client of the native apps: reqwest with rustls and the system's certificate store.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ReqwestClient {
     client: reqwest::Client,
 }
 
-#[cfg(feature = "reqwest")]
+#[cfg(not(target_arch = "wasm32"))]
 impl ReqwestClient {
-    /// A client that follows no redirects and gives up after [`REQUEST_TIMEOUT`].
+    /// A client that follows no redirects. It sets no time limit of its own: the core puts one around every request
+    /// ([`API_TIMEOUT`], [`TOKEN_TIMEOUT`]).
     ///
     /// # Errors
     ///
@@ -113,7 +120,6 @@ impl ReqwestClient {
     pub fn new() -> Result<Self, TransportError> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
             .user_agent(concat!("Tresso-native/", env!("CARGO_PKG_VERSION")))
             .build()
             .map(|client| Self { client })
@@ -121,7 +127,7 @@ impl ReqwestClient {
     }
 }
 
-#[cfg(feature = "reqwest")]
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl HttpClient for ReqwestClient {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {

@@ -1702,8 +1702,8 @@ dependencies = [
 name = "tresso-ffi"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "thiserror",
- "tokio",
  "tresso-core",
  "uniffi",
  "url",

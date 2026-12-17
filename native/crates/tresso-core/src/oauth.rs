@@ -225,6 +225,7 @@ pub fn read_token_response(response: &HttpResponse, now_ms: i64) -> Result<Token
             refresh_token: token.refresh_token,
             expires_at: now_ms.saturating_add(token.expires_in.saturating_mul(1000)),
             user_id: None,
+            api_url: None,
         });
     }
     match serde_json::from_slice::<ErrorResponse>(&response.body) {

@@ -7,23 +7,29 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-default = ["reqwest"]
-# The HTTP layer the apps use. Without it the core builds with only the HttpClient trait (tests bring a fake; the
-# WebAssembly build later brings the browser's fetch).
-reqwest = ["dep:reqwest"]
-
+# The core builds for the Apple targets and for wasm32-unknown-unknown alike (`cargo check -p tresso-core --target
+# wasm32-unknown-unknown`). What differs per platform comes in through the traits of `platform`; the implementations
+# for the native targets (reqwest, tokio's timer, the system clock) are below, the browser brings its own (fetch,
+# setTimeout, Date.now) through a WebAssembly facade.
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 getrandom.workspace = true
-reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# Only its async mutex, which needs no runtime.
+tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# The browser's crypto.getRandomValues.
+getrandom = { workspace = true, features = ["wasm_js"] }
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

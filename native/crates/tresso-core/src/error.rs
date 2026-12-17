@@ -32,9 +32,10 @@ pub enum CoreError {
         /// The HTTP status.
         status: u16,
     },
-    /// The answer could not be read.
-    #[error("The server's answer could not be read: {0}")]
-    InvalidAnswer(String),
+    /// The answer could not be read. The details stay out of the message, which an app shows: a parser's words can
+    /// quote the body.
+    #[error("The server's answer could not be read.")]
+    InvalidAnswer,
     /// The keychain refused.
     #[error("The keychain refused: {0}")]
     Storage(String),

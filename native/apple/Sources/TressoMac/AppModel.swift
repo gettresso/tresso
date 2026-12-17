@@ -23,22 +23,39 @@ final class AppModel {
     static let clientId = "desktop"
     static let redirectURI = "tresso://auth/callback"
     static let callbackScheme = "tresso"
-    /// The keychain service. `-keychainService <name>` overrides it for a test run: an ad-hoc signed rebuild is
-    /// another program to the keychain, which then asks before it hands over the item an earlier build wrote.
+    /// The keychain service. In a debug build `-keychainService <name>` overrides it for a test run: an ad-hoc signed
+    /// rebuild is another program to the keychain, which then asks before it hands over the item an earlier build
+    /// wrote.
     static var keychainService: String {
-        UserDefaults.standard.string(forKey: "keychainService") ?? "app.tresso.native.spike"
+        #if DEBUG
+        if let override = UserDefaults.standard.string(forKey: "keychainService") {
+            return override
+        }
+        #endif
+        return "app.tresso.native.spike"
     }
     static let serverKey = "serverAddress"
+    /// The server field's first value: the spike's dev server in a debug build, nothing in a release build.
+    static var defaultServer: String {
+        #if DEBUG
+        "http://localhost:8787"
+        #else
+        ""
+        #endif
+    }
 
     var phase: Phase = .starting
-    var serverAddress: String = UserDefaults.standard.string(forKey: AppModel.serverKey) ?? "http://localhost:8787"
+    var serverAddress: String = UserDefaults.standard.string(forKey: AppModel.serverKey) ?? AppModel.defaultServer
     var accounts: [SidebarAccount] = []
     var loading = false
     var loadError: String?
     var selection: String?
     /// Whether the sidebar shows; the View menu's item and the system's fold button both change it.
     var columnVisibility: NavigationSplitViewVisibility = .all
-    /// A problem to show once in an alert (the keychain did not keep the sign-in, say).
+    /// Whether the window is in full screen, for the View menu's wording.
+    var isFullScreen = false
+    /// A problem to show once in an alert (the keychain did not keep the sign-in, say). ContentView shows it whatever
+    /// the phase.
     var alert: String?
 
     private var core: TressoCore?
@@ -49,7 +66,7 @@ final class AppModel {
     func start() async {
         do {
             let core = try makeCore(for: serverAddress)
-            let state = try await Self.offMain { try core.restore() }
+            let state = try await core.restore()
             self.core = core
             apply(state)
             if isSignedIn {
@@ -62,12 +79,16 @@ final class AppModel {
         }
     }
 
-    /// Whether to start signing in at launch: `-signInOnLaunch YES` on the command line, for an unattended run against
-    /// the dev server with `--auto-approve` (the screenshot run of docs/native/PROPOSAL.md). Off by default.
-    /// Once per launch only, so signing out does not sign in again.
+    /// Whether to start signing in at launch: `-signInOnLaunch YES` on the command line of a debug build, for an
+    /// unattended run against the dev server with `--auto-approve` (the screenshot run of docs/native/PROPOSAL.md).
+    /// Off by default, and never in a release build. Once per launch only, so signing out does not sign in again.
     func takeSignInOnLaunch() -> Bool {
         defer { signInOnLaunchTaken = true }
+        #if DEBUG
         return !signInOnLaunchTaken && !isSignedIn && UserDefaults.standard.bool(forKey: "signInOnLaunch")
+        #else
+        return false
+        #endif
     }
 
     private var signInOnLaunchTaken = false
@@ -80,7 +101,7 @@ final class AppModel {
             let core = try makeCore(for: serverAddress)
             self.core = core
             UserDefaults.standard.set(serverAddress, forKey: Self.serverKey)
-            let page = try await Self.offMain { try core.beginSignIn() }
+            let page = try await core.beginSignIn()
             guard let url = URL(string: page) else { throw TressoError.InvalidInput(message: "The sign-in page has no valid address.") }
             let callback = try await session.authenticate(
                 using: url,
@@ -108,19 +129,26 @@ final class AppModel {
         await core.signOut()
     }
 
+    /// Loads the accounts and folders. An answer that arrives after a sign-out, or after another server's sign-in, is
+    /// dropped: it belongs to a sign-in that is no longer there.
     func loadSidebar() async {
         guard let core else { return }
         loading = true
         defer { loading = false }
         do {
-            accounts = try await core.loadSidebar()
+            let loaded = try await core.loadSidebar()
+            guard core === self.core, isSignedIn else { return }
+            accounts = loaded
             loadError = nil
             if selection == nil || !accounts.contains(where: { $0.folders.contains { $0.id == selection } }) {
                 selection = accounts.first?.folders.first(where: { $0.kind == .inbox })?.id
             }
         } catch let error as TressoError {
+            guard core === self.core, isSignedIn else { return }
+            if case .NotSignedIn = error { return }
             loadError = error.message
         } catch {
+            guard core === self.core, isSignedIn else { return }
             loadError = error.localizedDescription
         }
     }
@@ -142,44 +170,53 @@ final class AppModel {
             // Whoever signed in loads the sidebar (start or signIn): the observer only follows the state.
             phase = .signedIn
         case .signedOut:
-            accounts = []
-            selection = nil
+            forgetSidebar()
             phase = .signedOut(notice: nil)
         case .expired:
-            accounts = []
-            selection = nil
+            forgetSidebar()
             phase = .signedOut(notice: String(localized: "Your sign-in has expired. Sign in again."))
         }
     }
 
+    private func forgetSidebar() {
+        accounts = []
+        selection = nil
+        loadError = nil
+    }
+
     private func makeCore(for address: String) throws -> TressoCore {
-        let observer = CoreObserver { [weak self] state in
-            Task { @MainActor in self?.apply(state) }
-        }
+        let observer = CoreObserver(
+            onChange: { [weak self] state in
+                Task { @MainActor in self?.apply(state) }
+            },
+            onStorageFailure: { [weak self] message in
+                Task { @MainActor in self?.alert = message }
+            }
+        )
         return try TressoCore(
             config: CoreConfig(apiUrl: address, clientId: Self.clientId, redirectUri: Self.redirectURI),
             keychain: SystemKeychain(service: Self.keychainService),
             observer: observer
         )
     }
-
-    /// Runs a call that may touch the keychain away from the main thread, so the window keeps drawing while the
-    /// system asks the user to unlock it.
-    @concurrent
-    private static func offMain<T: Sendable>(_ work: @Sendable () throws -> T) async throws -> T {
-        try work()
-    }
 }
 
-/// Passes the core's sign-in changes on. Called on the core's threads.
+/// Passes the core's sign-in changes and keychain failures on. Called on whatever thread the core runs on (the
+/// core's methods are nonisolated, so never the main actor): the closures move to the main actor themselves.
 final class CoreObserver: SessionObserver {
     private let onChange: @Sendable (SignInState) -> Void
+    private let onStorageFailure: @Sendable (String) -> Void
 
-    init(onChange: @escaping @Sendable (SignInState) -> Void) {
+    init(onChange: @escaping @Sendable (SignInState) -> Void, onStorageFailure: @escaping @Sendable (String) -> Void) {
         self.onChange = onChange
+        self.onStorageFailure = onStorageFailure
     }
 
     nonisolated func sessionChanged(state: SignInState) {
         onChange(state)
+    }
+
+    nonisolated func storageFailed(message: String) {
+        onStorageFailure(message)
     }
 }
