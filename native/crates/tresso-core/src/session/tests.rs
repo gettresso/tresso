@@ -601,3 +601,62 @@ async fn an_unreadable_answer_does_not_quote_the_body() {
     assert_eq!(error, CoreError::InvalidAnswer);
     assert!(!error.to_string().contains("private"), "{error}");
 }
+
+#[tokio::test]
+async fn a_cut_off_sign_out_never_sends_another_servers_token_here() {
+    let h = Harness::new();
+    h.store.put(TOKENS_KEY, &Harness::stored_sign_in("https://elsewhere.test"));
+    h.store.put(SIGNED_OUT_KEY, "1");
+
+    assert_eq!(h.session.restore().await.unwrap(), SessionState::SignedOut);
+
+    assert_eq!(h.stored_tokens(), None, "the leftover item is still removed");
+    assert!(h.http.requests().is_empty(), "but its refresh token is not revoked at this server");
+}
+
+#[tokio::test]
+async fn a_sign_in_is_kept_before_the_server_says_who_it_is() {
+    let h = Harness::new();
+    let gate = Arc::new(Notify::new());
+    h.http.on("/oauth/token", token_answer("a1", "r1", 3600));
+    h.http.on("/api/v1/me", Step::After(gate.clone(), 200, r#"{"id":"u1"}"#.into()));
+    let url = h.session.begin_sign_in().await.unwrap();
+    let state = query_param(&url, "state").unwrap();
+
+    let completing = tokio::spawn({
+        let session = h.session.clone();
+        async move { session.complete_sign_in(&format!("tresso://auth/callback?code=c1&state={state}")).await }
+    });
+    tokio::task::yield_now().await;
+    let waiting = h.stored_tokens().expect("kept while /me is under way");
+    assert_eq!((waiting.refresh_token.as_deref(), waiting.user_id.as_deref()), (Some("r1"), None));
+
+    gate.notify_one();
+    assert_eq!(completing.await.unwrap().unwrap(), SignedIn { user_id: Some("u1".into()), kept: true });
+    assert_eq!(h.stored_tokens().unwrap().user_id.as_deref(), Some("u1"), "the confirmed user is kept too");
+}
+
+#[tokio::test]
+async fn a_sign_out_while_the_server_is_asked_who_wins() {
+    let h = Harness::new();
+    let gate = Arc::new(Notify::new());
+    h.http.on("/oauth/token", token_answer("a1", "r1", 3600));
+    h.http.on("/api/v1/me", Step::After(gate.clone(), 503, "{}".into()));
+    h.http.on("/oauth/revoke", json(200, ""));
+    let url = h.session.begin_sign_in().await.unwrap();
+    let state = query_param(&url, "state").unwrap();
+
+    let completing = tokio::spawn({
+        let session = h.session.clone();
+        async move { session.complete_sign_in(&format!("tresso://auth/callback?code=c1&state={state}")).await }
+    });
+    tokio::task::yield_now().await;
+    h.session.sign_out().await;
+    gate.notify_one();
+
+    assert_eq!(completing.await.unwrap().unwrap_err(), CoreError::NoSignInUnderWay);
+    assert_eq!(h.session.state(), SessionState::SignedOut);
+    assert_eq!(h.recorder.states().last(), Some(&SessionState::SignedOut), "no signed in after the sign-out");
+    assert_eq!(h.stored_tokens(), None);
+    assert_eq!(revoked(&h), vec!["r1"]);
+}
