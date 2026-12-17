@@ -1,0 +1,4 @@
+target/
+apple/.build/
+apple/build/
+apple/Sources/TressoKit/Generated/

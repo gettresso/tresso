@@ -1,0 +1,20 @@
+[package]
+name = "tresso-ffi"
+description = "UniFFI interface of tresso-core, for the SwiftUI apps (and later Kotlin)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tresso_ffi"
+# staticlib for the XCFramework the Apple apps link; lib for the tests; cdylib for uniffi-bindgen's library mode.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+tresso-core = { path = "../tresso-core" }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }
+url.workspace = true
