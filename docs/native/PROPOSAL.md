@@ -728,7 +728,8 @@ independent audit of phase 0, with clippy and the tests run from a cold target d
   sign-in has expired. Sign in again."
 - The menu wording: the app run with `-printMenuTitles YES` lists every menu item, submenus included (such as the
   AutoFill submenu's "Credit card…"), in sentence case except names and one-word items.
-- The screenshot `native/screenshots/macos-sidebar-light.png`, of the sidebar in light mode.
+- The screenshot `native/screenshots/macos-sidebar-light.png`: the sidebar of the final build in light mode with the
+  window active, after a restore from the keychain.
 
 Not verified:
 
