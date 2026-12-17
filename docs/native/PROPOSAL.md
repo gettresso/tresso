@@ -21,6 +21,13 @@ Decided by Sherin since the first version of this proposal:
 - **The server stays as it is**; APNs sending in phase 4 is the agreed exception.
 - **Minimum iOS is iOS 26**, matching macOS 26.
 - **The folder `native/` and the commit scope `native`** are approved.
+- **The macOS app gets pushes while it is closed**, through the same Apple push route as the iOS app.
+- **Push for self-hosted servers goes through a relay run by Tresso.** The self-hosted server sends the relay a wake-up
+  signal with no mail content, the relay passes it to Apple, and the app fetches the mail from its own server. Not
+  push only on Tresso Cloud, and not Expo's service. Until the relay exists, self-hosted servers have no push and the
+  app fetches when it opens. The relay is a phase of its own that starts with a design piece (section 6, phase 6).
+- **An Apple Development certificate for local builds** is agreed. Sherin signs in to Xcode once; that is needed from
+  phase 2 on.
 
 The spike that goes with this proposal is in `native/` (section 8). It signs in with OAuth plus PKCE through the
 system's authentication browser, keeps the tokens in the keychain, reads the mail accounts and folders from the API and
@@ -49,7 +56,7 @@ Contents:
 3. Crate layout, Apple builds, CI and release
 4. Keeping the Rust core and `packages/core` doing the same thing
 5. The hard parts
-6. Phases 1 to 5, in pieces
+6. Phases 1 to 6, in pieces
 7. Questions for Sherin
 8. The spike
 
@@ -225,7 +232,7 @@ interface definition, and the spike proves it on the parts that matter: async Ru
 To keep the risk small:
 
 - `tresso-core` does not depend on UniFFI. `tresso-ffi` is a thin layer that turns core types into UniFFI records and
-  Swift objects into core traits (the spike's `tresso-ffi/src/lib.rs` is 388 lines including docs and tests). If the
+  Swift objects into core traits (the spike's `tresso-ffi/src/lib.rs` is 391 lines including docs and tests). If the
   JavaScript generator turns out not good enough for the web, a `tresso-wasm` crate with plain wasm-bindgen can sit
   next to it over the same core.
 - Change notifications travel as small "what changed" events through one observer trait (like the Mercure
@@ -234,7 +241,7 @@ To keep the risk small:
 - The generator is pinned in the workspace (`crates/uniffi-bindgen`), so the bindings come from the same UniFFI as the
   library.
 
-Two things the spike found that the plan accounts for:
+Three things the spike found that the plan accounts for:
 
 - The generated `errorDescription` of a Swift error is a debug string, not the Rust message. The spike adds a
   `message` property in `TressoKit` (`Messages.swift`); phase 1 does the same for every error type, with the words
@@ -287,7 +294,7 @@ native/
     tresso-whatsapp/      macOS only: the bridge supervisor ported from whatsapp.rs (phase 3)
     tresso-dev-server/    a stand-in API with demo data, for development and screenshot runs
     uniffi-bindgen/       the pinned generator
-  conformance/            shared cases (section 4); or a top-level conformance/, see question 6
+  conformance/            shared cases (section 4); or a top-level conformance/, see question 4
   apple/
     Package.swift         TressoKit (generated bindings + platform glue) and the macOS app
     Sources/TressoKit/
@@ -410,7 +417,7 @@ resource and host it in a `WKWebView`; Swift implements the same JSON protocol. 
 keyboard shortcuts are native and send editor commands; spell checking and text substitutions come from WebKit. This
 keeps one editor and one HTML dialect across web, phone and Mac. A fully native editor (TextKit 2 with an
 `AttributedString` to HTML conversion) is possible later but loses fidelity with what the web writes (quotes, lists,
-signatures, pasted HTML); it is not worth it for the first release. To decide: question 4.
+signatures, pasted HTML); it is not worth it for the first release. To decide: question 3.
 
 ### 5.3 Token storage in the keychain
 
@@ -432,7 +439,7 @@ entitlement, which an ad-hoc signed build cannot have; piece 2.1 moves the macOS
 What the spike found: an ad-hoc signed build that is rebuilt is a different program to the keychain, which then asks
 the user before it hands over an item the earlier build wrote. A Developer ID signed app keeps the same designated
 requirement across updates, so this happens only in development. Phase 2 therefore signs development builds with an
-Apple Development certificate, and the shipped app with Developer ID as now.
+Apple Development certificate (agreed; Sherin signs in to Xcode once), and the shipped app with Developer ID as now.
 
 Carrying the sign-in over: if the native macOS app keeps the Tauri app's bundle identifier and team (question 2), the
 keychain's access rules match, and the native app can read the Tauri app's `oauth-tokens` entry (service
@@ -467,6 +474,7 @@ session and is filled by a fresh sync. The copy rules above stay the same. Movin
 with a fresh sync, after the web app made sure its drafts reached the server, as the Tauri hand-over does. Which Rust
 crates carry SQLite to wasm32 (rusqlite over a wasm build of SQLite, or a dedicated crate) is checked in the web phase's
 first piece; the core keeps SQL behind its own store trait so the choice does not reach the rest of it.
+
 ### 5.5 The WhatsApp bridge
 
 Native answer: the Go bridge stays as it is (`apps/whatsapp-bridge`), shipped inside the app bundle as now and signed
@@ -491,7 +499,7 @@ Moving existing users over in phase 5: the last Tauri release's appcast offers t
 That works without the user doing anything if the native app keeps the bundle identifier `app.tresso.desktop` and the
 Developer ID team (question 2). Before it installs, the Tauri app's existing handshake makes sure every draft has gone
 up to the server, so the native app can start with a fresh sync instead of migrating the Tauri app's copy (question
-7).
+5).
 
 ### 5.7 Deep links (`tresso://auth/callback`)
 
@@ -515,8 +523,8 @@ This is the one agreed exception to "the server stays as it is": the API learns 
 4. Nothing else on the server changes.
 
 Today the API sends phone notifications through Expo's push service (`ExpoPushSender`), which hands them to APNs or
-FCM. The native iOS app (and the macOS app, if Sherin wants notifications while it is closed, question 5) gets APNs
-device tokens instead. The Android app stays the Expo app until the Kotlin app exists, so `ExpoPushSender` and FCM
+FCM. The native iOS app and the native macOS app (which gets pushes while it is closed, decided) get APNs device
+tokens instead. The Android app stays the Expo app until the Kotlin app exists, so `ExpoPushSender` and FCM
 through Expo keep working for Android as they are. What the API needs, described here and built in phase 4:
 
 - a new `DeviceKind` case `apns`, registered through the existing `POST /api/v1/notification-devices` with the device
@@ -535,10 +543,12 @@ through Expo keep working for Android as they are. What the API needs, described
   mock client.
 
 One real constraint: APNs accepts only the key of the team that signs the app. Tresso Cloud can hold that key; a
-self-hosted server cannot. Today self-hosted servers reach phones through Expo. With APNs directly, a self-hosted
-server needs a push relay run by Tresso (question 3).
+self-hosted server cannot. Today self-hosted servers reach phones through Expo. Decided: a relay run by Tresso. The
+self-hosted server sends it a wake-up signal with no mail content, the relay passes it to Apple with Tresso's key, and
+the app fetches the mail from its own server. Until the relay exists, self-hosted servers send no pushes and the apps
+fetch when they open. The relay gets its own phase (phase 6), designed before anything is built.
 
-## 6. Phases 1 to 5, in pieces
+## 6. Phases 1 to 6, in pieces
 
 Each piece ends with its tests passing, a short note of what was done, and, for a screen, a screenshot under
 `native/screenshots/` in light mode with the window active. Each phase ends with an independent audit and Sherin's
@@ -549,9 +559,10 @@ go-ahead.
 | Piece | Done means |
 |---|---|
 | 1.1 Workspace and CI | `native` job in `ci.yml` green with fmt, clippy, tests, `cargo check -p tresso-core --target wasm32-unknown-unknown` and the Apple build; nothing else in CI changed. |
-| 1.2 Conformance runners | The Rust runner and the vitest runner both run `conformance/oauth/*.json`; one deliberate divergence fails one suite. Needs question 6. |
+| 1.2 Conformance runners | The Rust runner and the vitest runner both run `conformance/oauth/*.json`; one deliberate divergence fails one suite. Needs question 4. |
 | 1.3 Sign-in and session | The spike's session hardened: server metadata (`authorization_endpoint`, `AUTH_PUBLIC_URL`), the `/me` confirmation rules, an "ask again" for a user id the server did not confirm yet. Tests and cases. |
 | 1.3a API answers | The reference behaviours the spike leaves out, each with a test: the 402 payment required state, problem details errors (`application/problem+json`) with their words, and `Retry-After` on 429 and 503. |
+| 1.3b A refresh that outlives its caller | Dropping a core future in the middle of a refresh (a Swift task cancelled, a view gone) cannot strand the sign-in: the refresh runs to its end, keeps the rotated pair and wakes whoever waits, even when the caller that started it is gone. A test drops the future after the request left and before the answer came. Found by the second audit of phase 0. |
 | 1.4 Delta wire types | Every list of `ChangePage` parsed with serde, tolerant of absent and unknown fields; cases from a real development server. |
 | 1.5 Local copy | Schema and migrations ported from `store/sqlite.ts`; `store/contract.ts` as cases passing in both suites. |
 | 1.6 Sync engine and status | Pulls into the copy one transaction per page, status with fractions from `latest`; delta cases pass in both suites. |
@@ -584,7 +595,7 @@ go-ahead.
 | 3.5 Daily brief, batches, waiting on, clean up | The fixed places of the sidebar. |
 | 3.6 Calendar | Day, week and month views, event editing with recurrence, invitations in mail, to-dos in the calendar. Split further when it starts. |
 | 3.7 Chats and the WhatsApp bridge | `tresso-whatsapp` crate, pairing, chats, replies, the relay. |
-| 3.8 Notifications | Local notifications while running, APNs if question 5 says so. |
+| 3.8 Notifications | Local notifications while running. Pushes while closed come with phase 4 (4.5 and 4.6), through the same route as iOS. |
 | 3.9 Settings | Every settings page, Apps and AI assistants (with the MCP install link), personal access tokens. |
 | 3.10 Updates and release | Sparkle as in 5.6, `native-release.yml` producing a signed, notarized DMG and an appcast of its own. |
 
@@ -596,8 +607,8 @@ go-ahead.
 | 4.2 App target | Xcode project, bundle identifier (question 2), signing, minimum iOS 26, TestFlight from CI. |
 | 4.3 Reading | Sign-in, mailboxes, list, conversation, search, laid out for iPhone and iPad. Screenshots. |
 | 4.4 Acting | Compose in a web view, actions, triage, to-dos, hand-overs, brief, calendar, chats from the server. |
-| 4.5 APNs in the API | The agreed server exception (section 5.8): `DeviceKind::Apns`, `ApnsPushSender`, settings, tests; Expo's sender stays for Android; the relay question settled (question 3). |
-| 4.6 Push in the app | Registration, a Notification Service Extension if needed, opening the right conversation from a notification, background refresh. |
+| 4.5 APNs in the API | The agreed server exception (section 5.8): `DeviceKind::Apns`, `ApnsPushSender`, settings, tests; Expo's sender stays for Android. Tresso Cloud's pushes only; self-hosted servers wait for the relay (phase 6). |
+| 4.6 Push in the apps | iOS and macOS: registration, a Notification Service Extension if needed, opening the right conversation from a notification, background refresh. |
 
 ### Phase 5: replace the old apps
 
@@ -607,6 +618,14 @@ go-ahead.
 | 5.2 Release workflow | The macOS job of `release.yml` builds the native app; the Tauri builds removed for every platform. Windows and Linux users are pointed to the web app (Windows until the WinUI 3 app exists). |
 | 5.3 iOS hand-over | The native iOS app ships as an update of the Expo app's App Store entry if question 2 allows. The Expo app keeps shipping for Android. |
 | 5.4 Clean-up | `apps/desktop` removed after Sherin agrees; `apps/mobile` stays for Android until the Kotlin app replaces it; the conformance runners' TypeScript side kept for the web; docs updated. |
+
+### Phase 6: push relay for self-hosted servers
+
+| Piece | Done means |
+|---|---|
+| 6.1 Design | A written design, agreed by Sherin before anything is built: what the wake-up signal contains (no mail content: at most an opaque device reference and a kind), how a self-hosted server registers with the relay and proves it may wake a device, how a device's token reaches the relay without the self-hosted server learning more than it needs, abuse limits (rates per server and per device, revocation of a server), what the relay logs and keeps, and how Tresso runs it. |
+| 6.2 Relay | The relay as designed, with its tests and limits. |
+| 6.3 Server and apps | A self-hosted server sends wake-up signals through the relay when configured to; the apps fetch from their own server on a wake-up. Until this piece, self-hosted servers have no push and the apps fetch when they open. |
 
 ### Later phases
 
@@ -623,7 +642,8 @@ Planned in pieces when their turn comes, each over the same Rust core (one stack
 ## 7. Questions for Sherin
 
 Settled since the first version and therefore no longer asked: minimum iOS 26, the commit scope `native`, the folder
-`native/`, and Windows and Linux after Tauri (see the decisions at the top). Open, each with the proposed answer:
+`native/`, Windows and Linux after Tauri, pushes for the macOS app while it is closed, the push relay for self-hosted
+servers and development signing (see the decisions at the top). Open, each with the proposed answer:
 
 1. **OAuth clients.** Proposed: the macOS app is the existing `desktop` client and the iOS app the existing `mobile`
    client, both with `tresso://auth/callback`. No server change, and the chat relay (which only `desktop` may do)
@@ -633,23 +653,16 @@ Settled since the first version and therefore no longer asked: minimum iOS 26, t
    `app.tresso.mobile`. Then Sparkle and the App Store deliver it as an update, and the sign-in in the keychain
    carries over. The spike uses `app.tresso.native.spike` so it never touches the real apps' data. The Android app
    keeps `app.tresso.mobile` on Google Play either way.
-3. **Push for self-hosted servers.** APNs needs the key of the team that signs the app. Options: a push relay run by
-   Tresso that self-hosted servers call; push only on Tresso Cloud; or keep Expo's service for self-hosted servers
-   until a relay exists. Proposed: push only on Tresso Cloud at first, a relay later if self-hosted users ask.
-4. **Compose editor.** Proposed: the existing Tiptap editor in a web view (section 5.2). The alternative is a native
+3. **Compose editor.** Proposed: the existing Tiptap editor in a web view (section 5.2). The alternative is a native
    editor, later.
-5. **macOS notifications while the app is closed.** Today the desktop app notifies only while it runs. Should the
-   native macOS app also receive APNs pushes? Proposed: not in the first release; local notifications while it runs.
-6. **Conformance runners in `packages/core`.** The TypeScript side of section 4 is one new vitest file (and the case
+4. **Conformance runners in `packages/core`.** The TypeScript side of section 4 is one new vitest file (and the case
    files) in `packages/core`. Is that allowed during phase 1, given that `packages/core` is otherwise left alone?
    And should the cases live in `conformance/` at the top level (used by both) or in `native/conformance/`?
    Proposed: allowed, and `conformance/` at the top level, since the web app will run the same cases.
-7. **Drafts at the hand-over.** Proposed: the last Tauri release uploads every draft before installing the native
+5. **Drafts at the hand-over.** Proposed: the last Tauri release uploads every draft before installing the native
    app, which then starts with a fresh sync, instead of migrating the Tauri app's local copy.
-8. **The dev server.** Proposed: keep `tresso-dev-server` as a development tool (screenshots per screen, UI tests
+6. **The dev server.** Proposed: keep `tresso-dev-server` as a development tool (screenshots per screen, UI tests
    without Docker), next to piece 1.11's checks against the real stack.
-9. **Development signing.** Proposed: an Apple Development certificate on this Mac for local builds, so rebuilt apps
-   do not trigger keychain questions (section 5.3).
 
 ## 8. The spike
 
@@ -700,7 +713,7 @@ authentication sheet; "Sign in as Demo Person" completes it. For an unattended r
 Verified on 17 December 2026 on this Mac (macOS 27.2, Xcode 27.3, Swift 6.4.4, Rust 1.98.1), after the fixes of the
 independent audit of phase 0, with clippy and the tests run from a cold target directory:
 
-- `cargo test --locked` in `native/`: 57 tests of `tresso-core` and 2 of `tresso-ffi` pass;
+- `cargo test --locked` in `native/`: 60 tests of `tresso-core` and 2 of `tresso-ffi` pass;
   `cargo clippy --all-targets --locked -- -D warnings` is clean; `cargo fmt --check` finds nothing.
 - `cargo check --locked -p tresso-core --target wasm32-unknown-unknown` passes (section 2.4).
 - `scripts/build-mac-app.sh` builds the XCFramework, the Swift package (a debug build) and the app bundle without
