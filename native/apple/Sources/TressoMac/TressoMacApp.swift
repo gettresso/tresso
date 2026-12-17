@@ -170,10 +170,23 @@ enum MenuWording {
     }
     #endif
 
+    /// The Window menu's "Move to" items end in a device or display name ("Move to iPad"), which stays as AppKit
+    /// writes it.
+    static let movePrefix = "Move to "
+
     static func sentenceCase(_ title: String) -> String {
+        if title.hasPrefix(movePrefix) {
+            return title
+        }
         let words = title.split(separator: " ", omittingEmptySubsequences: false)
         return words.enumerated().map { index, word in
-            index == 0 || names.contains(String(word)) ? String(word) : word.lowercased()
+            index == 0 || isName(word) ? String(word) : word.lowercased()
         }.joined(separator: " ")
+    }
+
+    /// A word on the list of names, or one written with a capital after its first letter (iPad, AutoFill, LG): a
+    /// name, which keeps its capitals.
+    private static func isName(_ word: Substring) -> Bool {
+        names.contains(String(word)) || word.dropFirst().contains(where: \.isUppercase)
     }
 }

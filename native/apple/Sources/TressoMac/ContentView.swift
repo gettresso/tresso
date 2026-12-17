@@ -109,7 +109,7 @@ struct SignInView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
-            .disabled(model.phase == .signingIn)
+            .disabled(model.phase == .signingIn || !model.hasServerAddress)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -161,7 +161,10 @@ impl Session {
             if removed.is_err() {
                 self.storage_failed(NOT_REMOVED_AFTER_SIGN_OUT);
             }
-            self.revoke(leftover.refresh_token).await;
+            // Revoked only at the server it came from: another server's refresh token never leaves for this one.
+            if leftover.api_url.as_deref() == Some(self.config.api_base()) {
+                self.revoke(leftover.refresh_token).await;
+            }
         }
         Ok(state)
     }
@@ -222,8 +225,10 @@ impl Session {
         let response = self.send_token(request).await?;
         let mut tokens = oauth::read_token_response(&response, self.platform.clock.now_ms())?;
         tokens.api_url = Some(self.config.api_base().to_owned());
-        tokens.user_id = self.who_is(&tokens.access_token).await;
 
+        // Kept before the server is asked who signed in, as the phone app does (`session.ts` saves right after the
+        // exchange): an app that quits while `/me` is under way leaves a stored sign-in, not a valid refresh token
+        // that is neither kept nor revoked.
         let writes = self.store_gate.lock().await;
         if self.lock().generation != generation {
             // Signed out (or signed in again elsewhere) while the code was exchanged: this sign-in was called off.
@@ -233,12 +238,39 @@ impl Session {
         }
         // The mark is cleared only once the new sign-in is kept, so a sign-in cut off here still asks for the
         // password. A mark that stays would end this sign-in at the next start, so then it does not count as kept.
-        let kept = self.keep(&tokens).await && self.platform.store.remove(SIGNED_OUT_KEY).await.is_ok();
-        let user_id = tokens.user_id.clone();
-        {
+        let mut kept = self.keep(&tokens).await && self.platform.store.remove(SIGNED_OUT_KEY).await.is_ok();
+        let access_token = tokens.access_token.clone();
+        let generation = {
             let mut inner = self.lock();
             inner.tokens = Some(tokens);
             inner.generation += 1;
+            inner.generation
+        };
+        drop(writes);
+
+        let user_id = self.who_is(&access_token).await;
+        let writes = self.store_gate.lock().await;
+        let confirmed = {
+            let mut inner = self.lock();
+            let same = inner.generation == generation;
+            match inner.tokens.as_mut() {
+                // Still this sign-in (a refresh meanwhile keeps the generation and carries the user over).
+                Some(current) if same => {
+                    if user_id.is_some() {
+                        current.user_id.clone_from(&user_id);
+                        Some(Some(current.clone()))
+                    } else {
+                        Some(None)
+                    }
+                }
+                _ => None,
+            }
+        };
+        match confirmed {
+            Some(Some(current)) => kept = self.keep(&current).await && kept,
+            Some(None) => {}
+            // Signed out (or signed in again) while `/me` was asked: that sign-out took care of these tokens.
+            None => return Err(CoreError::NoSignInUnderWay),
         }
         drop(writes);
         self.notify(SessionState::SignedIn { user_id: user_id.clone() });

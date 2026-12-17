@@ -62,8 +62,16 @@ final class AppModel {
 
     var isSignedIn: Bool { phase == .signedIn }
 
-    /// Opens the core for the saved server and restores the sign-in the keychain holds.
+    /// Whether there is a server address to sign in to. A release build starts with none.
+    var hasServerAddress: Bool { !serverAddress.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// Opens the core for the saved server and restores the sign-in the keychain holds. Without an address there is
+    /// nothing to restore: the sign-in screen opens without a notice, and the core is made once one is entered.
     func start() async {
+        guard hasServerAddress else {
+            phase = .signedOut(notice: nil)
+            return
+        }
         do {
             let core = try makeCore(for: serverAddress)
             let state = try await core.restore()
