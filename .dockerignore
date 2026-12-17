@@ -16,3 +16,6 @@ apps/desktop/src-tauri/target
 apps/desktop/.sparkle
 apps/mobile/.expo
 compose.override.yaml
+native/target
+native/apple/.build
+native/apple/build
