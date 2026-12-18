@@ -141,7 +141,10 @@ function MediaRow({ message, relayOnline, note, onMedia, styles }: { message: Sy
       </Text>
       <Text style={[styles.mediaLine, (view.failed || note !== null) && styles.mediaFailed]}>{note ?? view.line}</Text>
       {action !== null && (
+        // Keyed by the action: a Pressable takes a new onPress only in an effect after its new label shows, so a tap in
+        // between would run the old action (Open, without the warning, on a file that now needs Open anyway).
         <Pressable
+          key={action}
           style={({ pressed }) => [styles.mediaAction, pressed && styles.pressed]}
           onPress={() => onMedia(message, action === 'retry' ? 'download' : action)}
           accessibilityRole="button"
